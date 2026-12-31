@@ -121,3 +121,73 @@ fn readiness_follows_the_socket_and_embedding_usage_reaches_the_gateway() {
     handler.join().unwrap();
     assert!(send("GET", "/v1/metering", "").contains(r#""prompt_tokens":34"#));
 }
+
+// A second screenshot should never wait behind an old one.
+#[test]
+fn rejects_stale_points_and_accounts_only_successful_calls() {
+    let path = std::env::temp_dir().join(format!("oktin-edge-{}-busy.sock", std::process::id()));
+    let ipc = IpcServer::bind_at(&path).unwrap();
+    let mut gw = CommercialGateway::new(&path);
+    gw.set_loopback_no_auth(true);
+    gw.set_worker(true);
+    let gw = Arc::new(gw);
+    let server = EdgeServer::bind("127.0.0.1:0".parse().unwrap(), gw.clone()).unwrap();
+    let addr = server.local_addr().unwrap();
+    thread::spawn(move || server.serve().unwrap());
+    let send = move || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"POST /v1/point HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let first = thread::spawn(send);
+    let stream = ipc.accept().unwrap();
+    assert!(send().starts_with("HTTP/1.1 429"));
+    worker::respond(stream, |_| Reply::json(400, r#"{"error":"missing image"}"#)).unwrap();
+    assert!(first.join().unwrap().starts_with("HTTP/1.1 400"));
+    assert!(gw.get_tenant_metering("local-loopback").is_none());
+}
+
+#[test]
+fn honors_text_limit_and_reassembles_multibyte_worker_replies() {
+    let path = std::env::temp_dir().join(format!("oktin-edge-{}-large.sock", std::process::id()));
+    let ipc = IpcServer::bind_at(&path).unwrap();
+    let mut gw = CommercialGateway::new(&path);
+    gw.set_loopback_no_auth(true);
+    gw.set_worker(true);
+    let server = EdgeServer::bind("127.0.0.1:0".parse().unwrap(), Arc::new(gw)).unwrap();
+    let addr = server.local_addr().unwrap();
+    thread::spawn(move || server.serve().unwrap());
+    let worker = thread::spawn(move || {
+        worker::respond(ipc.accept().unwrap(), |req| {
+            assert_eq!(req.method.as_str(), "embed.all");
+            assert_eq!(req.prompt.unwrap().len(), 2 * 1024 * 1024);
+            Reply::json(200, format!("\"{}東京\"", "a".repeat(1024 * 1024 - 2)))
+        })
+        .unwrap();
+    });
+    let send = |n: usize, send_body: bool| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+        write!(
+            s,
+            "POST /embed_all HTTP/1.1\r\nHost: localhost\r\nContent-Length: {n}\r\n\r\n"
+        )
+        .unwrap();
+        if send_body {
+            write!(s, "\"{}\"", "a".repeat(n - 2)).unwrap();
+        }
+        let mut response = String::new();
+        s.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert!(send(2 * 1024 * 1024 + 1, false).starts_with("HTTP/1.1 413"));
+    let r = send(2 * 1024 * 1024, true);
+    assert!(r.starts_with("HTTP/1.1 200"));
+    assert!(r.contains("x-compute-tokens: 0"));
+    assert!(r.ends_with("東京\""));
+    assert_eq!(r.split_once("\r\n\r\n").unwrap().1.len(), 1024 * 1024 + 6);
+    worker.join().unwrap();
+}

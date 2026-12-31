@@ -20,14 +20,14 @@ The architecture check expects 24 layers, 16 heads of width 64, hidden size 1024
 The build uses Rust 1.101 and CUDA 12.8 with an SM 8.6 target. Tests ran on an RTX A4000. Run the following from the repository root with Docker and NVIDIA Container Toolkit. Set `BGE_DIR` and `RANK_DIR` to absolute paths readable by UID 10001.
 
 ```sh
-docker build -f sidecars/oktin-bge/Containerfile -t oktin-bge .
-docker run -d --name bge-dense --gpus all --read-only --tmpfs /tmp:size=64m \
-    -v "$BGE_DIR:/models:ro" -p 127.0.0.1:8081:8080 oktin-bge
-docker run -d --name bge-rank --gpus all --read-only --tmpfs /tmp:size=64m \
-    -v "$RANK_DIR:/models:ro" -p 127.0.0.1:8082:8080 oktin-bge
+docker build -f workers/oktin-bge/Containerfile -t oktin-bge .
+docker run -d --name bge-dense --network host --init --gpus all --read-only --tmpfs /tmp:size=64m \
+    --health-cmd "oktin-edge --check --bind 127.0.0.1:8081" -v "$BGE_DIR:/models:ro" oktin-bge --bind 127.0.0.1:8081 --no-auth-loopback
+docker run -d --name bge-rank --network host --init --gpus all --read-only --tmpfs /tmp:size=64m \
+    --health-cmd "oktin-edge --check --bind 127.0.0.1:8082" -v "$RANK_DIR:/models:ro" oktin-bge --bind 127.0.0.1:8082 --no-auth-loopback
 ```
 
-The binary defaults to `OKTIN_HOST=127.0.0.1` and `OKTIN_PORT=8080`. The image binds all container interfaces. Keep the listener private. The HTTP server has no authentication or TLS. It serves one request at a time per process with a 2 MiB request body limit. Use an upstream proxy for client timeouts and admission control. Token-level output can be large.
+Only oktin-edge accepts HTTP. Each container runs a dedicated GPU worker on its own private Unix socket under /tmp/oktin. The example uses Linux host networking and binds loopback only. Non-loopback hosts require a gateway API key. The worker serves one request at a time with a 2 MiB request body limit. Token-level output can be large.
 
 ## Try both models
 
@@ -42,7 +42,7 @@ curl -fsS -H 'Content-Type: application/json' http://127.0.0.1:8082/rerank \
 
 - Embeddings use `input` on `/v1/embeddings` and `inputs` on `/embed` and `/embed_all`. The OpenAI-style response supports float arrays and base64-encoded little-endian float32. The optional `dimensions` parameter takes a prefix before normalization. `/embed_all` returns the last hidden state for every token, including special tokens. `/similarity` accepts `inputs.source_sentence` and `inputs.sentences`.
 - `/rerank` with `texts` returns an array ordered by descending logit, with the original index and sigmoid score. Use `raw_scores` for logits. `/v1/rerank` accepts `documents` and an optional `top_n`, and returns a `results` object with `relevance_score`. `/predict` accepts a pair or a batch of pairs in `inputs`.
-- Both models support POST `/tokenize` and `/decode`, together with GET `/health`, `/info`, `/v1/models` and `/metrics`. Metrics cover request counts, successful requests and input tokens. This subset omits dynamic request batching, sparse embeddings, ColBERT projection and the full TEI metrics surface.
+- Both models support POST `/tokenize` and `/decode`, together with GET `/health`, `/info`, `/v1/models` and `/metrics`. The gateway provides its standard local metrics and per-tenant usage. This subset omits dynamic request batching, sparse embeddings, ColBERT projection and the full TEI metrics surface.
 
 ## Execution and validation
 
@@ -51,7 +51,7 @@ The loader converts FP32 tensors to FP16 on the GPU in bounded chunks. Matrix mu
 Run the CPU contract tests without a GPU or weights.
 
 ```sh
-cd sidecars/oktin-bge
+cd workers/oktin-bge
 cargo test --locked --lib
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings

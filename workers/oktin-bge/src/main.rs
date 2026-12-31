@@ -3,24 +3,16 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use oktin_bge::{
     H, Kind, Result, inputs::Inputs, nonempty, normalize, rank_response, score, texts,
 };
-use serde_json::{Value, json};
-use std::{
-    env,
-    io::{Read, Write},
-    net::TcpStream,
-    path::Path,
-    time::Instant,
+use oktin_ipc::{
+    Method, Request,
+    worker::{self, Reply},
 };
-use tiny_http::{Header, Request, Response, Server};
-
-const LIMIT: usize = 2 * 1024 * 1024;
+use serde_json::{Value, json};
+use std::path::Path;
 struct Service {
     kind: Kind,
     inputs: Inputs,
     gpu: gpu::Encoder,
-    requests: u64,
-    success: u64,
-    tokens: u64,
 }
 struct Output {
     body: Vec<u8>,
@@ -76,30 +68,23 @@ impl Service {
         let kind = Kind::from_config(&cfg)?;
         let inputs = Inputs::load(root, kind)?;
         let gpu = gpu::Encoder::load(root, kind)?;
-        let mut service = Self {
-            kind,
-            inputs,
-            gpu,
-            requests: 0,
-            success: 0,
-            tokens: 0,
-        };
+        let mut service = Self { kind, inputs, gpu };
         let warmup = if kind == Kind::Embed {
             json!({"input":["first text","second text"]})
         } else {
             json!({"query":"green","texts":["green","blue"]})
         };
         let path = if kind == Kind::Embed {
-            "/v1/embeddings"
+            "embed"
         } else {
-            "/rerank"
+            "rerank"
         };
         service.route(path, &warmup)?;
         Ok(service)
     }
-    fn embed(&mut self, path: &str, req: &Value) -> Result<Output> {
-        let openai = path == "/v1/embeddings";
-        let all = path == "/embed_all";
+    fn embed(&mut self, operation: &str, req: &Value) -> Result<Output> {
+        let openai = operation == "embed";
+        let all = operation == "embed.all";
         let input = if openai {
             &req["input"]
         } else {
@@ -167,9 +152,9 @@ impl Service {
             query.len() + ids.iter().map(Vec::len).sum::<usize>(),
         )
     }
-    fn rank(&mut self, path: &str, req: &Value) -> Result<Output> {
+    fn rank(&mut self, operation: &str, req: &Value) -> Result<Output> {
         let q = nonempty(req["query"].as_str().ok_or("query required")?)?;
-        let wrapped = path == "/v1/rerank" || req.get("texts").is_none();
+        let wrapped = operation == "rerank.documents" || req.get("texts").is_none();
         let docs = texts(
             if wrapped {
                 &req["documents"]
@@ -232,19 +217,19 @@ impl Service {
             seqs.iter().map(Vec::len).sum(),
         )
     }
-    fn route(&mut self, path: &str, req: &Value) -> Result<Output> {
-        self.inputs.configure(if path == "/similarity" {
+    fn route(&mut self, operation: &str, req: &Value) -> Result<Output> {
+        self.inputs.configure(if operation == "similarity" {
             &req["parameters"]
         } else {
             req
         })?;
-        match (self.kind, path) {
-            (_, "/tokenize") => out(self.inputs.tokenize(req)?, 0),
-            (_, "/decode") => out(self.inputs.decode(req)?, 0),
-            (Kind::Embed, "/embed" | "/v1/embeddings" | "/embed_all") => self.embed(path, req),
-            (Kind::Embed, "/similarity") => self.similarity(req),
-            (Kind::Rank, "/rerank" | "/v1/rerank") => self.rank(path, req),
-            (Kind::Rank, "/predict") => self.predict(req),
+        match (self.kind, operation) {
+            (_, "tokenize") => out(self.inputs.tokenize(req)?, 0),
+            (_, "detokenize") => out(self.inputs.decode(req)?, 0),
+            (Kind::Embed, "embed.dense" | "embed" | "embed.all") => self.embed(operation, req),
+            (Kind::Embed, "similarity") => self.similarity(req),
+            (Kind::Rank, "rerank" | "rerank.documents") => self.rank(operation, req),
+            (Kind::Rank, "predict") => self.predict(req),
             _ => Err("unsupported task".into()),
         }
     }
@@ -258,119 +243,54 @@ impl Service {
     "max_input_length":self.kind.length(),"max_batch_tokens":self.kind.length(),
     "max_client_batch_size":self.kind.limit(),"auto_truncate":true})
     }
-    fn handle(&mut self, mut req: Request) {
-        let route = req
-            .url()
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('/')
-            .to_owned();
-        if req.method().as_str() == "GET" {
-            let body = match route.as_str() {
-                "" | "/health" => json!({"status":"ok","engine":"oktin-bge"}),
-                "/info" => self.info(),
-                "/v1/models" => {
-                    json!({"object":"list","data":[{"object":"model","id":self.kind.model()}]})
-                }
-                "/metrics" => {
-                    let text = format!(
-                        "# TYPE te_request_count counter\nte_request_count {}\n# TYPE te_request_success counter\nte_request_success {}\n# TYPE oktin_input_tokens_total counter\noktin_input_tokens_total {}\n",
-                        self.requests, self.success, self.tokens
-                    );
-                    let _ = req.respond(Response::from_string(text).with_header(
-                        Header::from_bytes("Content-Type", "text/plain; version=0.0.4").unwrap(),
-                    ));
-                    return;
-                }
-                _ => return reject(req, 404, "unknown endpoint"),
-            };
-            return respond(req, 200, body.to_string().into_bytes(), 0, 0);
-        }
-        if req.method().as_str() != "POST" {
-            return reject(req, 405, "method not allowed");
-        }
-        if req.body_length().is_some_and(|n| n > LIMIT) {
-            return reject(req, 413, "request too large");
-        }
-        let mut data = Vec::new();
-        if req
-            .as_reader()
-            .take(LIMIT as u64 + 1)
-            .read_to_end(&mut data)
-            .is_err()
-            || data.len() > LIMIT
-        {
-            return reject(req, 413, "invalid request size");
-        }
-        let Ok(body) = serde_json::from_slice::<Value>(&data) else {
-            return reject(req, 400, "invalid JSON");
-        };
-        self.requests += 1;
-        let start = Instant::now();
-        match self.route(&route, &body) {
-            Ok(row) => {
-                self.success += 1;
-                self.tokens += row.tokens as u64;
-                respond(req, 200, row.body, row.tokens, start.elapsed().as_millis())
+    fn handle(&mut self, req: Request) -> Reply {
+        match req.method {
+            Method::Ping => {
+                return Reply::json(
+                    200,
+                    r#"{"status":"ok","service":"oktin-edge","engine":"oktin-bge"}"#,
+                );
             }
+            Method::ModelsList => {
+                return Reply::json(
+                    200,
+                    json!({"object":"list","data":[{"object":"model","id":self.kind.model()}]})
+                        .to_string(),
+                );
+            }
+            _ if req.method.as_str() == "info" => return Reply::json(200, self.info().to_string()),
+            Method::Point | Method::InferStream => return Reply::unsupported(),
+            _ => {}
+        }
+        let Ok(body) = serde_json::from_str::<Value>(req.prompt.as_deref().unwrap_or_default())
+        else {
+            return Reply::json(400, r#"{"error":"invalid JSON","error_type":"Request"}"#);
+        };
+        match self.route(req.method.as_str(), &body) {
+            Ok(row) => Reply::json(200, row.body).usage(row.tokens as u64, 0, 0),
             Err(e) => {
                 let reason = e.to_string();
-                if reason.starts_with("CUDA")
+                let (status, error) = if reason.starts_with("CUDA")
                     || reason.contains("non-finite")
                     || reason == "invalid embedding norm"
                 {
-                    reject(req, 503, "inference unavailable")
+                    (503, "inference unavailable")
                 } else if reason == "unsupported task" {
-                    reject(req, 424, "unsupported task for this model")
+                    (424, "unsupported task for this model")
                 } else {
-                    reject(req, 400, "invalid input, truncation or batch size")
-                }
+                    (400, "invalid input, truncation or batch size")
+                };
+                Reply::json(
+                    status,
+                    json!({"error":error,"error_type":"Request"}).to_string(),
+                )
             }
         }
     }
 }
-fn respond(req: Request, status: u16, body: Vec<u8>, tokens: usize, ms: u128) {
-    let reply = Response::from_data(body)
-        .with_status_code(status)
-        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-        .with_header(Header::from_bytes("x-compute-tokens", tokens.to_string()).unwrap())
-        .with_header(Header::from_bytes("x-total-time", ms.to_string()).unwrap());
-    let _ = req.respond(reply);
-}
-fn reject(req: Request, status: u16, msg: &str) {
-    respond(
-        req,
-        status,
-        json!({"error":msg,"error_type":"Request"})
-            .to_string()
-            .into_bytes(),
-        0,
-        0,
-    )
-}
+
 fn main() -> Result<()> {
-    let port = env::var("OKTIN_PORT")
-        .unwrap_or_else(|_| "8080".into())
-        .parse::<u16>()?;
-    if env::args().nth(1).as_deref() == Some("--health") {
-        let mut s = TcpStream::connect(("127.0.0.1", port))?;
-        s.set_read_timeout(Some(std::time::Duration::from_secs(4)))?;
-        s.write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
-        let mut buf = String::new();
-        s.take(2048).read_to_string(&mut buf)?;
-        return if buf.contains("200 OK") && buf.contains("oktin-bge") {
-            Ok(())
-        } else {
-            Err("unhealthy".into())
-        };
-    }
     let mut service = Service::load(Path::new("/models"))?;
-    let host = env::var("OKTIN_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let server = Server::http((host, port))?;
-    eprintln!("{} ready", service.kind.model());
-    for req in server.incoming_requests() {
-        service.handle(req)
-    }
+    worker::serve(|req| service.handle(req))?;
     Ok(())
 }

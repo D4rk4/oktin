@@ -6,22 +6,25 @@ A standalone CPU service for proposing a point on a screenshot. It sends a PNG a
 
 Use Rust 1.101 or newer and a running local HTTP vision backend. The backend must support GET /health with a JSON status of ok and non-streaming POST /v1/chat/completions with an inline PNG. Point responses must be a JSON object with exactly one point_2d field holding a pair of integers from 0 to 1000, or null. The backend is responsible for image inference. The service validates its response.
 
-Run these commands from this directory.
+Run from the repository root with a local vision backend available on 127.0.0.1:8080.
 
 ```sh
-OWL_BACKEND=http://127.0.0.1:8080 OWL_MODEL=gui-owl-1.5-8b cargo run --release --locked
+cargo build --release --locked -p oktin-edge
+cargo build --release --locked --manifest-path workers/owl-point/Cargo.toml
+OWL_BACKEND=http://127.0.0.1:8080 target/release/oktin-edge --bind 127.0.0.1:8081 --no-auth-loopback \
+  --socket /tmp/oktin-point/point.sock --worker-bin workers/owl-point/target/release/owl-point
 ```
 
-The native Rust service defaults to 127.0.0.1:8081. OWL_POINT_HOST and OWL_POINT_PORT select the listener. OWL_BACKEND is a trusted base URL without /v1. OWL_MODEL selects the model. Screenshots are sent to that backend. There is no authentication in this service. Keep the listener private, and consider the backend's caching and retention policy.
+Only `oktin-edge` accepts HTTP. It starts the CPU worker on the private Unix socket specified by `--socket`. The worker sends screenshots to the trusted `OWL_BACKEND` URL without a /v1 suffix. `OWL_MODEL` selects the backend model. Keep the listener private and consider the backend's caching and retention policy.
 
 ## Use a container
 
-Attach the backend to the same private Docker network with the alias vision. The example publishes the point service on loopback only.
+This Linux example shares the host network for loopback access. The only listener is 127.0.0.1:8081. The Unix socket is private to the container.
 
 ```sh
-docker build -f Containerfile -t owl-point .
-docker run --rm --network vision-net -p 127.0.0.1:8081:8081 \
-  -e OWL_BACKEND=http://vision:8080 owl-point
+docker build -f workers/owl-point/Containerfile -t owl-point .
+docker run --rm --init --network host --read-only --tmpfs /tmp:size=64m \
+  -e OWL_BACKEND=http://127.0.0.1:8080 owl-point
 ```
 
 ## Request a proposal
@@ -43,11 +46,12 @@ The response includes point_2d, pixel coordinates xy, image dimensions, elapsed 
 
 For checkboxes a unique nearby square can refine the point. In a repeated two-column form, a target ending in “value” that lands in the gap requires a second label lookup. The service can return raw_point_2d and refinement for inspection. These are geometric heuristics. Review them on your own layouts, especially dark themes and dense tables.
 
-GET /health checks the backend. The service accepts a single active request, a maximum 24 MiB JSON body, and a single non-animated PNG up to 16,777,216 pixels. Busy requests receive 429. Invalid inputs receive 400, invalid backend responses 502.
+GET /health checks the backend. The service accepts a single active request, a maximum 16 MiB JSON body, and a single non-animated PNG up to 16,777,216 pixels. Busy requests receive 429. Invalid inputs receive 400, invalid backend responses 502.
 
 ## Tests
 
 ```sh
+cd workers/owl-point
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
