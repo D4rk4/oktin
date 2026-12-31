@@ -48,9 +48,13 @@ Use CUDA 13.2 or newer and build with `--build-arg OKTIN_CUDA_ARCH=sm_110a`. Set
 
 On Thor, a chunk setting of at least 512 enables the direct sparse attention and index kernels on supported shapes. These kernels score every compressed key with all four heads, keep the causal mask and top-k, load the selected KV rows straight into shared memory and use FP32 attention scores through softmax. The larger matrix products and the changed rounding can alter greedy outputs. The accelerated paths are experimental. See [measurements and limitations](LONG_CONTEXT.md) before choosing a chunk size.
 
+The same setting enables two GDN kernels on matching 512–4096 row batches. The four-tap convolution reads the QKV slice and three history rows directly and writes the BF16 SiLU result. The second kernel combines RMSNorm, gain and the sigmoid gate for 32 heads of width 128. It keeps both intermediate BF16 rounding steps. Rewinding a speculative block still uses the original convolution history path.
+
+The optional `OKTIN_Q4_INDEXED_FP32_HEAD=1` keeps the target vocabulary scores in FP32 through greedy selection on indexed requests. It requires the updated Thor bridge and a 2048- or 4096-wide projection with at least 65536 rows divisible by 16. Dense requests and the draft keep their existing projections. This is a precision experiment. The [long-code check](LONG_CONTEXT.md) requires 320/400 before rollout.
+
 ## Routed expert precision
 
-With the default 128-token chunks, `OKTIN_CUDA_NVFP4_MOE=w4a32` uses the FP32 arithmetic of the original packed kernel. With hidden size 2048, expert width 512 and top-k 8, verification blocks of 2–8 tokens now group routes on the GPU. Pairs of routes for the same expert share the packed gate and up loads. The down projection retains the original slot order and reduction tree. With 32 or more prefill tokens and at most 256 experts, the same geometry now pairs routes in chunks of up to 128 tokens. On an SM_110a build the row-major path can instead group 16 or 32 routes for 512–4096 prefill tokens. It splits FP32 activations into a BF16 value and a BF16 residual, accumulates both products in FP32, and reduces routed results in slot order. The extra down-projection scratch costs 256 MiB at 4096 tokens. Other shapes retain the original path.
+With the default 128-token chunks, `OKTIN_CUDA_NVFP4_MOE=w4a32` uses the FP32 arithmetic of the original packed kernel. With hidden size 2048, expert width 512 and top-k 8, verification blocks of 2–8 tokens now group routes on the GPU. Pairs of routes for the same expert share the packed gate and up loads. The down projection retains the original slot order and reduction tree. With 32 or more prefill tokens and at most 256 experts, the same geometry now pairs routes in chunks of up to 128 tokens. On an SM_110a build the row-major path can instead group 16 or 32 routes for 512–4096 prefill tokens. The gate and up projections read aligned contiguous BF16 inputs directly. FP32 inputs and the down projection still split each activation into a BF16 value and a BF16 residual. Products accumulate in FP32 and routed results reduce in slot order. The extra down-projection scratch costs 256 MiB at 4096 tokens. Other shapes retain the original path.
 
 For the experimental Thor W4A16 path, build with `--build-arg OKTIN_CUDA_ARCH=sm_110a` (CUDA 13.2 or newer) and run with `-e OKTIN_CUDA_NVFP4_MOE=w4a16`. These choices are independent of `OKTIN_SPECULATIVE`. The loader rejects an unsupported build, device or shape. Tiling the weights and scales at load time preserves the on-disk checkpoint and packed size. A tiled table always uses the matching kernels, including for single-token decode and prefill tails.
 
@@ -168,6 +172,7 @@ do
     "kernels/$name.cu" -o "lib$name.so"
 done
 python3 tests/nvfp4_moe.py --lib ./libnvfp4_moe.so --suite
+python3 tests/nvfp4_prefill.py --lib ./libnvfp4_moe.so "$CK"
 python3 tests/nvfp4_moe.py --lib ./libnvfp4_moe.so "$CK" --bench --prefill 32
 # Optional SM_110a path on Thor with CUDA 13.2+
 nvcc -O3 -std=c++17 --use_fast_math -gencode=arch=compute_110a,code=sm_110a \
@@ -181,8 +186,8 @@ python3 tests/qwen4_gdn.py --lib ./libqwen4_gdn.so
 python3 tests/qwen4_hc.py --lib ./libqwen4_hc.so --bench
 python3 tests/qwen4_gemv.py --lib ./libqwen4_gemv.so --bench --checkpoint "$CK"
 cd ../../workers/qwen4
-python3 -m unittest -q test_server test_speculative test_prefix
-python3 test_layers.py
+python3 -m unittest -q test_server test_speculative test_prefix test_bench_cases
+python3 test_layers.py  # add --bench for convolution and gate timings on Thor
 python3 test_drafts.py
 ```
 

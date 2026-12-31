@@ -1,6 +1,72 @@
 # Qwen4 MoE on Jetson AGX Thor at 128K
 
-## SM_110a bulk prefill experiments
+## Reducing memory traffic on AGX1
+
+The quality floor for the four long-context programs is **320/400** in one run. Each program gets 100 checks. Only the vLLM reference clears the floor in this HTTP comparison. No experimental mode below qualifies for rollout.
+
+The target is RadixArk/Qwen4-35B-A3B-NVFP4 with RadixArk/Qwen4-35B-A3B-Dflash2, up to seven proposals, greedy decoding, thinking off, one client and 262144 context slots. We replayed the same 14 HTTP bodies and checked all token ID digests against [bench_long.py](bench_long.py). Each cold prompt had 131072 tokens and zero cache hits. These are first-content times with weights loaded. Cold input rate is prompt length divided by TTFT. Code rate is the median decode rate over the four programs. Changes in their lengths and draft acceptance affect that rate.
+
+| Configuration | Cold TTFT (s) | Input tok/s | Repeat (ms) | Cold decode tok/s | Code tok/s | Code total (s) | Checks / 400 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| vLLM, archived | 24.8681 | 5271 | 354.9 | 80.34 | 128.36 | 2.338 | **320** |
+| Oktin, PR #145 control | 80.5430 | 1627 | 71.8 | 53.47 | 94.12 | 3.775 | 139 |
+| Oktin, new kernels | 59.6412 | 2198 | 70.1 | 57.50 | 93.93 | 3.790 | 139 |
+| Control + stable suffix, archived | 79.9958 | 1639 | 41.9 | 56.51 | 94.48 | 3.188 | 280 |
+| New kernels + stable suffix | 59.8866 | 2189 | 53.5 | 56.84 | 93.62 | 3.172 | 280 |
+| New kernels + stable suffix + FP32 bulk router | 59.6132 | 2199 | 71.2 | 60.16 | 92.72 | 2.764 | 197 |
+| New kernels + stable suffix + FP32 target head | 59.9351 | 2187 | 72.7 | 56.84 | 93.67 | 3.132 | 294 |
+
+The control dispatches the previous worker paths from [211f29b](https://github.com/D4rk4/oktin/commit/211f29b914e949178c7056c8d1a327a5dfae83f6). Stable suffix means the prefill schedule from the [separate cache draft](https://github.com/D4rk4/oktin/pull/1) at `2efd111`. It changes the GEMM shapes near the prompt boundary. Reproducing those rows requires that schedule. All Oktin runs here used 4096-token chunks on SM_110a. vLLM used W4A4 experts and FP8 KV, Oktin used row-major NVFP4 experts and BF16 KV. All configurations got the three answerable document probes right. Shelf 5189 lies outside the input.
+
+The archived rows are previous HTTP captures on this same device. We rechecked their token digests and rescored their programs. The five fresh sequences ran serially in one isolated process, resetting the prefix cache and target graphs between modes. The first large allocation and the state of the CUDA allocator may differ across runs. There is one cold sample per configuration. The immediate repeat reused 131072 tokens on Oktin and 131008 on vLLM.
+
+The new kernels reduced TTFT by 26.0% on the original schedule and 25.1% with the stable suffix. In each pair all 14 answer texts and speculative acceptance counts matched. The stable-suffix run still takes 2.41 times as long as vLLM to first content. Code generation has no demonstrated speedup from these prefill changes.
+
+| Configuration | Paint | Dependencies | Records | Limiter | Accepted / proposed on code |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| vLLM | 23 | 97 | 100 | 100 | 768 / 1218 |
+| PR #145, before and after | 7 | 17 | 15 | 100 | 936 / 1198 |
+| Stable suffix, before and after | 7 | 79 | 94 | 100 | 778 / 1025 |
+| Stable suffix + FP32 bulk router | 7 | 81 | 9 | 100 | 819 / 1111 |
+| Stable suffix + FP32 target head | 21 | 79 | 94 | 100 | 788 / 1011 |
+
+The [Infernix Qwen4 design, D12](https://github.com/Wallawalla47/Infernix/blob/main/docs/maintainer/qwen4_35b_a3b-design.md) motivated the precision controls. The router experiment kept FP32 output for top-eight selection at 512 or more rows and rounded the shared gate to BF16. The head experiment stored the target projection accumulator as FP32 through argmax. Its 14 extra checks all came from interval painting. The remaining gap is 2 interval, 18 dependency and 6 record checks. A small number of different greedy choices can change a whole function. Each set of 100 checks evaluates a single generated program. The FP32 head prototype also ran on the three short warm-ups. The opt-in worker flag `OKTIN_Q4_INDEXED_FP32_HEAD=1` limits the change to indexed requests, keeping the previous short path.
+
+A separate host-staged diagnostic with the original schedule scored 139 with the original rounding, 174 with a single rounding after GDN normalization, gain and gate, and 179 with the FP32 bulk router alone. These runs used the same long prompts and omit the three short requests. Their times are excluded from the HTTP table.
+
+With the stable suffix and FP32 target head, a second diagnostic let the HC sigmoid, gated mean and residual update stay in FP32 until the final BF16 store. That configuration scored 162. Using FP32 routing at all widths and one final GDN rounding instead scored 120, hitting the 1536-token limit on paint. Combining those changes scored 165. All three kept 3/3 document answers. The worker retains the previous routing, HC and GDN rounding.
+
+The integrated FP32 head was then replayed against the same 11 long prompts. With the stable suffix all 11 texts, lengths, accepted and rejected counts matched the HTTP prototype. Rescoring reproduced 294/400. With the original PR schedule the integrated head scored 156/400 (7, 17, 32, 100). Both replays used host-staged lexical rows and are excluded from the timing table. With the stable suffix and FP32 target head we also rounded K and V to E4M3 at unit scale, converting back to BF16 for storage. That precision proxy scored 145/400 (7, 66, 46, 26). This isolates a rounding choice. It does not measure a compressed cache implementation. A final run with BF16 KV, the stable suffix, FP32 head and 2048-token blocks scored 269/400 (21, 100, 48, 100). All four replays got the three supported probes right.
+
+### Which writes disappear
+
+All large-batch paths are opt-in. The 128-token default, the speculative verifier, KV precision, the 512 winning index groups and the checkpoint stay unchanged. These are isolated CUDA event medians at 4096 rows, measured independently from the HTTP runs.
+
+| Operation | Previous ms | New ms | Removed temporary writes per call | Per 128K |
+| --- | ---: | ---: | ---: | ---: |
+| GDN convolution through SiLU, including history | 4.6756 | 0.6942 | 320 MiB | 300 GiB |
+| GDN RMSNorm through sigmoid gate | 6.0240 | 0.4331 | 192 MiB | 180 GiB |
+| Routed MLP, same grouped MMA path | 19.1755 | 15.1491 | 32 MiB | 40 GiB |
+
+We sampled [tegrastats](https://docs.nvidia.com/jetson/archives/r39.2.2/DeveloperGuide/AT/JetsonLinuxDevelopmentTools/TegrastatsUtility.html) every 500 ms over the common 40–90% interval of each cold request on the original schedule. At 4266 MHz, mean system-wide EMC bandwidth utilization went from 42.2% (76 samples) to 45.8% (58 samples). The device spent less time processing the request. These coarse samples cannot identify kernel bottlenecks or establish bandwidth saturation.
+
+The 520 GiB sum counts selected temporary stores for 32 full blocks, 30 GDN layers and 40 MLPs. It excludes corresponding reads, other intermediates, allocator effects and caches. It is an estimate from tensor shapes. Hardware DRAM traffic can differ.
+
+- Read a strided 8192-wide BF16 projection with three history rows. Slide four taps across four outputs per thread, then write the BF16 result. This skips the padded copy (64 MiB plus history), the FP32 convolution output and the FP32 SiLU output (128 MiB each). The stream copies the last three raw rows only after the kernel. Rollback still uses the original implementation.
+- Keep a 128-column head in one warp. Count just the FP32 gate input, sigmoid and final product at width 4096 (64 MiB each). Keep normal CUDA division and exponential precision, the contiguous FP32 reduction order and both intermediate BF16 roundings. The tests compare the BF16 bits on strided inputs, including partial tiles.
+- Feed aligned BF16 activations directly into the grouped gate/up projections. The previous widening to FP32 wrote 32 MiB per layer and the kernel split the widened values back into BF16 terms. The low term was zero. Two vector loads now stage 16 elements in half the shared memory. The down projection still uses two terms and keeps the FP32 sum. On a bank of 256 real experts the new path matched both the valid intermediates and the final FP32 outputs of the previous grouped kernel.
+
+### Related implementations and next experiments
+
+The four-tap activation follows the fusion used in [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d/blob/main/csrc/causal_conv1d_fwd.cu). [FLA](https://github.com/fla-org/flash-linear-attention/blob/main/fla/modules/norm/layernorm_gated.py) and [Mamba](https://github.com/state-spaces/mamba/blob/main/mamba_ssm/ops/triton/layernorm_gated.py) fuse gates with normalization. [Marlin](https://arxiv.org/abs/2408.11743) and its [kernel](https://github.com/IST-DASLab/marlin/blob/master/marlin/marlin_cuda_kernel.cu) illustrate vectorized staging and reuse across rows. The Qwen4 kernels here use the existing Oktin layouts and NVFP4 scale convention.
+
+A diagnostic replay with host-staged lexical rows timed the last full block at 2.10 s. Across layers, experts used 567 ms, sparse attention 392 ms, index selection 309 ms and GDN 319 ms. These timings include different memory residency from HTTP and identify candidates for further experiments.
+
+1. Tile the selected QK, softmax and PV operations using the [FlashAttention](https://arxiv.org/abs/2205.14135) online reduction. In each full sparse layer the current 4096 × 16 × 2051 score and probability tensors alone require about 769 MiB of writes. Eliminating both would save roughly 240 GiB of logical stores across this prompt. Check masking at a partial group and compare logits and program outputs after changing the reduction order.
+2. Combine causal masking and exact selection. [LiteTopK](https://arxiv.org/abs/2607.11976) and [RadiK](https://arxiv.org/abs/2501.14336) motivate avoiding global score passes. Require the exact 512 groups and the same order on ties before replacing the current selector. One FP32 score array for 4096 queries and 32768 groups already costs 512 MiB per layer.
+3. Compare a chunked [Gated DeltaNet](https://arxiv.org/abs/2412.06464) update with the recurrent kernel using the [WY representation](https://arxiv.org/abs/2406.06484). Measure the state at every chunk boundary, including the first token after a rejected suffix. This would change the accumulation order.
+
+## Earlier SM_110a bulk prefill experiments
 
 The bulk settings below are opt-in. The 128-token path remains available. All HTTP rows use the same 14 request bodies, matching token ID digests, the same checkpoint and up to seven DFlash2 proposals. The first large-chunk prototype changed grouped experts and sparse attention. The subsequent runs added the direct index kernel, four-tap convolution, recurrent prefill and the stable restart schedule in the companion prefix-cache draft. The last two columns measure four generated programs. Reported speed is the median of the four decode rates, so it depends on what the model generated.
 
@@ -149,7 +215,11 @@ python3 bench_long.py --url http://127.0.0.1:8000 --check-only
 python3 bench_long.py --url http://127.0.0.1:8000 > run.log
 python3 bench_long.py --url http://127.0.0.1:8000 --target-top1 > control.log
 python3 bench_cases.py > cases.jsonl
+# Feed the returned values from the separate sandbox to the quality check
+python3 bench_cases.py --score results.jsonl
 ```
+
+Record one JSON array per case in the original order, for example `["paint", 0, []]`. Indices restart at zero for each program. Use a two-element row such as `["paint", 1]` for a failed execution, including a timeout or a missing function. A returned JSON null is a value and can be correct for a cycle. The scorer rejects missing, extra and reordered rows. It exits with status 1 below 320/400. Each run must use a single configuration and a single generation per task.
 
 The third command is an additional Oktin diagnostic. The scripts emit model text and reference vectors without executing generated source. For each task we took the first fenced Python block or the entire answer if unfenced. An isolated, unprivileged, read-only container without networking ran `solve(*args)` with a 192 MiB memory limit and one CPU. We compared JSON values after sorting object keys. Errors and timeouts scored zero for that example. The CPU allowance was 0.2 s per example and 5 s for the 2,700-node chain. The reference vectors use seed 74113 in fixed task order.
 
