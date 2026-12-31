@@ -50,9 +50,39 @@ def load_experts(root, hidden, intermediate, count):
                  matrix(i, "down", hidden, intermediate)) for i in range(count)]
 
 
-def reference(experts, x, ids, weights, intermediate):
+def e2m1_table():
     values = [0., .5, 1., 1.5, 2., 3., 4., 6.]
-    lut = torch.tensor(values + [-v for v in values], device="cuda")
+    return torch.tensor(values + [-v for v in values], device="cuda")
+
+
+def check_packed_words(decode):
+    """Cover every four-nibble permutation independently of the reduction order."""
+    hidden, middle = 16, 16384
+    # Four packed words per row. An identity input selects exactly one nibble.
+    words = torch.arange(65536, device="cuda", dtype=torch.int32)
+    up = words.short().view(torch.uint8)
+    gate, down = torch.full_like(up, 0x22), torch.zeros_like(up)
+    scales = torch.full((middle,), 0x38, dtype=torch.uint8, device="cuda")  # E4M3FN +1
+    # SiLU(128) rounds to 128, so all expected scratch values are exact.
+    table = b"".join(struct.pack("=QQf4x", w.data_ptr(), scales.data_ptr(), g)
+                     for w, g in ((gate, 128.), (up, 1.), (down, 1.)))
+    desc = torch.tensor(list(table), dtype=torch.uint8, device="cuda")
+    x = torch.eye(hidden, device="cuda")
+    ids = torch.zeros(hidden, dtype=torch.int32, device="cuda")
+    weights = torch.ones(hidden, device="cuda")
+    mid = x.new_full((hidden, middle), torch.nan)
+    out = torch.empty_like(x)
+    rc = decode(desc.data_ptr(), 1, x.data_ptr(), ids.data_ptr(), weights.data_ptr(),
+                mid.data_ptr(), out.data_ptr(), hidden, 1, hidden, middle,
+                torch.cuda.current_stream().cuda_stream)
+    assert rc == 0, rc
+    shifts = torch.arange(0, 16, 4, device="cuda")
+    codes = ((words[:, None] >> shifts) & 15).view(middle, hidden)
+    assert torch.equal(mid.T, 128 * e2m1_table()[codes]), "wrong E2M1 sign, magnitude or nibble order"
+
+
+def reference(experts, x, ids, weights, intermediate):
+    lut = e2m1_table()
 
     def unpack(w, s, g):
         codes = torch.stack((w & 15, w >> 4), dim=-1).flatten(1)
@@ -198,6 +228,8 @@ def main():
     decode.restype = integer
     torch.manual_seed(42)
     torch.set_float32_matmul_precision("highest")
+    if args.suite:
+        check_packed_words(decode)
     for shape in cases(args):
         check(decode, args, *shape)
 

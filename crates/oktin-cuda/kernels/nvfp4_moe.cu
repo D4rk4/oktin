@@ -2,6 +2,9 @@
 // packed, and accumulate in FP32. Routing and the BF16 shared expert are external.
 #include <cuda_runtime.h>
 #include <stdint.h>
+#if CUDART_VERSION >= 11080
+#include <cuda_fp8.h>
+#endif
 
 namespace {
 constexpr int warps = 4;
@@ -16,17 +19,42 @@ struct Expert {
 static_assert(sizeof(Matrix) == 24 && sizeof(Expert) == 72, "NVFP4 ABI requires 64-bit pointers");
 
 __device__ __forceinline__ float e4m3(uint8_t b) {
+#if __CUDA_ARCH__ >= 890 && CUDART_VERSION >= 11080
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
+#else
     unsigned code = b & 127;
     if (code == 127) return __uint_as_float(0x7fc00000u);
     float v = code < 8 ? code * (1.0f / 512.0f)
                        : __uint_as_float((120u << 23) + (code << 20));
     return (b & 128) ? -v : v;
+#endif
 }
 
-// Map packed E2M1 nibbles to twice their magnitude in parallel.
-// Byte permute selects one of eight magnitudes per nibble.
-__device__ __forceinline__ uint32_t magnitudes(uint32_t codes) {
-    return __byte_perm(0x03020100u, 0x0c080604u, codes & 0x7777);
+// Assemble FP32 bits [hi[i], lo[i], 0, 0]. PRMT selector f sign-extends
+// byte 7, whose sign bit is always clear because x.w carries that sign.
+template <int I>
+__device__ __forceinline__ float expand(unsigned lo, unsigned hi) {
+    unsigned bits;
+    asm("prmt.b32 %0,%1,%2,%3;" : "=r"(bits) : "r"(lo), "r"(hi), "n"(0x40ff + I * 0x1100));
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float dot4(float sum, float4 x, unsigned codes) {
+    // Two byte lookups build the upper FP32 halfwords for four negative
+    // magnitudes (0, 1, 2, 3, 4, 6, 8, 12). The group scale halves them.
+    const unsigned sel = codes & 0x7777;
+    const unsigned lo = __byte_perm(0x40008000u, 0x4000c080u, sel);
+    const unsigned neg = __byte_perm(0xc0c0bf80u, 0xc1c1c0c0u, sel);
+    // A clear nibble sign picks 0x01, a set sign picks its sign extension (0).
+    unsigned positive;
+    asm("prmt.b32 %0,%1,%1,%2;" : "=r"(positive) : "r"(0x01010101u), "r"(codes));
+    const unsigned signed_hi = neg ^ (positive << 7);
+    const unsigned hi = signed_hi & 0x7fffffff;
+    const float w = __uint_as_float(__float_as_uint(x.w) ^ (signed_hi & 0x80000000u));
+    sum = fmaf(expand<0>(lo, hi), x.x, sum);
+    sum = fmaf(expand<1>(lo, hi), x.y, sum);
+    sum = fmaf(expand<2>(lo, hi), x.z, sum);
+    return fmaf(expand<3>(lo, hi), w, sum);
 }
 
 template <int Pitch = 1>
@@ -37,13 +65,7 @@ __device__ __forceinline__ float group_dot(const Matrix &m, int group, const flo
     for (int i = 0; i < 4; ++i) {
         const float4 v = x[i * Pitch];
         const unsigned codes = (i < 2 ? w.x : w.y) >> (16 * (i & 1));
-        const unsigned mag = magnitudes(codes);
-        const float u[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const unsigned sign = (codes << (28 - 4 * j)) & 0x80000000u;
-            sum = fmaf(__uint_as_float(__float_as_uint(u[j]) ^ sign), float((mag >> (8 * j)) & 255), sum);
-        }
+        sum = dot4(sum, v, codes);
     }
     return sum * (0.5f * e4m3(m.scales[group]));
 }
@@ -161,7 +183,7 @@ __global__ void down_staged(Batch p) {
 
     const int row = blockIdx.x * staged_warps + warp;
     float sum = 0.f;
-#pragma unroll 2
+#pragma unroll 8
     for (int i = 0; i < 8; ++i) {
         const Matrix &m = projection[i];
         if (!m.weight) continue;
