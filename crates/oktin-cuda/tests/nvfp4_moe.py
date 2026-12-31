@@ -166,13 +166,17 @@ def check(decode, args, hidden, intermediate, topk, available=128, *, tcgen05=Fa
     desc = torch.tensor(list(table), dtype=torch.uint8, device="cuda")
     # Keep all benchmark routes active. Only the two extra rows have masked routes.
     grouped = (hidden, intermediate, topk) == (2048, 512, 8)
-    tokens = max(16 if grouped else 1, args.prefill) + 2
+    # Exercise the last 128-token group and a partial second group.
+    minimum = (16 if tcgen05 else 131) if grouped else 1
+    tokens = max(minimum, args.prefill) + 2
     ids = torch.arange(tokens * topk, dtype=torch.int32).reshape(tokens, topk) % count
     if grouped:
         # Keep the first block spread. In the next, nine picks for expert zero
         # span two groups, including a duplicate in the last row.
         ids[8:16] = torch.arange(topk)
         ids[15, 1] = 0
+        if not tcgen05:
+            ids[16:32] = 0
     ids = ids.gather(1, torch.rand(ids.shape).argsort(1)).cuda()
     ids[-2, 0] = -1
     ids[-2, 2:3] = count
@@ -221,6 +225,8 @@ def check(decode, args, hidden, intermediate, topk, available=128, *, tcgen05=Fa
         # Reuse the first scratch row. On Thor the short call puts down
         # workspace directly after this row, overwriting later scratch slots.
         rows = [*range(8, 16), tokens - 2, tokens - 1]
+        if not tcgen05:
+            rows.extend([16, 31, 127, 128, 130])
         batch_mid = mid[rows]
         # Force the short planner on duplicates and masks, even when the
         # multi-block reference uses a different fallback for large batches.

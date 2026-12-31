@@ -143,7 +143,7 @@ __global__ void plan_routes(Batch p, int tokens, Plan *plan) {
     plan->routes[group][slot] = route;
 }
 
-// Two rows of inputs share the same packed weights. Keeping the calls for
+// Several rows of inputs share the same packed weights. Keeping the calls for
 // each matrix adjacent lets the compiler reuse the load and nibble decode.
 // Each route still uses the original lane assignment and FP32 reductions.
 template <int Rows>
@@ -194,6 +194,59 @@ __global__ void grouped_gate(Batch p, const Plan *plan) {
         else
             grouped_rows<1>(p, e, routes, tile);
     }
+}
+
+// Each prefill CTA plans 128 tokens. Assign each expert its own groups
+// of up to two routes. Atomics change the schedule, never the math.
+// Each route writes its own original slot and down still sums in order.
+constexpr int prefill_routes = 128 * 8;
+struct Prefill {
+    int n;
+    struct Pair {
+        int expert;
+        int routes[2];
+    } pairs[prefill_routes];
+};
+// Reuse the output buffer until down starts. Even the shortest prefill
+// here has 32 rows and every additional plan requires a new chunk.
+static_assert(sizeof(Prefill) <= 2 * 2048 * sizeof(float));
+
+__global__ void pair_prefill(Batch p, int tokens, Prefill *plans) {
+    __shared__ int count[256], offset[256], n;
+    const int t = threadIdx.x;
+    if (t < 256) count[t] = 0;
+    if (t == 0) n = 0;
+    __syncthreads();
+    const int route = blockIdx.x * prefill_routes + t;
+    const int id = route < tokens * 8 ? p.ids[route] : -1;
+    const bool valid = unsigned(id) < unsigned(p.count);
+    const int rank = valid ? atomicAdd(count + id, 1) : 0;
+    __syncthreads();
+    if (t < 256 && count[t]) offset[t] = atomicAdd(&n, (count[t] + 1) / 2);
+    __syncthreads();
+
+    Prefill &plan = plans[blockIdx.x];
+    if (t == 0) plan.n = n;
+    if (valid) {
+        auto &pair = plan.pairs[offset[id] + rank / 2];
+        if (!(rank & 1)) {
+            pair.expert = id;
+            if (rank + 1 == count[id]) pair.routes[1] = -1;
+        }
+        pair.routes[rank & 1] = route;
+    }
+}
+
+__global__ void prefill_gate(Batch p, const Prefill *plans) {
+    const Prefill &plan = plans[blockIdx.z];
+    if (blockIdx.y >= plan.n) return;
+    const auto &pair = plan.pairs[blockIdx.y];
+    const Expert &e = p.experts[pair.expert];
+    __shared__ Tile tile[2][4];
+    if (pair.routes[1] >= 0)
+        grouped_rows<2>(p, e, pair.routes, tile);
+    else
+        grouped_rows<1>(p, e, pair.routes, tile);
 }
 
 #ifdef OKTIN_TCGEN05
@@ -301,11 +354,21 @@ template <int H, int M, bool Stage = false>
 int launch(Batch p, int tokens, cudaStream_t s) {
     constexpr int rows = Stage ? staged_warps : warps;
     const dim3 block(32, rows);
-    if (Stage && tokens > 1 && tokens <= 8 && p.x != p.out) {
+    const auto x = uintptr_t(p.x), out = uintptr_t(p.out);
+    const bool separate = (x > out ? x - out : out - x) >= size_t(tokens) * p.hidden * sizeof(float);
+    if (Stage && tokens > 1 && tokens <= 8 && separate) {
         auto *plan = reinterpret_cast<Plan *>(p.out);
         plan_routes<<<1, 64, 0, s>>>(p, tokens, plan);
         if (auto err = cudaGetLastError(); err != cudaSuccess) return int(err);
         grouped_gate<<<dim3(64, tokens * 8), block, 0, s>>>(p, plan);
+    } else if (Stage && tokens >= 32 && p.count <= 256 && separate) {
+        auto *plans = reinterpret_cast<Prefill *>(p.out);
+        const int chunks = (tokens + 127) / 128;
+        pair_prefill<<<chunks, prefill_routes, 0, s>>>(p, tokens, plans);
+        if (auto err = cudaGetLastError(); err != cudaSuccess) return int(err);
+        // Sum of rounded up per-expert group counts, bounded without a sync.
+        const int pairs = (min(tokens, 128) * 8 + p.count) / 2;
+        prefill_gate<<<dim3(64, pairs, chunks), block, 0, s>>>(p, plans);
     } else {
         gate_up<H, M, Stage><<<dim3(p.middle / rows, tokens, p.topk), block, 0, s>>>(p);
     }

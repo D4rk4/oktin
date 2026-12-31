@@ -64,6 +64,30 @@ def check_gdn(weights, prefix, c, api, x):
         assert (err < .02).all() and state_err < .02
 
 
+def check_sparse(layer):
+    """Match the original BF16 gather and both matrix products bit for bit."""
+    a = layer.attn
+    device = a.keys.device
+    if (a.h, a.k, a.d) != (16, 2, 256):
+        return
+    for n in (8, 32, 128):
+        rows = torch.randint(0, 24, (n, 2051), device=device)
+        valid = torch.rand(rows.shape, device=device) > 0.3
+        valid[:, 0] = True
+        rows.masked_fill_(~valid, 0)
+        q = torch.randn(n, a.h, a.d, device=device, dtype=a.keys.dtype)
+        groups = q.view(n, a.k, a.h // a.k, a.d)
+
+        def gather(cache):
+            return cache.index_select(0, rows.flatten()).view(n, -1, a.k, a.d).transpose(1, 2)
+
+        scores = (groups @ gather(a.keys).transpose(-1, -2)).float().mul_(a.d ** -0.5)
+        probs = scores.masked_fill_(~valid[:, None, None], -torch.inf).softmax(-1)
+        expected = (probs.to(q.dtype) @ gather(a.values)).reshape(n, -1)
+        actual = a._sparse(q, rows, valid)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 @torch.inference_mode()
 def run():
     root = Path(os.environ["CK"])
@@ -86,6 +110,7 @@ def run():
             ref = forward(0, len(x))
             layer.reset()
             if kind == "full_attention":
+                check_sparse(layer)
                 # Dropping the index is safe only when the entire request fits.
                 p = pos.ids[:c.indexer_budget]
                 dense = layer(x[:len(p)], p, p, pos.angles(p), len(p), indexed=False)

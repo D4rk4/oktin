@@ -183,8 +183,21 @@ class Attention:
 
     def _sparse(self, q, rows, valid):
         n, width = rows.shape
+        # Gather into the batch layout used by both matrix products. Folding
+        # the two KV heads after a transpose otherwise copies the whole cache
+        # selection a second time. Small batches can change the BF16 QK
+        # reduction when the strides change, so keep their original layout.
+        direct = self.api.thor and n >= 32 and (self.h, self.k, self.d, width) == (16, 2, 256, 2051)
+        if direct:
+            heads = self.positions.ids[:self.k, None]
+            indices = (rows[:, None] * self.k + heads).flatten()
+
         def gather(cache):
+            if direct:
+                data = cache.view(-1, self.d).index_select(0, indices)
+                return data.view(n, self.k, width, self.d)
             return cache.index_select(0, rows.flatten()).view(n, width, self.k, self.d).transpose(1, 2)
+
         q = q.view(n, self.k, self.h // self.k, self.d)
         scores = q @ gather(self.keys).transpose(-1, -2)
         scores = scores.float().mul_(self.d ** -0.5).masked_fill_(~valid[:, None, None], -torch.inf)

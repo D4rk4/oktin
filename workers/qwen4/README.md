@@ -44,7 +44,7 @@ The example binds to container loopback. For network access configure Edge authe
 
 ## Routed expert precision
 
-The default `OKTIN_CUDA_NVFP4_MOE=w4a32` keeps the FP32 arithmetic of the original packed kernel. With hidden size 2048, expert width 512 and top-k 8, verification blocks of 2–8 tokens now group routes on the GPU. Pairs of routes for the same expert share the packed gate and up loads. The down projection retains the original slot order and reduction tree. Other shapes and long prefills continue to use the original path.
+The default `OKTIN_CUDA_NVFP4_MOE=w4a32` keeps the FP32 arithmetic of the original packed kernel. With hidden size 2048, expert width 512 and top-k 8, verification blocks of 2–8 tokens now group routes on the GPU. Pairs of routes for the same expert share the packed gate and up loads. The down projection retains the original slot order and reduction tree. With 32 or more prefill tokens and at most 256 experts, the same geometry now pairs routes in chunks of up to 128 tokens. Other shapes and lengths retain the original path.
 
 For the experimental Thor W4A16 path, build with `--build-arg OKTIN_CUDA_ARCH=sm_110a` (CUDA 13.2 or newer) and run with `-e OKTIN_CUDA_NVFP4_MOE=w4a16`. These choices are independent of `OKTIN_SPECULATIVE`. The loader rejects an unsupported build, device or shape. Tiling the weights and scales at load time preserves the on-disk checkpoint and packed size. A tiled table always uses the matching kernels, including for single-token decode and prefill tails.
 
@@ -80,6 +80,7 @@ These are single-client HTTP measurements on one SM_110 GPU with RadixArk/Qwen4-
 | Oktin + Edge, grouped W4A32 and DFlash2 with INT8 screening and BF16 reranking | 76.31 | 181 | 266/400 |
 | Oktin + Edge, same with interleaved BF16 attention input weights | 78.26 | 183 | 266/400 |
 | Oktin + Edge, compact GDN replay and adjusted DFlash2 cutoff | 82.22 | 183 | 266/400 |
+| Oktin + Edge, paired prefill routes and head-major sparse gather | 82.01 | 152 | 266/400 |
 
 Run `smoke.py --bench-code` to exercise the same prompts. The first run includes first-use CUDA graph capture.
 
@@ -90,8 +91,9 @@ Run `smoke.py --bench-code` to exercise the same prompts. The first run includes
 | DFlash2 screening | 59.02, 76.80, 76.31 | 65.44, 75.92, 75.99 |
 | Interleaved attention | 60.45, 78.26, 78.61 | 67.24, 78.33, 78.51 |
 | Compact replay and adjusted cutoff | 62.28, 82.22, 82.52 | 71.11, 82.34, 84.20 |
+| Paired prefill | 62.26, 82.01, 83.96 | 70.86, 82.10, 82.76 |
 
-The last four optimizations retained all four generated code answers byte for byte. The latest first-run median is 5.1% above the interleaved build and 12.5% below the earlier vLLM median. Short graphs cover accepted prefix lengths 1 through 8. The verifier reads its decisions in one host transfer. The vocabulary projection at eight rows measured 4.17 ms with BF16 MMA and 6.94 ms with PyTorch in the cold-weight CUDA microbenchmark. Routed projections still use W4A32 math. The vLLM baseline uses W4A4 experts, several FP8 projections and adaptive verification.
+The last five optimizations retained all four generated code answers byte for byte. The final first-run median is 4.8% above the interleaved build and 12.7% below the earlier vLLM median. Paired prefill reduced first-token latency on this workload from 183 to 152 ms. Short graphs cover accepted prefix lengths 1 through 8. The verifier reads its decisions in one host transfer. The vocabulary projection at eight rows measured 4.17 ms with BF16 MMA and 6.94 ms with PyTorch in the cold-weight CUDA microbenchmark. Routed projections still use W4A32 math. The vLLM baseline uses W4A4 experts, several FP8 projections and adaptive verification.
 
 The four code prompts each exercise 100 cases against a single generated function. The harness extracts the first Python block. Interval painting, dependency scheduling, escaped log parsing and rate limiting respectively scored 39/49/78/100 on the last build, 39/49/73/100 with the first MMA build, 7/100/78/40 initially and 22/100/23/100 with vLLM. The initial Oktin paint answer contained four blocks. Its last block scored 100 when examined separately. The later dependency scheduler ignored some prerequisites and counted unrelated nodes. The rate limiter now caches earlier decisions correctly. These scores are sensitive to formatting, the generated algorithm and small logit changes. They cannot establish a general quality ranking.
 
@@ -135,6 +137,10 @@ The experiments drew on the [Transformers router](https://github.com/huggingface
 - Ze-Wei Liou, Harris Nover, Amey Naik, Andrii Skliar, Igor Shovkun, Ido Shahaf and Tri Dao, [ReplaySSM: Cache SSM Inputs, Not State](https://arxiv.org/abs/2610.13778). This is the background for carrying small per-token data across rounds. We store the computed update factors so the replay skips the original dot product.
 - Haiyu Wang, Sai Qian Zhang, Zechun Liu and Steven Li, [HybridSpec: Throughput-Aware Speculative Decoding for Hybrid GDN-MoE Models](https://arxiv.org/abs/2611.04055), §3, and Hongyu Li, Kuan Liu, Hong Huang, Huimin Lu, Yuan Chen and Xiaoyu Shen, [How Much Speedup Is Left for Speculative Decoding on MoE Models?](https://arxiv.org/abs/2612.47734). We compared prefix value with measured verification cost on this GPU. The Thor implementation uses a fixed confidence cutoff and the original greedy verifier. It omits two-stage routing and expert pruning.
 - Kexin Chu, Yang Zhou and Wei Zhang, [MarginGate: Sparse Margin-Triggered Verification for Batch-Invariant LLM Inference](https://arxiv.org/abs/2605.30218). The distinction between numerical consistency and quality motivated checking near ties separately. We keep verification inside one attention length bucket and do not implement a margin gate.
+
+### Long contexts
+
+See [128K prefill, decode and retrieval](LONG_CONTEXT.md) for the single-client Thor measurements, the effect of pairing prefill routes, exactness checks for sparse gathering and research references. These runs exceed the dense budget and use target-only decoding.
 
 ## Check
 
