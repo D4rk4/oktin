@@ -154,6 +154,7 @@ def check(decode, args, hidden, intermediate, topk, available=128):
         assert rel < 2e-5, name
         torch.testing.assert_close(actual, expected, rtol=1e-4, atol=2e-5)
 
+    batch_out = out.clone()
     for n in sorted({1, args.prefill}):
         out[:n].fill_(torch.nan)
         mid[:n].fill_(torch.nan)
@@ -161,6 +162,7 @@ def check(decode, args, hidden, intermediate, topk, available=128):
             benchmark(run, n)
         else:
             run(n)
+        assert torch.equal(out[:n], batch_out[:n]), "expert output changed with token count"
         torch.testing.assert_close(out[:n], ref_out[:n], rtol=1e-4, atol=2e-5)
 
 

@@ -196,7 +196,7 @@ extern "C" int oktin_qwen4_gemm(const void *x, const void *w, void *out, int tok
         return int(cudaGetLastError());
     }
     if (!x || !w || !out || (uintptr_t(x) | uintptr_t(w)) % alignof(uint4) || uintptr_t(out) % 2 ||
-        tokens < 2 || tokens > 8 || rows <= 0 || rows % 16 || (hidden != 2048 && hidden != 4096))
+        tokens < 1 || tokens > 8 || rows <= 0 || rows % 16 || (hidden != 2048 && hidden != 4096))
         return int(cudaErrorInvalidValue);
     auto s = static_cast<cudaStream_t>(stream);
     if (rows >= 65536) return launch_gemm<16>(x, w, out, tokens, rows, hidden, s);

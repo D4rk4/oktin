@@ -7,6 +7,7 @@ from time import perf_counter
 import torch
 
 from codec import Codec
+from dflash import confident_prefix
 from model import Model
 from run import Engine
 from speculative import Greedy, load_draft
@@ -41,11 +42,40 @@ def check_replay(model, draft, prompt):
         actual = draft.propose_graph(h, tokens, start)
         if start:
             rows = draft.pos[start:end + draft.width + 1]
-            expected = draft._block(h, tokens[-1:], rows)
+            expected = confident_prefix(*draft._block(h, tokens[-1:], rows))
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         start = end
     assert set(draft.graphs) == set(widths)
     print("DFlash2 replay matches eager proposals for every accepted length", flush=True)
+
+
+def check_rows(model, prompt, continuation):
+    """Compare the full vocabulary at fixed positions, independent of draft quality."""
+    prefix = model.positions.ids.new_tensor(prompt)
+    suffix = prefix.new_tensor(continuation[:72])
+
+    def forward(width):
+        model.reset()
+        pos = model.positions.ids
+        model(prefix, pos[:len(prefix)], len(prefix), False)
+        result = []
+        start = len(prefix)
+        for block in suffix.split(width):
+            end = start + len(block)
+            result.append(model(block, pos[start:end], 512, False, verify=True))
+            start = end
+        return torch.cat(result)
+
+    single = forward(1)
+    for width in (3, 8):
+        batch = forward(width)
+        different = single.argmax(-1) != batch.argmax(-1)
+        kl = torch.nn.functional.kl_div(batch.log_softmax(-1), single.softmax(-1), reduction="batchmean")
+        print(f"rows={width} positions={len(single)} changed_top1={different.sum().item()} "
+              f"changed_logits={(single != batch).sum().item()} kl={kl.item():.6g}", flush=True)
+        assert torch.isfinite(batch).all() and torch.isfinite(single).all()
+        if model.api.thor and model.c.hidden_size == 2048 and model.c.hc_count == 4:
+            assert not different.any(), "Qwen4 MoE greedy verification changed a code token"
 
 
 def check(root, model, api, codec):
@@ -87,6 +117,8 @@ def check(root, model, api, codec):
             print(f"{mode} {case} n={size} accepted={ratio} tokens/step={(size-1)/rounds:.2f} target_prefix={match} wall_s={elapsed:.3f}"
                   f" decode={speed:.2f} output={codec.decode(ids)[:30]!r}", flush=True)
             assert len(ids) == size and (case != "literal" or ids == expected)
+            if mode == "off" and case == "code":
+                check_rows(model, prompt, ids)
         engine.greedy = None
         del draft
         gc.collect()

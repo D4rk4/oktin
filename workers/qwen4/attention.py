@@ -10,6 +10,21 @@ def norm(x, gain, eps):
     return (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * gain).to(x.dtype)
 
 
+def stream_norm(api, x, gain, eps):
+    """Normalize BF16 streams using a fixed reduction tree for each row."""
+    tokens, count, hidden = x.shape
+    if (x.dtype != torch.bfloat16 or gain.dtype != torch.float32 or
+            gain.shape != (count, hidden) or not gain.is_contiguous()):
+        raise ValueError("invalid stream normalization tensors")
+    x = x.contiguous()
+    out = torch.empty_like(x)
+    rc = api.oktin_q4_hc_norm(x.data_ptr(), gain.data_ptr(), out.data_ptr(), tokens, count, hidden,
+                              eps, torch.cuda.current_stream().cuda_stream)
+    if rc:
+        raise RuntimeError(f"CUDA stream normalization failed ({rc})")
+    return out
+
+
 def append_history(history, rows, rewind):
     padded = torch.cat((history, rows))
     history.copy_(padded[len(rows):])
@@ -146,6 +161,14 @@ class Attention:
         rows = torch.cat((rows, tail), 1).masked_fill_(~valid, 0)
         return rows, valid
 
+    def _head_norm(self, x, gain):
+        # The two KV heads of the 35B checkpoint make a very short reduction.
+        # A shape-dependent RMS rounding error here persists in the key cache.
+        n = len(x)
+        if self.api.thor and self.d == 256 and n < 8:
+            x = F.pad(x, (0, 0, 0, 0, 0, 8 - n))
+        return norm(x, gain, self.c.rms_norm_eps)[:n]
+
     def _sparse(self, q, rows, valid):
         n, width = rows.shape
         def gather(cache):
@@ -156,7 +179,7 @@ class Attention:
         return (scores.softmax(-1).to(q.dtype) @ gather(self.values)).reshape(n, -1)
 
     def __call__(self, x, pos, angles, limit, indexed=True, rewind=None):
-        n, eps = len(x), self.c.rms_norm_eps
+        n = len(x)
         if indexed:
             qg, k, v, iq, ik = project(self.api, x, self.inp).split(self.parts, -1)
             selection = self._index(iq, ik, pos, angles, limit)
@@ -167,8 +190,8 @@ class Attention:
             qg, k, v = project(self.api, x, self.inp[:sum(parts)]).split(parts, -1)
             selection = None
         q, gate = qg.view(n, self.h, 2 * self.d).chunk(2, -1)
-        q = rotary(norm(q, self.gains[0], eps), angles)
-        k = rotary(norm(k.view(n, self.k, self.d), self.gains[1], eps), angles)
+        q = rotary(self._head_norm(q, self.gains[0]), angles)
+        k = rotary(self._head_norm(k.view(n, self.k, self.d), self.gains[1]), angles)
         self.keys.index_copy_(0, pos, k)
         self.values.index_copy_(0, pos, v.view(n, self.k, self.d))
         if selection is None:

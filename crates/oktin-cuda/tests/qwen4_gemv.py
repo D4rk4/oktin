@@ -69,7 +69,7 @@ def check(lib, w, tokens, bench=False):
         assert run(*ptrs, 0, h, stream) == 1 and run(*ptrs, n, 1024, stream) == 1
     else:
         run, shape, shift = lib.oktin_qwen4_gemm, (tokens, n, h), 8
-        for bad in ((1, n, h), (9, n, h), (tokens, 0, h), (tokens, n-1, h), (tokens, n, 1024)):
+        for bad in ((0, n, h), (9, n, h), (tokens, 0, h), (tokens, n-1, h), (tokens, n, 1024)):
             assert run(*ptrs, *bad, stream) == 1
         if torch.cuda.get_device_capability()[0] < 8:
             assert run(*ptrs, *shape, stream) == 801  # cudaErrorNotSupported
@@ -86,6 +86,11 @@ def check(lib, w, tokens, bench=False):
         return y
 
     native()
+    if tokens > 1:
+        single = torch.empty_like(y)
+        for token, row in zip(x.split(1), single.split(1)):
+            assert run(token.data_ptr(), w.data_ptr(), row.data_ptr(), 1, n, h, stream) == 0
+        assert torch.equal(single, y), "verification projection changed with row count"
     # Limit temporary FP32 storage for the vocabulary projection.
     ref = torch.cat([linear(x.float(), part.float()) for part in w.split(4096)], dim=1)
     diff = y.float() - ref

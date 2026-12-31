@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import torch
 
 from attention import append_history
-from speculative import Greedy, load_draft
+from dflash import confident_prefix
+from model import select_experts
+from speculative import Greedy, dense_limit, load_draft
 
 
 class Target:
@@ -51,6 +53,20 @@ class Draft:
         return torch.tensor(proposal)
 
 
+class RoutingTest(unittest.TestCase):
+    def test_routing_keeps_checkpoint_precision_and_optional_normalization(self):
+        logits = torch.tensor([[10., 10.01, 7., 1.], [3., 2., 4., 1.]], dtype=torch.bfloat16)
+        self.assertEqual(logits[0, 0], logits[0, 1])
+        for renorm in (False, True):
+            probs, ids = select_experts(logits, 2, renorm)
+            self.assertEqual(ids[0].sort().values.tolist(), [0, 1])
+            self.assertEqual(ids[1].tolist(), [2, 0])
+            expected = logits.double().softmax(-1).gather(1, ids)
+            if renorm:
+                expected /= expected.sum(-1, keepdim=True)
+            torch.testing.assert_close(probs, expected.float())
+
+
 class GreedyTest(unittest.TestCase):
     def test_off_does_not_open_any_weights(self):
         self.assertIsNone(load_draft("off", None, None, None))
@@ -75,6 +91,17 @@ class GreedyTest(unittest.TestCase):
             proposals = sum((max(0, limit - 2) + width - 1) // width for limit in limits)
             self.assertEqual(2 * len(limits) + targets, model.calls)
             self.assertEqual(proposals, draft.blocks)
+
+    def test_draft_confidence_truncates_only_the_suffix(self):
+        tokens = torch.arange(7)
+        for probabilities, count in (([1.] * 7, 7), ([.5] * 7, 2), ([.01] + [1.] * 6, 1)):
+            kept = confident_prefix(tokens, torch.tensor(probabilities))
+            self.assertEqual(kept.tolist(), tokens[:count].tolist())
+
+    def test_dense_graph_capacity_matches_decode_and_handles_crossings(self):
+        for end, expected in ((7, 512), (512, 512), (513, 1024), (1025, 2048)):
+            self.assertEqual(dense_limit(end, 2048), expected)
+        self.assertEqual(dense_limit(31, 32), 32)
 
     def test_one_remaining_token_skips_draft(self):
         target, draft = Target(), Draft(0)

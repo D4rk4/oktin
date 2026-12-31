@@ -17,7 +17,7 @@ The loader accepts the `qwen4_moe_text` and `qwen4_moe` text layouts. It reads l
 | Output gate | Sigmoid or SiLU |
 | Indexed attention | One index KV head, aligned compressed blocks, partial NeoX RoPE |
 
-Tested end to end on Jetson AGX Thor with RadixArk/Qwen4-35B-A3B-NVFP4. Other compatible shapes have kernel coverage only. Unsupported quantization layouts and missing tensors fail at startup. SM_110 uses BF16 GEMV for one token and BF16 Tensor Core projections for aligned verification and draft blocks of 2–8 tokens at input widths 2048 and 4096. The 8192-wide hyper-connection down projection uses one fixed reduction order for 1–8 tokens and 256 or 260 outputs. Other shapes fall back to PyTorch. The routed kernel reads packed weights and accumulates in FP32. It implements weight-only inference, with different rounding from W4A4 engines.
+Tested end to end on Jetson AGX Thor with RadixArk/Qwen4-35B-A3B-NVFP4. Other compatible shapes have kernel coverage only. Unsupported quantization layouts and missing tensors fail at startup. SM_110 uses the same tiled BF16 Tensor Core projection for 1–8 rows at input widths 2048 and 4096 when the output is at least 2048 and divisible by 16. Single-row projections outside these tile sizes can use BF16 GEMV. The 8192-wide hyper-connection down projection uses one fixed reduction order for 1–8 tokens and 256 or 260 outputs. Other shapes fall back to PyTorch. The routed kernel reads packed weights and accumulates in FP32. It implements weight-only inference, with different rounding from W4A4 engines.
 
 ## Run
 
@@ -35,7 +35,7 @@ docker run --rm --name oktin-q4 --runtime=nvidia \
   -e OKTIN_CONTEXT=32768 -e OKTIN_SPECULATIVE=off \
   --tmpfs /tmp/oktin-qwen4:mode=0700 -d oktin-q4
 docker exec oktin-q4 python3 smoke.py --url http://127.0.0.1:8080 \
-  --alias example/chat --tools --bench --long 4096
+  --alias example/chat --tools --bench-code --long 4096
 ```
 
 The example binds to container loopback. For network access configure Edge authentication and binding explicitly. Keep the socket in a private, ephemeral directory. Each worker advertises its own public names, including slash-qualified IDs. The daemon alias flag does not apply to a dedicated worker.
@@ -48,7 +48,7 @@ The worker consumes the global `OKTIN_SPECULATIVE` selection. Omission or `off` 
 
 - `ngram` reuses the bounded suffix proposer from Oktin's protocol crate.
 - `mtp` needs the checkpoint's single BF16 prediction layer with shared target embeddings and head.
-- `dflash2` needs a separately mounted `OKTIN_DFLASH2_DIR` containing a compatible causal, eight-position DFlash2 SafeTensors snapshot. It uses a greedy path through the candidate scores.
+- `dflash2` needs a separately mounted `OKTIN_DFLASH2_DIR` containing a compatible causal, eight-position DFlash2 SafeTensors snapshot. It proposes up to seven tokens along the greedy path through the candidate scores and truncates low-confidence suffixes before verification.
 
 Only greedy requests whose full prompt and output budget fit within the dense attention budget use drafts. Other requests use the ordinary target path. The target verifies every proposed block. A mismatch restores the accepted recurrent and convolution state. Future KV slots stay masked until overwritten. Batch-dependent numerical rounding may change greedy ties.
 
@@ -64,12 +64,25 @@ These are single-client HTTP measurements on one SM_110 GPU with RadixArk/Qwen4-
 | Oktin + Edge, off, initial | 33.72 | 238 | 361/400 |
 | Oktin + Edge, DFlash2 K=7, initial | 45.75 | 237 | 225/400 |
 | Oktin + Edge, DFlash2 K=7, BF16 MMA and proposal graphs | 53.33 | 236 | 261/400 |
+| Oktin + Edge, DFlash2 up to K=7, shared activation tiles and adaptive verification | 67.36 | 203 | 266/400 |
 
-The last row measured 47.50, 55.02 and 53.33 tokens/s. Short graphs cover accepted prefix lengths 1 through 8. The verifier obtains its decisions in one host transfer and restores only rejected state. The vocabulary projection at eight rows measured 4.17 ms with BF16 MMA and 6.94 ms with PyTorch in the cold-weight CUDA microbenchmark. Expert routing still uses W4A32 math. The vLLM baseline uses W4A4 experts, several FP8 projections and adaptive verification.
+Run `smoke.py --bench-code` to exercise the same prompts. The last build measured 52.70, 67.36 and 68.17 tokens/s, including first-use CUDA graph capture. The first MMA build measured 47.50, 55.02 and 53.33 tokens/s. Short graphs cover accepted prefix lengths 1 through 8. The verifier reads its decisions in one host transfer, then on a mismatch restores the pre-block recurrent state and reapplies only the accepted prefix. The vocabulary projection at eight rows measured 4.17 ms with BF16 MMA and 6.94 ms with PyTorch in the cold-weight CUDA microbenchmark. Routed projections still use W4A32 math. The vLLM baseline uses W4A4 experts, several FP8 projections and adaptive verification.
 
-The four code prompts each exercise 100 cases against a single generated function. The harness extracts the first Python block. Interval painting, dependency scheduling, escaped log parsing and rate limiting respectively scored 39/49/73/100 with the new kernels, 7/100/78/40 initially and 22/100/23/100 with vLLM. The initial Oktin paint answer contained four blocks. Its last block scored 100 when examined separately. The later dependency scheduler ignored some prerequisites and counted unrelated nodes. These scores are sensitive to formatting, the generated algorithm and small logit changes. They cannot establish a general quality ranking.
+The four code prompts each exercise 100 cases against a single generated function. The harness extracts the first Python block. Interval painting, dependency scheduling, escaped log parsing and rate limiting respectively scored 39/49/78/100 on the last build, 39/49/73/100 with the first MMA build, 7/100/78/40 initially and 22/100/23/100 with vLLM. The initial Oktin paint answer contained four blocks. Its last block scored 100 when examined separately. The later dependency scheduler ignored some prerequisites and counted unrelated nodes. The rate limiter now caches earlier decisions correctly. These scores are sensitive to formatting, the generated algorithm and small logit changes. They cannot establish a general quality ranking.
 
-In a forced-prefix rate-limiter check the eighth token flipped between two and three newlines when verifying eight rows together. Changing only the 8192-wide hyper-connection down projection to the single-row computation restored the single-token decision. The new fixed-order down kernel removed that difference in this case. The Russian literal and exact 4096-token retrieval checks still failed in the HTTP smoke test.
+In a forced-prefix rate-limiter check the eighth token flipped between two and three newlines when verifying eight rows together. Changing only the 8192-wide hyper-connection down projection to the single-row computation restored the single-token decision. The new fixed-order down kernel removed that difference in this case. Both the Russian literal and the exact 4096-token retrieval check failed on the first MMA build.
+
+### Verification cost and accuracy
+
+Eight routes per token used to read the same activation repeatedly. At hidden size 2048, expert width 512 and top-k 8, eight warps now share a transposed tile of inputs. The down projection stages all eight expert descriptors and route coefficients before the ordered FP32 sum. In a rotating 128-expert microbenchmark, the median fell from 784 to 571 µs for eight rows and from 100 to 81 µs for one. The intermediate and output tensors matched the prior implementation bit for bit. On real weights the output relative L2 error against the FP32 reference was 2.7e-7.
+
+With BF16 router output, the eighth and ninth logits tied at 7,489 of 22,680 layer/token positions during prefill of the four code prompts. Computing the same dot products with FP32 output changed the set of selected experts at 4,535 positions. Sorting already rounded scores stably left all sets unchanged. In the FP32 router experiment the code checks fell to 164/400, including a rate limiter that rejected every repeat request. We kept BF16 logits with FP32 softmax and expert accumulation. Short router projections and query/key RMS reductions use a fixed eight-row shape on Thor. PLE and HC use the same normalization kernel.
+
+A shape-dependent change in a single normalized KV element changed a later greedy decision on one fixed input. After stabilizing the RMS reduction, a teacher-forced check held 72 continuation tokens fixed on each of three code prompts. All vocabulary logits matched across widths 1, 3 and 8 at those 216 positions. This checks row consistency independently of code correctness. It does not imply equality for arbitrary prompts or with the vLLM precision path.
+
+A separate profiling process with the experimental FP32 router timed the same three short requests with active lexical rows staged from host memory outside the timed regions. With all seven proposals the verifier took about 55 ms per round. Cutting the verification prefix when the product of selector probabilities drops below 0.15 reduced this to about 49 ms. The drafter used about 10 ms and state restoration about 1.5 ms. The three 384-token sequences matched the full-width run. The cutoff is a heuristic calibrated on Thor. It uses probabilities normalized over shortlisted candidates and never overrides a target decision.
+
+The experiments drew on the [Transformers router](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py), [Strata's Qwen4 drafting and tap notes](https://github.com/SafeGuardian/strata/blob/main/docs/QWEN4_35B.md), [TensorFold's same-precision Thor results](https://github.com/ashhart/TensorFold/issues/6281) and [TandemEngine's teacher-forced evaluation](https://github.com/TandemLLM/TandemEngine/blob/main/docs/qwen4-35b-a3b.md). Their workloads and precision choices differ.
 
 ## Check
 

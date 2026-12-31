@@ -11,6 +11,18 @@ from attention import norm, rotary
 from weights import project
 
 
+def confident_prefix(tokens, probabilities):
+    """Stop when the greedy path through the selector becomes unlikely."""
+    # The selector normalizes over its shortlist. This is a cost heuristic only.
+    # The target still verifies every token. Always try at least one successor.
+    confidence = 1.0
+    for i, probability in enumerate(probabilities.tolist()):
+        confidence *= probability
+        if confidence < 0.15:
+            return tokens[:max(1, i)]
+    return tokens
+
+
 class DynamicConv:
     """Two causal taps, with the same normalized input predicting both kernels."""
     def __init__(self, read, prefix, h, group):
@@ -142,7 +154,11 @@ class DFlash:
         for best in scores.argmax(-1).unbind():
             index = best.index_select(0, index)
             path.append(index)
-        return ids.gather(1, torch.stack(path)).flatten()
+        path = torch.stack(path)
+        # Each chosen predecessor defines the candidates for the next row.
+        previous = torch.cat((anchor.new_zeros((1, 1)), path[:-1]))
+        selected = scores.gather(1, previous[:, :, None].expand(-1, 1, self.k)).squeeze(1)
+        return ids.gather(1, path).flatten(), selected.softmax(-1).amax(1)
 
     def _block(self, hidden, anchor, rows, view=None):
         context = norm(F.linear(hidden, self.fc), self.hidden_norm, self.eps)
@@ -196,4 +212,4 @@ class DFlash:
             view = slice(max(0, end - self.window + 1), stop)
             result = self._block(hidden, ids[-1:], rows, view)
         self.filled = end
-        return result
+        return confident_prefix(*result)

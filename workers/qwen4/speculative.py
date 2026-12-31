@@ -23,6 +23,12 @@ def load_draft(mode, root, model, api):
     raise ValueError("this worker supports off, ngram, mtp and dflash2")
 
 
+def dense_limit(end, capacity):
+    # The SDPA reduction can change with the KV span. Pick the same bucket
+    # regardless of how many proposed tokens survived the confidence cutoff.
+    return min(capacity, max(512, 1 << (end - 1).bit_length()))
+
+
 class Greedy:
     """Verify one anchor and its proposed successors in a causal target pass."""
     def __init__(self, model, draft, graph):
@@ -47,10 +53,7 @@ class Greedy:
         n = len(ids)
         self.ids[:n].copy_(ids)
         self.pos[:n].copy_(self.target.positions.ids[start:start+n])
-        # Limit the steady-state attention scan without multiplying tail graphs.
-        limit = self.limit
-        if n == len(self.ids) and start + n <= 512:
-            limit = min(limit, 512)
+        limit = dense_limit(start + n, self.limit)
         args = self.ids[:n], self.pos[:n], limit, False, self.draft.layers, True
         if self.graphs is None:
             return self._record(args)

@@ -4,8 +4,16 @@ import math
 import torch
 import torch.nn.functional as F
 
-from attention import Attention, Conv, Delta, Positions, append_history, norm
+from attention import Attention, Conv, Delta, Positions, append_history, stream_norm
 from weights import Experts, Weights, project
+
+
+def select_experts(logits, k, renorm):
+    # Keep checkpoint precision for logits and FP32 for the softmax and expert sum.
+    values, ids = logits.float().softmax(-1).topk(k)
+    if renorm:
+        values = values / values.sum(-1, keepdim=True)
+    return values, ids
 
 
 class Mixer:
@@ -25,13 +33,7 @@ class Mixer:
     def __call__(self, x):
         if x.shape[1:] != (self.n, self.h) or x.dtype != torch.bfloat16:
             raise ValueError("expected BF16 hyper-connection streams")
-        x = x.contiguous()
-        stream = torch.cuda.current_stream().cuda_stream
-        streams = torch.empty_like(x)
-        rc = self.api.oktin_q4_hc_norm(x.data_ptr(), self.gain.data_ptr(), streams.data_ptr(),
-                                      len(x), self.n, self.h, self.eps, stream)
-        if rc:
-            raise RuntimeError(f"CUDA stream normalization failed ({rc})")
+        streams = stream_norm(self.api, x, self.gain, self.eps)
         low = project(self.api, streams.flatten(1), self.down) / self.n
         scale = None
         if self.inject:
@@ -40,7 +42,7 @@ class Mixer:
         gate = F.linear(F.silu(low), self.up).contiguous()
         mixed = x.new_empty((len(x), self.h))
         rc = self.api.oktin_q4_hc_mix(streams.data_ptr(), gate.data_ptr(), mixed.data_ptr(),
-                                     len(x), self.n, self.h, stream)
+                                     len(x), self.n, self.h, torch.cuda.current_stream().cuda_stream)
         if rc:
             raise RuntimeError(f"CUDA stream mixing failed ({rc})")
         return mixed, scale
@@ -48,7 +50,8 @@ class Mixer:
 
 class Lexical:
     """Gather only the active hashed rows from the sharded FP8 PLE table."""
-    def __init__(self, weights, prefix, c):
+    def __init__(self, weights, prefix, c, api):
+        self.api = api
         self.c = c
         e = prefix + "ple_embedding."
         self.mult = weights.cuda(e + "layer_multipliers")
@@ -102,11 +105,11 @@ class Lexical:
         emb = self.data.index_select(0, rows.flatten()).view(torch.float8_e4m3fn)
         emb = (emb.float() * self.scale).to(x.dtype).view(len(ids), -1)
         key, val = F.linear(emb, self.kv).view(len(x), c.hc_count + 1, -1).split((c.hc_count, 1), 1)
-        k = norm(key, self.gain[0], c.rms_norm_eps)
-        q = norm(x, self.gain[1], c.rms_norm_eps)
+        k = stream_norm(self.api, key, self.gain[0], c.rms_norm_eps)
+        q = stream_norm(self.api, x, self.gain[1], c.rms_norm_eps)
         dot = (k * q).sum(-1, keepdim=True) / math.sqrt(c.hidden_size)
         gated = (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid() * val
-        conv = self.conv(norm(gated, self.gain[2], c.rms_norm_eps).flatten(1), rewind)
+        conv = self.conv(stream_norm(self.api, gated, self.gain[2], c.rms_norm_eps).flatten(1), rewind)
         return x + (gated + conv.view_as(gated))
 
 
@@ -120,10 +123,10 @@ class MoE:
         self.down = weights.linear(prefix + "shared_expert.", "down_proj")
 
     def __call__(self, x):
-        logits = F.linear(x, self.router)
-        probs, ids = logits[:, :-1].float().softmax(-1).topk(self.k)
-        if self.renorm:
-            probs = probs / probs.sum(-1, keepdim=True)
+        # Use the same projection geometry for every short verification width.
+        rows = F.pad(x, (0, 0, 0, 8 - len(x))) if len(x) < 8 else x
+        logits = F.linear(rows, self.router)[:len(x)]
+        probs, ids = select_experts(logits[:, :-1], self.k, self.renorm)
         routed = self.experts(x, ids, probs)
         gate, up = F.linear(x, self.up).chunk(2, -1)
         shared = F.linear(F.silu(gate) * up, self.down)
@@ -133,7 +136,7 @@ class MoE:
 class Layer:
     def __init__(self, weights, c, i, api, positions):
         prefix = f"layers.{i}."
-        self.ple = Lexical(weights, prefix + "ple.", c) if i + 1 in c.ple_layer_ids else None
+        self.ple = Lexical(weights, prefix + "ple.", c, api) if i + 1 in c.ple_layer_ids else None
         self.a = Mixer(weights, prefix + "attn_hyper_connection.", c, api)
         self.b = Mixer(weights, prefix + "mlp_hyper_connection.", c, api)
         if c.layer_types[i] == "linear_attention":
@@ -192,5 +195,5 @@ class Model:
         mixed, _ = self.mixer(x if verify else x[-1:])
         logits = project(self.api, mixed, self.head)
         if layers is None:
-            return logits.float()[0]
+            return logits.float() if verify else logits.float()[0]
         return logits.argmax(-1), torch.cat(aux, -1) if layers else x

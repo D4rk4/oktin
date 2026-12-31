@@ -29,12 +29,13 @@ __device__ __forceinline__ uint32_t magnitudes(uint32_t codes) {
     return __byte_perm(0x03020100u, 0x0c080604u, codes & 0x7777);
 }
 
-__device__ __forceinline__ float group_dot(const Matrix &m, int group, const float *x) {
+template <int Pitch = 1>
+__device__ __forceinline__ float group_dot(const Matrix &m, int group, const float4 *x) {
     const uint2 w = reinterpret_cast<const uint2 *>(m.weight)[group];
     float sum = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float4 v = reinterpret_cast<const float4 *>(x)[i];
+        const float4 v = x[i * Pitch];
         const unsigned codes = (i < 2 ? w.x : w.y) >> (16 * (i & 1));
         const unsigned mag = magnitudes(codes);
         const float u[4] = {v.x, v.y, v.z, v.w};
@@ -63,24 +64,47 @@ struct Batch {
     int count, topk, hidden, middle;
 };
 
+// A warp computes a row, lane j uses four float4s from quantization group j.
+// Stage 512 inputs as four planes. Eight consecutive float4 stores touch
+// all 32 banks once: the extra two vectors per plane shift the bank by 8.
+constexpr int pitch = 34, staged_warps = 8;
+struct Tile {
+    float4 v[4 * pitch];
+    __device__ __forceinline__ void load(const float *ptr, int i) {
+        v[(i & 3) * pitch + (i >> 2)] = reinterpret_cast<const float4 *>(ptr)[i];
+    }
+};
+
 // Specialize hot shapes, but keep the same math for other ModelOpt widths.
 // Every warp covers one row. A short last group of lanes contributes zero.
-template <int H, int M>
+template <int H, int M, bool Stage = false>
 __global__ void gate_up(Batch p) {
     const int hidden = H ? H : p.hidden, middle = M ? M : p.middle;
-    const int row = blockIdx.x * warps + threadIdx.y;
+    constexpr int rows = Stage ? staged_warps : warps;
+    const int row = blockIdx.x * rows + threadIdx.y;
     const int token = blockIdx.y, route = token * p.topk + blockIdx.z;
     const int id = p.ids[route];
     if (unsigned(id) >= unsigned(p.count)) return;
+    const float *input = p.x + size_t(token) * hidden;
+    __shared__ Tile tile[4];
+    if constexpr (Stage) {
+        static_assert(H == 2048 && M == 512);
+        // All eight warps have the same route, so the early return is uniform.
+        for (int i = 32 * threadIdx.y + threadIdx.x; i < 512; i += 32 * staged_warps)
+            tile[i / 128].load(input + (i / 128) * 512, i % 128);
+        __syncthreads();
+    }
     const Expert &e = p.experts[id];
     float gate = 0.f, up = 0.f;
     const int stride = hidden / 16;
 #pragma unroll 4
-    for (int col = threadIdx.x; col < stride; col += 32) {
+    for (int col = threadIdx.x, t = 0; col < stride; col += 32, ++t) {
         const int group = row * stride + col;
-        const float *v = p.x + size_t(token) * hidden + 16 * col;
-        gate += group_dot(e.gate, group, v);
-        up += group_dot(e.up, group, v);
+        constexpr int step = Stage ? pitch : 1;
+        const float4 *v = Stage ? tile[t].v + threadIdx.x
+                                : reinterpret_cast<const float4 *>(input + 16 * col);
+        gate += group_dot<step>(e.gate, group, v);
+        up += group_dot<step>(e.up, group, v);
     }
     gate = warp_sum(gate) * e.gate.scale2;
     up = warp_sum(up) * e.up.scale2;
@@ -104,20 +128,61 @@ __global__ void down_sum(Batch p) {
         const int stride = middle / 16;
         float partial = 0.f;
         for (int col = threadIdx.x; col < stride; col += 32)
-            partial += group_dot(down, row * stride + col, v + 16 * col);
+            partial += group_dot(down, row * stride + col, reinterpret_cast<const float4 *>(v + 16 * col));
         sum = fmaf(partial, p.weights[route] * down.scale2, sum);
     }
     sum = warp_sum(sum);
     if (threadIdx.x == 0) p.out[size_t(token) * hidden + row] = sum;
 }
 
-template <int H, int M>
+// Each warp stages one route, then consumes all eight routes for its row.
+// Fetch descriptors concurrently before the loop to break the dependence
+// from ids -> expert table -> weight address on every row.
+__global__ void down_staged(Batch p) {
+    __shared__ Tile tile[8];
+    __shared__ Matrix projection[8];
+    const int lane = threadIdx.x, warp = threadIdx.y, token = blockIdx.y;
+    const int route = 8 * token + warp;
+    const int id = p.ids[route];
+    if (unsigned(id) < unsigned(p.count)) {
+        const float *input = p.scratch + size_t(route) * 512;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            tile[warp].load(input, 32 * i + lane);
+        if (lane == 0) {
+            Matrix m = p.experts[id].down;
+            m.scale2 *= p.weights[route];
+            projection[warp] = m;
+        }
+    } else if (lane == 0) {
+        projection[warp].weight = nullptr;
+    }
+    __syncthreads();
+
+    const int row = blockIdx.x * staged_warps + warp;
+    float sum = 0.f;
+#pragma unroll 2
+    for (int i = 0; i < 8; ++i) {
+        const Matrix &m = projection[i];
+        if (!m.weight) continue;
+        const float partial = group_dot<pitch>(m, row * 32 + lane, tile[i].v + lane);
+        sum = fmaf(partial, m.scale2, sum);
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) p.out[size_t(token) * 2048 + row] = sum;
+}
+
+template <int H, int M, bool Stage = false>
 int launch(Batch p, int tokens, cudaStream_t s) {
-    const dim3 block(32, warps);
-    gate_up<H, M><<<dim3(p.middle / warps, tokens, p.topk), block, 0, s>>>(p);
+    constexpr int rows = Stage ? staged_warps : warps;
+    const dim3 block(32, rows);
+    gate_up<H, M, Stage><<<dim3(p.middle / rows, tokens, p.topk), block, 0, s>>>(p);
     auto err = cudaGetLastError();
     if (err != cudaSuccess) return int(err);
-    down_sum<H, M><<<dim3(p.hidden / warps, tokens), block, 0, s>>>(p);
+    if constexpr (Stage)
+        down_staged<<<dim3(2048 / rows, tokens), block, 0, s>>>(p);
+    else
+        down_sum<H, M><<<dim3(p.hidden / rows, tokens), block, 0, s>>>(p);
     return int(cudaGetLastError());
 }
 
@@ -138,6 +203,8 @@ extern "C" int oktin_nvfp4_moe_decode(const void *table, int count, const float 
     Batch p{static_cast<const Expert *>(table), x, ids, weights, scratch, out,
             count, topk, hidden, middle};
     auto s = static_cast<cudaStream_t>(stream);
+    if (hidden == 2048 && middle == 512 && topk == 8)
+        return launch<2048, 512, true>(p, tokens, s);
     if (hidden == 2048 && middle == 512)
         return launch<2048, 512>(p, tokens, s);
     return launch<0, 0>(p, tokens, s);

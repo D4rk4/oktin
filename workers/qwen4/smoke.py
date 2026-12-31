@@ -160,6 +160,7 @@ def main():
     parser.add_argument("--model")
     parser.add_argument("--alias")
     parser.add_argument("--bench", action="store_true", help="time three 128-token runs")
+    parser.add_argument("--bench-code", action="store_true", help="time three 384-token Python requests")
     parser.add_argument("--long", type=int, metavar="N", help="retrieve a code from ~N prompt tokens")
     parser.add_argument("--tools", action="store_true", help="validate a tool call without executing it")
     args = parser.parse_args()
@@ -185,6 +186,13 @@ def main():
         for i in range(3):
             print(f"bench={i+1} ", end="", flush=True)
             streamed(request, model, "List integers 1 through 200 separated by commas. No other text.", 128)
+    if args.bench_code:
+        for i in range(3):
+            text = (f"Problem {i}. Write a full Python async job queue with tests and detailed documentation. "
+                    "Include at least 100 lines of code.")
+            print(f"code={i} ", end="", flush=True)
+            _, stop, _ = streamed(request, model, text, 384)
+            require(stop == "length", "short code completion")
     require(russian == "Привет" and reason == "stop", f"Russian response {russian!r}")
     print("PASS")
 

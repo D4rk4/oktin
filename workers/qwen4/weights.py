@@ -63,8 +63,10 @@ def project(api, x, weight):
     """Use Thor kernels for a single token and aligned short verification blocks."""
     rows, width = weight.shape
     hc = width == 8192 and rows in (256, 260)
+    dense = width in (2048, 4096)
+    tiled = hc or (dense and rows >= 2048 and rows % 16 == 0)
     if (not api.thor or x.ndim != 2 or x.size(1) != width or not 1 <= len(x) <= 8
-            or not hc and (width not in (2048, 4096) or len(x) > 1 and (rows < 2048 or rows % 16))
+            or not (tiled or (dense and len(x) == 1))
             or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16
             or not x.is_cuda or weight.device != x.device
             or not x.is_contiguous() or not weight.is_contiguous()
@@ -73,7 +75,8 @@ def project(api, x, weight):
     out = x.new_empty((len(x), rows))
     stream = torch.cuda.current_stream().cuda_stream
     ptrs = x.data_ptr(), weight.data_ptr(), out.data_ptr()
-    if len(x) == 1 and not hc:
+    # Keep the same reduction tree for an anchor alone or inside a verify block.
+    if not tiled:
         rc = api.oktin_q4_gemv(*ptrs, rows, width, stream)
     else:
         rc = api.oktin_q4_gemm(*ptrs, len(x), rows, width, stream)

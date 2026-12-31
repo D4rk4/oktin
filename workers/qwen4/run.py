@@ -7,7 +7,7 @@ import torch
 from codec import Codec
 from model import Model
 from server import serve
-from speculative import Greedy, load_draft
+from speculative import Greedy, dense_limit, load_draft
 from weights import config, native
 
 
@@ -61,7 +61,7 @@ class Engine:
             return self.model(self.ids, self.pos, position + 1, self.indexed)
         limit = min(self.c.context, max(256, 1 << position.bit_length()))
         if not self.indexed:
-            limit = min(limit, self.c.indexer_budget)
+            limit = dense_limit(position + 1, min(self.c.context, self.c.indexer_budget))
         key = (limit, self.indexed)
         if key not in self.graphs:
             graph = torch.cuda.CUDAGraph()
