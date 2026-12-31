@@ -1827,6 +1827,16 @@ pub(crate) fn dispatch_request(
             };
             let _ = write_ndjson_line(writer, &line);
         }
+        Method::Point => {
+            let _ = write_ndjson_line(
+                writer,
+                &format_error(
+                    &req.id,
+                    "unsupported_task",
+                    "point requires a vision worker",
+                ),
+            );
+        }
         Method::Unknown(other) => {
             let _ = write_ndjson_line(
                 writer,

@@ -64,6 +64,8 @@ pub struct CommercialGateway {
     metering: Mutex<HashMap<String, TenantUsage>>,
     oktin_sock: PathBuf,
     allow_loopback_no_auth: bool,
+    worker: bool,
+    point_slot: Mutex<()>,
 }
 
 impl CommercialGateway {
@@ -74,7 +76,14 @@ impl CommercialGateway {
             metering: Mutex::new(HashMap::new()),
             oktin_sock: oktin_sock.as_ref().to_path_buf(),
             allow_loopback_no_auth: false,
+            worker: false,
+            point_slot: Mutex::new(()),
         }
+    }
+
+    /// Serve a dedicated JSON worker over the configured IPC socket.
+    pub fn set_worker(&mut self, enable: bool) {
+        self.worker = enable;
     }
 
     pub fn set_loopback_no_auth(&mut self, allow: bool) {
@@ -357,6 +366,7 @@ fn handle_http_connection(
     let mut seen_content_length = false;
     let mut has_transfer_encoding = false;
     let mut has_origin = false;
+    let mut json = false;
     let mut host_header: Option<String> = None;
 
     let mut header_line = String::new();
@@ -425,6 +435,11 @@ fn handle_http_connection(
                 }
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 has_transfer_encoding = true;
+            } else if name.eq_ignore_ascii_case("content-type") {
+                json = val
+                    .split(';')
+                    .next()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"));
             } else if name.eq_ignore_ascii_case("origin") {
                 has_origin = true;
             } else if name.eq_ignore_ascii_case("host") {
@@ -491,8 +506,17 @@ fn handle_http_connection(
         return Ok(());
     }
 
+    let worker_input = worker::Input {
+        verb: method,
+        path,
+        length: content_length,
+        json,
+    };
     // Health check (/health, /healthz, /ping)
     if method == "GET" && (path == "/health" || path == "/healthz" || path == "/ping") {
+        if gw.worker {
+            return worker_input.dispatch(&mut stream, &mut reader, &gw, None);
+        }
         let body = if path == "/health" {
             format!(
                 "{{\"status\":\"ok\",\"service\":\"oktin-edge\",\"version\":\"{}\"}}",
@@ -582,6 +606,10 @@ fn handle_http_connection(
             body.as_bytes(),
         )?;
         return Ok(());
+    }
+
+    if gw.worker && !(method == "GET" && path == "/v1/metering") {
+        return worker_input.dispatch(&mut stream, &mut reader, &gw, Some(&tenant));
     }
 
     // Route: POST /v1/mode (live Elastic Governor hot-switch: auto | shared | dedicated)
@@ -2511,6 +2539,7 @@ fn handle_http_connection(
 }
 
 mod helpers;
+mod worker;
 use helpers::*;
 
 fn find_top_level_key<'a>(json: &'a str, key: &str) -> Option<&'a str> {
