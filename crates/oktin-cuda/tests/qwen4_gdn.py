@@ -1,6 +1,6 @@
 r"""Compare Gated DeltaNet prefill and decode against an FP32 reference.
 
-nvcc -O3 -std=c++17 --use_fast_math -arch=sm_110 -Xcompiler -fPIC --shared \
+nvcc -O3 -std=c++17 --use_fast_math -arch=sm_110a -DOKTIN_THOR_GDN -Xcompiler -fPIC --shared \
     kernels/qwen4_gdn.cu -o libnvfp4.so
 python3 tests/qwen4_gdn.py [--lib ./libnvfp4.so]
 """
@@ -67,6 +67,20 @@ def check(gdn, tokens, hk, hv, dk, dv):
     torch.testing.assert_close(state, ref_state, rtol=3e-5, atol=2e-6)
 
 
+def check_bulk(gdn):
+    for n in (512, 513, 4096):
+        x = torch.randn(n, 8192, dtype=torch.bfloat16, device="cuda")
+        decay = torch.exp(-.2 * torch.rand(n, 32, device=x.device))
+        beta = torch.rand_like(decay)
+        initial = torch.randn(32, 128, 128, device=x.device)
+        args = gdn, x, decay, beta, initial, 16
+        out, state = run(*args, chunk=n)
+        steps, last = run(*args, chunk=127)
+        assert torch.equal(out.view(torch.int16), steps.view(torch.int16))
+        assert torch.equal(state.view(torch.int32), last.view(torch.int32))
+        print(f"T={n} prefill output and terminal state match decode bitwise")
+
+
 def check_replay(gdn, replay, hk, hv, dk, dv):
     x = torch.randn(16, 2 * hk * dk + hv * dv, device="cuda", dtype=torch.bfloat16)
     g = torch.rand(16, hv, device="cuda")
@@ -129,6 +143,11 @@ def main():
     torch.manual_seed(42)
     torch.set_float32_matmul_precision("highest")
     with torch.cuda.stream(torch.cuda.Stream()):
+        if torch.cuda.get_device_capability() == (11, 0):
+            if lib.oktin_qwen4_gdn_has_prefill():
+                check_bulk(gdn)
+            else:
+                print("SKIP long GDN prefill, rebuild with sm_110a and -DOKTIN_THOR_GDN")
         check(gdn, 37, 16, 32, 128, 128)
         check(gdn, 5, 3, 3, 64, 48)
         check(gdn, 9, 2, 6, 256, 16)

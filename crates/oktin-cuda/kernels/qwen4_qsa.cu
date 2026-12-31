@@ -1,0 +1,265 @@
+// Qwen4 indexed prefill on Thor, BF16, 16 Q heads / 2 KV heads, D = 256.
+// Retain the selected row order and keep scores in FP32 through softmax. Both
+// products gather only the 16 rows being multiplied, directly into shared
+// memory. No materialized [queries, KV heads, 2051, 256] tensors.
+// Related design: Wallawalla47/Infernix, src/ops/qsa/qsa_prompt_column8.cu
+// and Neroued/ninfer, src/ops/shared/sm12x/attention/qsa/sparse_gqa.cu.
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <stdint.h>
+
+namespace oktin_qsa {
+constexpr int width = 2051;
+constexpr int chunks = 256 / 8;  // 128-bit transactions per row
+constexpr int heads = 8;        // query heads sharing a KV head
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void stage(uint4 *dst, const uint4 *src, int bytes = 16) {
+    const unsigned addr = __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                 :: "r"(addr), "l"(src), "r"(bytes) : "memory");
+}
+
+__device__ __forceinline__ void accumulate(float4 &c, uint4 a, uint2 b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c.x), "+f"(c.y), "+f"(c.z), "+f"(c.w)
+                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+}
+
+// Each of eight consecutive rows starts on a different group of four banks.
+template <int Stride>
+__device__ __forceinline__ int slot(int row, int chunk) {
+    return Stride * row + (chunk ^ (row & 7));
+}
+#endif
+
+constexpr int qk_warps = 4;
+__global__ void qk(const uint4 *__restrict__ q, const uint4 *__restrict__ keys,
+                   const int64_t *__restrict__ rows, const uint8_t *__restrict__ valid,
+                   float *__restrict__ scores, int context) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint4 kbuf[qk_warps][16 * chunks];
+    __shared__ uint4 qbuf[heads * chunks];
+    const int batch = blockIdx.y, kv = batch % 2;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int base = (blockIdx.x * qk_warps + warp) * 16;
+    q += batch * heads * chunks;
+    rows += (batch / 2) * width;
+
+    // Read the selected token IDs together, then stream a cache line per
+    // eight lanes. Padding participates in the block rendezvous but never
+    // reads outside the row table or stores outside the score tensor.
+    const int offset = (batch / 2) * width + base + lane;
+    const bool present = lane < 16 && base + lane < width && valid[offset];
+    const uint64_t selected = present ? uint64_t(rows[base + lane]) : uint64_t(context);
+    const bool active = selected < uint64_t(context);
+    const unsigned mask = __ballot_sync(0xffffffff, active);
+    const int row = active ? int(selected) : 0;
+#pragma unroll
+    for (int h = warp; h < heads; h += qk_warps)
+        stage(qbuf + slot<chunks>(h, lane), q + h * chunks + lane);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    if (base < width) {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int token = __shfl_sync(0xffffffff, row, i);
+            stage(kbuf[warp] + slot<chunks>(i, lane), keys + (2 * token + kv) * chunks + lane);
+        }
+    }
+    asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    if (base >= width) return;
+
+    // K[16,256] @ Q[8,256]^T. Eight heads fill all eight MMA columns.
+    float4 c = {};
+#pragma unroll
+    for (int tile = 0; tile < chunks; tile += 2) {
+        const int col = tile + lane / 16;
+        const unsigned ka = __cvta_generic_to_shared(kbuf[warp] + slot<chunks>(lane % 16, col));
+        const unsigned qa = __cvta_generic_to_shared(qbuf + slot<chunks>(lane % 8, tile + (lane / 8) % 2));
+        uint4 a;
+        uint2 b;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w) : "r"(ka) : "memory");
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                     : "=r"(b.x), "=r"(b.y) : "r"(qa) : "memory");
+        accumulate(c, a, b);
+    }
+    const int head = 2 * (lane % 4), index = base + lane / 4;
+    scores += (batch * heads + head) * width;
+    if (index < width) {
+        const bool ok = mask & (1u << (lane / 4));
+        scores[index] = ok ? c.x * 0.0625f : -CUDART_INF_F;
+        scores[width + index] = ok ? c.y * 0.0625f : -CUDART_INF_F;
+    }
+    if (index + 8 < width) {
+        const bool ok = mask & (1u << (lane / 4 + 8));
+        scores[index + 8] = ok ? c.z * 0.0625f : -CUDART_INF_F;
+        scores[width + index + 8] = ok ? c.w * 0.0625f : -CUDART_INF_F;
+    }
+#endif
+}
+
+constexpr int softmax_threads = 256;
+constexpr int softmax_warps = softmax_threads / 32;
+
+template <bool Max>
+__device__ __forceinline__ float reduce(float x, float *scratch) {
+    const int lane = threadIdx.x % 32;
+#pragma unroll
+    for (int step = 16; step > 0; step /= 2) {
+        const float y = __shfl_xor_sync(0xffffffff, x, step);
+        x = Max ? fmaxf(x, y) : x + y;
+    }
+    if (!lane) scratch[threadIdx.x / 32] = x;
+    __syncthreads();
+    x = scratch[lane % softmax_warps];
+#pragma unroll
+    for (int step = softmax_warps / 2; step > 0; step /= 2) {
+        const float y = __shfl_xor_sync(0xffffffff, x, step);
+        x = Max ? fmaxf(x, y) : x + y;
+    }
+    return x;
+}
+
+// One block per query head. Keep 8 scores per lane and the three possible
+// tail scores in registers. Two scratch regions avoid a cross-warp race.
+__global__ void softmax(const float *__restrict__ scores, __nv_bfloat16 *__restrict__ prob) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ float scratch[2][softmax_warps];
+    constexpr int per_lane = (width + softmax_threads - 1) / softmax_threads;
+    const int start = blockIdx.x * width;
+    float x[per_lane], maximum = -CUDART_INF_F;
+#pragma unroll
+    for (int i = 0; i < per_lane; ++i) {
+        const int col = i * softmax_threads + threadIdx.x;
+        x[i] = col < width ? scores[start + col] : -CUDART_INF_F;
+        maximum = fmaxf(maximum, x[i]);
+    }
+    maximum = reduce<true>(maximum, scratch[0]);
+    if (maximum == -CUDART_INF_F) maximum = 0.0f;
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < per_lane; ++i) {
+        x[i] = __expf(x[i] - maximum);
+        sum += x[i];
+    }
+    sum = reduce<false>(sum, scratch[1]);
+    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+#pragma unroll
+    for (int i = 0; i < per_lane; ++i) {
+        const int col = i * softmax_threads + threadIdx.x;
+        if (col < width) prob[start + col] = __float2bfloat16_rn(x[i] * inv);
+    }
+#endif
+}
+
+constexpr int pv_cols = 128;
+constexpr int pv_warps = pv_cols / 16;
+constexpr int pv_stride = pv_cols / 8;
+constexpr int tiles = (width + 15) / 16;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void value_tile(uint4 *smem, const uint4 *values,
+                                           const int64_t *rows, const uint8_t *valid,
+                                           int kv, int context, int tile) {
+    const int row = threadIdx.x / pv_stride, col = threadIdx.x % pv_stride;
+    const int i = tile * 16 + row;
+    if (tile < tiles) {
+        const uint64_t index = i < width && valid[i] ? uint64_t(rows[i]) : uint64_t(context);
+        const bool ok = index < uint64_t(context);
+        const int token = ok ? int(index) : 0;
+        stage(smem + slot<pv_stride>(row, col), values + (2 * token + kv) * chunks + col,
+              ok ? 16 : 0);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+// The odd probability stride prevents a naturally aligned 32-bit load.
+__device__ __forceinline__ unsigned pair(const uint16_t *p, int i) {
+    const unsigned lo = i < width ? p[i] : 0;
+    const unsigned hi = i + 1 < width ? p[i + 1] : 0;
+    return lo | (hi << 16);
+}
+#endif
+
+__global__ void pv(const uint16_t *__restrict__ prob, const uint4 *__restrict__ values,
+                   const int64_t *__restrict__ rows, const uint8_t *__restrict__ valid,
+                   __nv_bfloat16 *__restrict__ output, int context) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint4 vbuf[4][16 * pv_stride];
+    const int batch = blockIdx.y, kv = batch % 2;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int group = lane / 4, p = lane % 4;
+    const int row = (lane / 16) * 8 + lane % 8, col = 2 * warp + (lane / 8) % 2;
+    rows += (batch / 2) * width;
+    valid += (batch / 2) * width;
+    prob += (batch * heads + group) * width;
+    values += blockIdx.x * pv_stride;
+    value_tile(vbuf[0], values, rows, valid, kv, context, 0);
+    value_tile(vbuf[1], values, rows, valid, kv, context, 1);
+
+    // V^T[128,16] @ P^T[16,8]. Eight warps cover disjoint dimensions.
+    // The fourth slot keeps a tile live until every warp has passed the
+    // *next* rendezvous, avoiding a second barrier after each ldmatrix.
+    float4 c = {};
+#pragma unroll 4
+    for (int t = 0; t < tiles; ++t) {
+        value_tile(vbuf[(t + 2) % 4], values, rows, valid, kv, context, t + 2);
+        const int i = 16 * t + 2 * p;
+        const uint2 b = make_uint2(pair(prob, i), pair(prob, i + 8));
+        asm volatile("cp.async.wait_group 2;" ::: "memory");
+        __syncthreads();
+        const unsigned va = __cvta_generic_to_shared(vbuf[t % 4] + slot<pv_stride>(row, col));
+        uint4 a;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w) : "r"(va) : "memory");
+        accumulate(c, a, b);
+    }
+    const int dim = blockIdx.x * pv_cols + warp * 16 + group;
+    output += (batch * heads + 2 * p) * 256 + dim;
+    output[0] = __float2bfloat16_rn(c.x);
+    output[256] = __float2bfloat16_rn(c.y);
+    output[8] = __float2bfloat16_rn(c.z);
+    output[264] = __float2bfloat16_rn(c.w);
+#endif
+}
+}  // namespace oktin_qsa
+
+// q/out [n,16,256] BF16, K/V [context,2,256] BF16. The selected int64
+// rows and byte mask share the shape [n,2051]. Scratch buffers scores
+// (FP32) and prob (BF16) each contain n * 16 * 2051 elements.
+extern "C" int oktin_qwen4_qsa(const void *q, const void *keys, const void *values,
+                               const int64_t *rows, const uint8_t *valid,
+                               void *scores, void *prob, void *out, int n, int context,
+                               cudaStream_t stream) {
+    if (!q || !keys || !values || !rows || !valid || !scores || !prob || !out ||
+        n < 32 || n > 32767 || context < 1 || context > 1048576 ||
+        ((uintptr_t(q) | uintptr_t(keys) | uintptr_t(values)) & 15) ||
+        (uintptr_t(rows) & 7) || (uintptr_t(scores) & 3) || ((uintptr_t(prob) | uintptr_t(out)) & 1))
+        return cudaErrorInvalidValue;
+
+    // A newer GPU can JIT an older PTX image compiled without the BF16
+    // MMA body. Let the caller take its ordinary path in that case.
+    cudaFuncAttributes attr{};
+    cudaError_t rc = cudaFuncGetAttributes(&attr, oktin_qsa::qk);
+    if (rc != cudaSuccess) return rc;
+    if (attr.ptxVersion < 80) return cudaErrorNotSupported;
+
+    constexpr int per_cta = 16 * oktin_qsa::qk_warps;
+    const dim3 qk_grid((oktin_qsa::width + per_cta - 1) / per_cta, n * 2);
+    oktin_qsa::qk<<<qk_grid, 32 * oktin_qsa::qk_warps, 0, stream>>>(
+        static_cast<const uint4 *>(q), static_cast<const uint4 *>(keys), rows, valid,
+        static_cast<float *>(scores), context);
+    if ((rc = cudaGetLastError()) != cudaSuccess) return rc;
+    oktin_qsa::softmax<<<n * 16, oktin_qsa::softmax_threads, 0, stream>>>(
+        static_cast<const float *>(scores), static_cast<__nv_bfloat16 *>(prob));
+    if ((rc = cudaGetLastError()) != cudaSuccess) return rc;
+    const dim3 pv_grid(256 / oktin_qsa::pv_cols, n * 2);
+    oktin_qsa::pv<<<pv_grid, 32 * oktin_qsa::pv_warps, 0, stream>>>(
+        static_cast<const uint16_t *>(prob), static_cast<const uint4 *>(values), rows, valid,
+        static_cast<__nv_bfloat16 *>(out), context);
+    return cudaGetLastError();
+}

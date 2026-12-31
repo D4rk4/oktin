@@ -249,6 +249,48 @@ __global__ void prefill_gate(Batch p, const Prefill *plans) {
         grouped_rows<1>(p, e, pair.routes, tile);
 }
 
+#if defined(OKTIN_TCGEN05) || defined(OKTIN_NVFP4_PREFILL_MMA)
+#if CUDART_VERSION < 13020
+#error "Blackwell BF16 conversion requires CUDA 13.2 or newer"
+#endif
+__device__ __forceinline__ unsigned pair4(unsigned x, unsigned scale) {
+    unsigned v;
+    asm("{ .reg .b8 a; .reg .b32 b; mov.b16 {a,_},%1; "
+        "cvt.rn.bf16x2.e2m1x2 b,a; mul.rn.bf16x2 %0,b,%2; }"
+        : "=r"(v) : "h"(uint16_t(x)), "r"(scale));
+    return v;
+}
+
+__device__ __forceinline__ unsigned scale_pair(uint8_t b) {
+    unsigned s;
+    asm("cvt.rn.bf16x2.e4m3x2 %0,%1;" : "=r"(s) : "h"(uint16_t(257 * b)));
+    return s;
+}
+
+__device__ __forceinline__ unsigned bf_pair(float u, float v) {
+    unsigned r;
+    asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(r) : "f"(v), "f"(u));
+    return r;
+}
+
+// Each output element has a single owner and a fixed route order.
+__global__ void sum_routes(Batch p, const float *down) {
+    const int col = blockIdx.x * 256 + threadIdx.x;
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = blockIdx.y * 8 + i;
+        if (unsigned(p.ids[r]) < unsigned(p.count))
+            sum = fmaf(down[r * 2048 + col], p.weights[r], sum);
+    }
+    p.out[blockIdx.y * 2048 + col] = sum;
+}
+#endif
+
+#ifdef OKTIN_NVFP4_PREFILL_MMA
+#include "nvfp4_prefill.cuh"
+#endif
+
 #ifdef OKTIN_TCGEN05
 #include "nvfp4_tcgen05.cuh"
 #endif
@@ -403,6 +445,43 @@ extern "C" int oktin_nvfp4_moe_decode(const void *table, int count, const float 
     if (hidden == 2048 && middle == 512)
         return launch<2048, 512>(p, tokens, s);
     return launch<0, 0>(p, tokens, s);
+}
+
+extern "C" int oktin_nvfp4_has_prefill() {
+#ifdef OKTIN_NVFP4_PREFILL_MMA
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+// Row-major weights only. For the MMA shape, append tokens * 8 * 2048
+// floats to the regular tokens * 8 * 512 intermediate. The ordinary
+// decode entry point always uses just its documented scratch space.
+extern "C" int oktin_nvfp4_moe_prefill(const void *table, int count, const float *x,
+                                       const int *ids, const float *weights, float *scratch,
+                                       float *out, int tokens, int topk, int hidden,
+                                       int middle, void *stream) {
+#ifdef OKTIN_NVFP4_PREFILL_MMA
+    if (hidden == 2048 && middle == 512 && topk == 8 && count >= 1 && count <= 256 &&
+        tokens >= 512 && tokens <= 4096) {
+        if (!table || !x || !ids || !weights || !scratch || !out ||
+            (uintptr_t(x) | uintptr_t(scratch)) % alignof(float4) ||
+            (uintptr_t(out) | uintptr_t(weights) | uintptr_t(ids)) % 4 ||
+            uintptr_t(table) % alignof(Expert))
+            return int(cudaErrorInvalidValue);
+        const auto src = uintptr_t(x), dst = uintptr_t(out);
+        if ((src > dst ? src - dst : dst - src) >= size_t(tokens) * hidden * sizeof(float)) {
+            Batch p{static_cast<const Expert *>(table), x, ids, weights, scratch, out,
+                    count, topk, hidden, middle};
+            auto s = static_cast<cudaStream_t>(stream);
+            if (tokens >= 2048) return mma_prefill<32>(p, tokens, s);
+            return mma_prefill<16>(p, tokens, s);
+        }
+    }
+#endif
+    return oktin_nvfp4_moe_decode(table, count, x, ids, weights, scratch, out, tokens,
+                                  topk, hidden, middle, stream);
 }
 
 extern "C" int oktin_nvfp4_has_tcgen05() {

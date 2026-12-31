@@ -42,8 +42,8 @@ class Engine:
         self.graphs = {}
         self.indexed = True
         self.chunk = int(os.getenv("OKTIN_PREFILL_CHUNK", "128"))
-        if self.chunk < 1 or self.chunk > 1024 or self.chunk % self.c.indexer_compress_ratio:
-            raise ValueError("the prefill chunk must fit 1024 and align to the QSA block size")
+        if self.chunk < 1 or self.chunk > 4096 or self.chunk % self.c.indexer_compress_ratio:
+            raise ValueError("the prefill chunk must fit 4096 and align to the QSA block size")
 
     def warmup(self):
         # Warm up both SDPA and sparse attention outside graph capture.
@@ -93,15 +93,18 @@ class Engine:
         rng = None if seed is None else torch.Generator(device="cuda").manual_seed(seed)
         # A request crossing the budget needs compressed keys from its first token.
         self.indexed = len(prompt) + max_tokens > self.c.indexer_budget
+        # Large prefill blocks are useful on the indexed path. Preserve the
+        # short-prompt projection shapes and dense draft results.
+        chunk = self.chunk if self.indexed or 128 % self.c.indexer_compress_ratio else min(128, self.chunk)
         if self.greedy is not None:
             self.greedy.draft_tokens = self.greedy.accepted_tokens = 0
             draft = self.greedy.draft
             eligible = (not self.indexed or getattr(draft, "indexed", False))
             if temperature == 0 and eligible and len(prompt) + max_tokens <= getattr(draft, "limit", self.c.context):
-                yield from self.greedy.generate(prompt, max_tokens, self.chunk, indexed=self.indexed,
+                yield from self.greedy.generate(prompt, max_tokens, chunk, indexed=self.indexed,
                                                 cache=self.cache, tenant=self.tenant)
                 return
-        logits, _ = prefill(self.model, prompt, self.chunk, self.indexed, cache=self.cache, tenant=self.tenant)
+        logits, _ = prefill(self.model, prompt, chunk, self.indexed, cache=self.cache, tenant=self.tenant)
         for i in range(max_tokens):
             if i:
                 logits = self.decode(token, len(prompt) + i - 1)

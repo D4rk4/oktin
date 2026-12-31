@@ -1,6 +1,92 @@
 # Qwen4 MoE on Jetson AGX Thor at 128K
 
-## Matched DFlash2 comparison on AGX1
+## SM_110a bulk prefill experiments
+
+The bulk settings below are opt-in. The 128-token path remains available. All HTTP rows use the same 14 request bodies, matching token ID digests, the same checkpoint and up to seven DFlash2 proposals. The first large-chunk prototype changed grouped experts and sparse attention. The subsequent runs added the direct index kernel, four-tap convolution, recurrent prefill and the stable restart schedule in the companion prefix-cache draft. The last two columns measure four generated programs. Reported speed is the median of the four decode rates, so it depends on what the model generated.
+
+| Engine and settings | Cold TTFT (s) | Repeat TTFT (s) | Cold tok/s | Repeat tok/s | Code tok/s | Checks / 400 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| vLLM | 24.8681 | 0.3549 | 80.34 | 89.14 | 128.36 | 320 |
+| Oktin, 128-token chunks | 400.2356 | 0.0724 | 56.63 | 77.82 | 88.24 | 160 |
+| Oktin, initial 4096 prototype | 111.4294 | 0.0465 | 49.57 | 68.12 | 88.05 | 139 |
+| Oktin, FP64 phase, fixed splits in each block | 87.3331 | 0.0718 | 55.65 | 75.29 | 93.32 | 224 |
+| Oktin, original rotation, stable bulk and suffix | 81.1112 | 0.0740 | 50.81 | 72.80 | 91.23 | 280 |
+| Oktin, stable schedule and smaller decode buckets | 79.9958 | 0.0419 | 56.51 | 76.61 | 94.48 | 280 |
+
+The 81.11 s row reduces cold TTFT by 79.7% relative to the 128-token path. That is still 3.26× as long as vLLM. This corresponds to about 1,616 prompt tokens/s on the cold request. The short decode median was 81.67 tokens/s. The four programs passed 7, 79, 94 and 100 checks. The code median improved, but decode on the 128-token ORBIT answer slowed relative to the original Oktin run. Five additional exact repeats all returned identical text and reported 131,072 cached tokens. Median TTFT was 70.9 ms and median generation was 68.40 tokens/s. Generation depends on both target cost and proposal acceptance. These comparisons do not establish parity or a regression-free default.
+
+The 81.11 s run passed all three supported questions. The FP64 run missed shelf 3125 and hit the 1536-token limit on interval painting. The extracted program failed to parse and scored zero. We did not adopt FP64. The schedules also differ, so this is not an isolated comparison of phase precision.
+
+To reproduce the final row, apply the companion cache draft, build with `OKTIN_CUDA_ARCH=sm_110a` and set `OKTIN_PREFILL_CHUNK=4096` in addition to the configuration below. The base draft alone uses the original restart interval and can replay a much larger suffix. The cache draft includes the last bulk cut in the reuse key and keeps short 128-token steps after it. A changed layout must miss. In an earlier prototype, a warm 4112-token request after a 4096-token document reused 3968 tokens. It chose different GEMM shapes from a cold request. In that diagnostic 247,043 logits changed, with a maximum absolute difference of 4.65625 despite an unchanged top token. The corrected schedule matched all logits at those lengths. This was an experimental long-chunk issue, absent in the original 128-token baseline.
+
+We also replayed all 11 long prompts with the same bulk worker and `temperature=1, top_k=1`, which bypasses DFlash2. All 11 answer strings were byte-identical to the 81.11 s run. Median code generation was 30.67 tokens/s without DFlash2 compared with 91.23 with it. This is evidence against incorrect draft acceptance as the source of the program differences on this workload. At 128K, the original vLLM and Oktin records and rate-limit answers already differ in the first output character. We did not capture paired teacher-forced logits from vLLM. The individual contributions of expert quantization, mixing, recurrence and attention are still open.
+
+### Remaining program failures
+
+On the 280/400 run the gap to vLLM is 16 interval, 18 dependency and 6 parser checks. The limiter passed all checks on both systems. Three minimal examples illustrate what the generated functions do.
+
+| Input | Expected | Generated behavior |
+| --- | --- | --- |
+| One paint interval `[[0,2,7]]` | `[[0,2,7]]` | Returns an empty list. The code only emits when the label changes and has no priority structure for overlaps. |
+| Target A requires B | Install B, then A | Returns `None`. The code increments the dependent's degree, but then traverses edges from dependent to prerequisite. |
+| One record `k=\;` | A literal semicolon value | Returns an empty string. The escaped character is appended without setting the nonempty flag. |
+
+These are generated-program defects. They explain which checks were lost, without establishing which target layer caused the generation to diverge.
+
+### Decode immediately after 128K
+
+Previously the first decode step after 131,072 tokens selected a CUDA graph with capacity for 262,144. The indexer scored 65,536 compressed keys before applying the causal mask. Splitting later doublings into four intervals reduces this first span to 163,840 positions, or 40,960 keys. The target and verifier share the same limit. Verification stops before it crosses the anchor's bucket. The change allows up to three more graph shapes per doubling. It changes no learned attention budget or model context limit.
+
+In an isolated CUDA graph at position 131,072 with four query rows, scoring and top-k took 0.798 ms per layer with the old span and 0.196 ms with the smaller one. The selected indices matched on synthetic inputs including ties. We then replayed the 14 HTTP requests. All 14 outputs and speculative acceptance counts matched the previous bulk run. The same four programs passed 280/400 checks again. Median code decode rose from 91.23 to 94.48 tokens/s and median total code time fell from 3.2784 to 3.1877 s. On five additional exact repeats, median generation rose from 68.40 to 76.80 tokens/s. Their median TTFT was 68.4 ms. The short decode median was 81.76 tokens/s.
+
+Overall, the final cold TTFT is 5.00× faster than the original 128-token configuration and still takes 3.22× as long as vLLM. The cold prompt rate is about 1,638 tokens/s. The small change from 81.11 to 80.00 s includes run-to-run noise, since the bucket change applies to decode only. The first cold decode and immediate repeat remain slightly below the original Oktin rates of 56.63 and 77.82. The gap to vLLM on code generation is 26.4%.
+
+### What the vLLM comparison isolates
+
+We inspected the code inside the measured vLLM image (`0.34.0rc1.dev1133+g647a76866`) and its kernel selection logs. The corresponding upstream paths are [QSA preparation](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py), [attention](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen4_exp/nvidia/ops/qsa.py) and [hyper-connections](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen4_exp/nvidia/ops/hc.py). Branch links may move. Both servers launch GPU kernels from Python.
+
+| Stage | Measured vLLM | Oktin |
+| --- | --- | --- |
+| Routed MLP | 40 FlashInfer CuteDSL MoE layers, NVFP4 weights and activations | Row-major NVFP4 weights, weight-only arithmetic. Long prefill optionally uses two BF16 terms per activation. |
+| QSA | Triton, E4M3 KV, FP32 score accumulation and online normalization | BF16 KV. Bulk kernels read selected rows in tiles with FP32 scores and softmax. Decode keeps the original BF16 products. |
+| Gated DeltaNet | 30 linear attention layers, chunked FLA/Triton prefill | Sequential recurrent update. Grouped Thor kernel preserves the FP32 update order. |
+| Mixing | FP32 sigmoid, gated accumulation and scaled residual update. Some projections run through FP8 kernels. | BF16 projections, sigmoid and product rounding before summation. |
+| Rotation | Reciprocal of positive powers for inverse frequencies, widened rotation in main QSA | Original negative powers in FP32. The rejected experimental table computed phases in FP64 once and rounded sin/cos to BF16, then widened the operands before the rotation. |
+
+Token arrays, truncation and speculative acceptance can be checked independently. The matching top-1 control rules out a changed final answer from DFlash2 in that run. It cannot attribute a program's failure to a particular rounding step. A difference in early logits can change all later generated tokens. Counting 100 checks on one generated function magnifies that effect.
+
+### Cost of the original path
+
+On one bank of 256 real experts, random routes and a 4096-token batch, median routed MLP time fell from 182.55 to 19.09 ms. The output norm relative error was 2.50e-6 and 0.2361% of the final BF16 elements changed. The 128-token control used the original route kernel. Repeated launches with the same inputs matched. At 4096 tokens the new GDN recurrence took 7.18 ms versus 17.04 ms with exact output and state. These microbenchmarks exclude projection and host time.
+
+The new index kernel writes one FP32 score per compressed key instead of four. At 4096 queries and 32768 keys this reduces the intermediate from 2 GiB to 512 MiB. It took about 3.8 ms in isolation on AGX1. We kept the four trained heads, all candidates, the causal mask and the 512 winning groups. On a near tie, a different FP32 reduction can still swap keys at the cutoff. The long-prefill tests include partial tiles, a known top-512 set, a single valid key in the last column and non-aligned verification after rejection.
+
+### Precision controls on identical prompts
+
+To test the phase calculation we kept one target loaded, turned off speculative sampling, staged only the requested lexical rows from host RAM, and ran the same ordered long prompts with new grouped experts, sparse QSA and native index scoring. The phase table always stored BF16 sin/cos. We compared the unchanged rotation against two variants, both doing the multiply and add in FP32 before rounding once. The last two rows isolate phase construction with the same arithmetic for the rotation. The first row also differs in intermediate rotation precision.
+
+| Phase and rotation | Paint | Dependencies | Records | Limit | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP32 negative powers, BF16 rotation | 7 | 79 | 94 | 100 | 280 |
+| FP32 reciprocal, FP32 rotation | 7 | 81 | 13 | 0 | 101 |
+| FP64 phase, FP32 rotation | 22 | 79 | 15 | 100 | 216 |
+
+All three retrieved the same correct first line and answered 3/3 supported questions. In the reciprocal run, a generated TypeError lost all 100 rate-limit checks. A higher precision phase by itself does not predict better programs. This diagnostic used the initial experimental split of the final prefill chunk. The cold and warm runs in this comparison share an input order and a schedule. Changing the schedule changes the numerical experiment. Host staging also makes these timings unsuitable for comparison to HTTP service latency.
+
+The final four-tap convolution kernel below the input projection uses separate rounded FP32 products and sums before SiLU. At 4096 tokens it cut that step from 13.77 to 3.15 ms. The FP32 sums matched the reference bitwise at 33, 128, 512, 3968 and 4096 tokens on Thor. It was added after the controls above.
+
+### TensorFold prefill comparison
+
+The source comparison used [npushkarev's TensorFold changes for MiaAI-Lab, PR #257](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/257) and the [v1.6.1 changelog](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/blob/1035d44/CHANGELOG.md). The PR labels the patches 0119 and 0120. In revision `1035d44` these are [0129, E4M3 MoE](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/blob/1035d44/zig/patches-upstream/0129-dsv41-0129-x3gm-fp8-qmma.patch) and [0130, BF16 down outputs, router and workspace](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/blob/1035d44/zig/patches-upstream/0130-dsv41-0130-pf-bf16y-router-tc-ws-keep.patch). The original workload is DeepSeek-V4.1-Flash with EXL3 and two GB10 devices. That system's throughput cannot be compared directly to a single SM_110 with NVFP4 Qwen4.
+
+We tested the following changes in isolation on AGX1. We did not enable any of the precision-reducing variants in the worker.
+
+- BF16 down outputs halve the temporary from 256 to 128 MiB at 4096 tokens. With the same bank of real experts, random activations and routes, nine timed iterations per kernel gave 19.16 ms for FP32 and 18.63 ms for BF16. The relative L2 output difference was 0.00159. After the final BF16 cast, 37.02% of the values differed. Storing FP32 pairs instead was bitwise exact but took 19.18 ms versus 19.16 ms.
+- The worker already batches the router as a matrix multiply. On 4096 random rows with 257 outputs including the shared gate, switching the output from BF16 to FP32 changed the top-eight set for 227 rows. This tests rounding sensitivity, not which routing precision is best.
+- In a synthetic check of 1600 allocations at fixed size, the PyTorch allocator returned the same device address every time. Creating a 320 MiB scratch tensor at 4096 tokens took a median 1.54 microseconds of host time versus 0.90 for a persistent view. The potential savings over 40 layers and 32 blocks are under one millisecond at those medians. Reserved memory and first-use costs can differ on other workloads.
+- Four real layer-zero experts with random BF16 inputs were tested in a software E4M3 proxy. We normalized each activation and dequantized weight row by its maximum absolute value over 448, rounded to E4M3 and then computed FP32 projections. Relative L2 output differences were 6.09–6.41%. This is neither an implementation nor a throughput measurement of the EXL3 kernel. NVFP4 uses a different per-16 scale layout. Its decoded products cannot in general be represented exactly in E4M3.
+
+## Original matched DFlash2 comparison on AGX1
 
 One client sent the same 14 HTTP requests in the same order to each server on the same Jetson AGX Thor (SM_110). Only one inference server ran at a time. We verified all 14 token arrays against the same SHA-256 digests before timing. Three short requests preceded a cold 131,072-token prompt, an immediate repeat, four questions, four programming tasks with the document attached and a final repeat. The long requests span 131,072–131,180 input tokens. This is one sequence of runs, with no estimate of run-to-run variance.
 
@@ -143,6 +229,12 @@ print(answer.splitlines()[0] == "XQT84P9K", reason, answer)
 ```
 
 ## Related research and open questions
+
+- [Infernix Qwen4 notes](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md) motivated the FP64 phase test. The [Infernix column kernel](https://github.com/Wallawalla47/Infernix/blob/main/src/ops/qsa/qsa_prompt_column8.cu) and [Neroued/ninfer sparse GQA](https://github.com/Neroued/ninfer/blob/master/src/ops/shared/sm12x/attention/qsa/sparse_gqa.cu) informed the tiled gather. This implementation keeps the selected order and uses separate FP32 score, softmax and value stages.
+- Ran Yan, Youhe Jiang, Zhuoming Chen, Haohui Mai, Beidi Chen and Binhang Yuan, [FSA](https://arxiv.org/abs/2508.18224). This work discusses sparse attention utilization with small GQA groups. Here eight query heads share each KV head.
+- Haonan Wang, Qian Liu, Chao Du, Tongyao Zhu, Cunxiao Du, Kenji Kawaguchi and Tianyu Pang, [When Precision Meets Position](https://arxiv.org/abs/2411.13476). This motivated a separate phase-precision check. Their training results do not establish the cause of the inference gap on Thor.
+- Xiangzhong Ye, Qiuzhen Lin, Xiangtao Li and Ka-Chun Wong, [MappedAttention](https://arxiv.org/abs/2612.30315), Table 16. The 128K RepoBench-P result on Qwen4-35B-A3B changes from 52.0 to 47.5 for FP32 mapped attention. We kept the original candidate set.
+- Xi Ye, Wuwei Zhang, Fangcong Yin, Howard Yen and Danqi Chen, [DySCO](https://arxiv.org/abs/2602.22175). Adaptive scaling would change the target distribution and add scoring work. It was excluded from this comparison.
 
 - Divakar Kumar Yadav, Deepak Kumar and Tian Zhao, [Qwen4-35B-A3B on One H100](https://arxiv.org/abs/2612.17856), §5.6. Their measurements separate time to first token from decode on a single H100 NVL. They used vLLM, FP8 weights and MTP-3. In their [results](https://github.com/divakar-yadav/qwen4-h100-serving/blob/main/results/summary.csv), three single-client 131,072-input runs averaged 3.854 s to first token with FP8 KV and 4.240 s with NVFP4 KV. Per-output-token times were 3.716 and 3.419 ms respectively.
 - Mikhail Shirokikh and Sergey Nikolenko, [Sparse Prefix Caching for Hybrid and Recurrent LLM Serving](https://arxiv.org/abs/2605.05219). This motivated retaining sparse state checkpoints. The worker keeps at most three points near the end of one prompt, without an eviction optimizer. It reuses the exact KV and index prefix in place, restores recurrent, convolution and lexical state, and recomputes the unmatched suffix. DFlash2 restarts from the bounded target feature window.

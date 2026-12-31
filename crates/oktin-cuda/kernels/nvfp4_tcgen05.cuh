@@ -1,9 +1,6 @@
 // Blackwell SM110a, CUDA 13.2+. W4A16 grouped experts, FP32 accumulation.
 // Each 16-weight group shares one E4M3FN scale. E2M1 * E4M3FN is exact
 // in BF16. Keep the tensor scale in FP32 until the projection is complete.
-#if CUDART_VERSION < 13020
-#error "OKTIN_TCGEN05 requires CUDA 13.2 or newer"
-#endif
 __device__ __forceinline__ uint32_t smem(const void *p) {
     return uint32_t(__cvta_generic_to_shared(p));
 }
@@ -14,29 +11,9 @@ __device__ __forceinline__ uint64_t kmajor(const uint4 *tile, unsigned rows) {
     return (smem(tile) >> 4) | (uint64_t(rows) << 16) | (8ull << 32) | (1ull << 46);
 }
 
-__device__ __forceinline__ unsigned pair4(unsigned x, unsigned scale) {
-    unsigned v;
-    asm("{ .reg .b8 a; .reg .b32 b; mov.b16 {a,_},%1; "
-        "cvt.rn.bf16x2.e2m1x2 b,a; mul.rn.bf16x2 %0,b,%2; }"
-        : "=r"(v) : "h"(uint16_t(x)), "r"(scale));
-    return v;
-}
-
 __device__ __forceinline__ uint4 unpack8(unsigned x, unsigned scale) {
     return make_uint4(pair4(x, scale), pair4(x >> 8, scale),
                       pair4(x >> 16, scale), pair4(x >> 24, scale));
-}
-
-__device__ __forceinline__ unsigned scale_pair(uint8_t b) {
-    unsigned s;
-    asm("cvt.rn.bf16x2.e4m3x2 %0,%1;" : "=r"(s) : "h"(uint16_t(257 * b)));
-    return s;
-}
-
-__device__ __forceinline__ unsigned bf_pair(float u, float v) {
-    unsigned r;
-    asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(r) : "f"(v), "f"(u));
-    return r;
 }
 
 __device__ __forceinline__ uint4 cast8(const float4 *x) {
@@ -193,19 +170,6 @@ __global__ void tc_projection(Batch p, const Plan *plan, float *down) {
     if (tid < 32)
         asm volatile("tcgen05.fence::after_thread_sync; "
                      "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0,256;" :: "r"(tb) : "memory");
-}
-
-// Each output element has a single owner and a fixed route order.
-__global__ void sum_routes(Batch p, const float *down) {
-    const int col = blockIdx.x * 256 + threadIdx.x;
-    float sum = 0.f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int r = blockIdx.y * 8 + i;
-        if (unsigned(p.ids[r]) < unsigned(p.count))
-            sum = fmaf(down[r * 2048 + col], p.weights[r], sum);
-    }
-    p.out[blockIdx.y * 2048 + col] = sum;
 }
 
 int tc_moe(Batch p, int tokens, cudaStream_t s, const Plan *plan, float *down) {

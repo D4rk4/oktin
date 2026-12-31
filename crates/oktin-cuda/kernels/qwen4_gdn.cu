@@ -2,6 +2,7 @@
 // Decay and beta are already exponentiated and sigmoided respectively.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <stdint.h>
 
 namespace {
 constexpr int warps = 4, rows = 4;
@@ -144,6 +145,10 @@ __global__ void recurrent(Gdn p, float *records, const int *control) {
     }
 }
 
+#ifdef OKTIN_THOR_GDN
+#include "qwen4_gdn_prefill.cuh"
+#endif
+
 template <bool Replay>
 int launch(const void *qkv, const float *decay, const float *beta, float *state, void *out,
            int tokens, int heads_k, int heads_v, int dim_k, int dim_v, float *records,
@@ -160,8 +165,15 @@ int launch(const void *qkv, const float *decay, const float *beta, float *state,
 
     Gdn p{static_cast<const __nv_bfloat16 *>(qkv), decay, beta, state,
           static_cast<__nv_bfloat16 *>(out), tokens, heads_k, heads_v, dim_v};
-    const dim3 grid(dim_v / (warps * rows), heads_v), block(32, warps);
     auto s = static_cast<cudaStream_t>(stream);
+#ifdef OKTIN_THOR_GDN
+    if (!Replay && tokens >= 512 && tokens <= 4096 && heads_k == hk && heads_v == hv &&
+        dim_k == dk && dim_v == dv) {
+        prefill_recurrent<<<dim3(dv / v_rows, hv), dim3(32, pw), 0, s>>>(p);
+        return int(cudaGetLastError());
+    }
+#endif
+    const dim3 grid(dim_v / (warps * rows), heads_v), block(32, warps);
     switch (dim_k) {
     case 64:  recurrent<64, Replay><<<grid, block, 0, s>>>(p, records, control); break;
     case 128: recurrent<128, Replay><<<grid, block, 0, s>>>(p, records, control); break;
@@ -171,6 +183,14 @@ int launch(const void *qkv, const float *decay, const float *beta, float *state,
     return int(cudaGetLastError());
 }
 } // namespace
+
+extern "C" int oktin_qwen4_gdn_has_prefill() {
+#ifdef OKTIN_THOR_GDN
+    return 1;
+#else
+    return 0;
+#endif
+}
 
 extern "C" int oktin_qwen4_gdn(const void *qkv, const float *decay, const float *beta,
                                float *state, void *out, int tokens, int heads_k,
@@ -187,4 +207,35 @@ extern "C" int oktin_qwen4_gdn_replay(const void *qkv, const float *decay, const
                                       const int *control, void *stream) {
     return launch<true>(qkv, decay, beta, state, out, tokens, heads_k, heads_v,
                         dim_k, dim_v, records, control, stream);
+}
+
+// The depthwise convolution has four BF16 taps. Feed one output column
+// per lane, with the three leading history rows supplied by the caller.
+// Separate rounded products and additions match the eager FP32 reduction.
+// Leave SiLU to PyTorch to keep its exp/divide implementation.
+namespace {
+__global__ void conv4(const __nv_bfloat16 *padded, const __nv_bfloat16 *weights, float *out) {
+    constexpr int width = 8192;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int base = blockIdx.y * width + col;
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float x = __bfloat162float(padded[base + j * width]);
+        const float w = __bfloat162float(weights[col + j * width]);
+        sum = __fadd_rn(sum, __fmul_rn(x, w));
+    }
+    out[base] = sum;
+}
+} // namespace
+
+extern "C" int oktin_qwen4_conv4(const void *padded, const void *weights, float *out,
+                                  int tokens, void *stream) {
+    if (!padded || !weights || !out || tokens < 32 || tokens > 4096 ||
+        ((uintptr_t(padded) | uintptr_t(weights)) & 1) || (uintptr_t(out) & 3))
+        return int(cudaErrorInvalidValue);
+    const dim3 grid(8192 / 256, tokens);
+    conv4<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16 *>(padded), static_cast<const __nv_bfloat16 *>(weights), out);
+    return int(cudaGetLastError());
 }

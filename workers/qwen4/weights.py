@@ -48,6 +48,9 @@ def native(lib):
     api.oktin_q4_drop.restype = None
     api.oktin_q4_moe.argtypes = [ptr] * 6 + [integer, integer, ptr]
     api.oktin_q4_moe.restype = integer
+    if hasattr(api, "oktin_q4_conv4"):
+        api.oktin_q4_conv4.argtypes = [ptr] * 3 + [integer, ptr]
+        api.oktin_q4_conv4.restype = integer
     api.oktin_q4_gdn.argtypes = [ptr] * 5 + [integer] * 5 + [ptr]
     api.oktin_q4_gdn.restype = integer
     if hasattr(api, "oktin_q4_gdn_replay"):
@@ -66,6 +69,17 @@ def native(lib):
         api.oktin_q4_draft_scores.argtypes = [ptr] * 5 + [integer, integer, ptr]
         api.oktin_q4_draft_scores.restype = integer
     api.thor = torch.cuda.get_device_capability() == (11, 0)
+    api.bulk = api.thor and int(os.getenv("OKTIN_PREFILL_CHUNK", "128")) >= 512
+    api.prefill = api.bulk and hasattr(api, "oktin_q4_has_prefill") and api.oktin_q4_has_prefill()
+    if api.prefill:
+        api.oktin_q4_prefill.argtypes = api.oktin_q4_moe.argtypes
+        api.oktin_q4_prefill.restype = integer
+    if hasattr(api, "oktin_q4_index"):
+        api.oktin_q4_index.argtypes = [ptr] * 3 + [integer, integer, ptr]
+        api.oktin_q4_index.restype = integer
+    if hasattr(api, "oktin_q4_qsa"):
+        api.oktin_q4_qsa.argtypes = [ptr] * 8 + [integer, integer, ptr]
+        api.oktin_q4_qsa.restype = integer
     mode = os.getenv("OKTIN_CUDA_NVFP4_MOE", "w4a32")
     if mode not in ("w4a32", "w4a16"):
         raise ValueError("OKTIN_CUDA_NVFP4_MOE must be w4a32 or w4a16")
@@ -157,6 +171,7 @@ class Experts:
         if api.tiled and (h, m, cfg.num_experts_per_tok) != (2048, 512, 8):
             raise ValueError("Thor W4A16 requires hidden=2048, intermediate=512, topk=8")
         self.h, self.m = h, m
+        self.prefill = (api.prefill and not api.tiled and (h, m) == (2048, 512) and n <= 256)
         self.extra = 64 * h if api.tiled else 0
         packed = torch.empty((n, 3, h * m // 2), dtype=torch.uint8)
         scales = torch.empty((n, 3, h * m // 16), dtype=torch.uint8)
@@ -195,10 +210,13 @@ class Experts:
         x = x.float().contiguous()
         ids = ids.int().contiguous()
         probs = probs.float().contiguous()
-        mid = x.new_empty(n * k * self.m + self.extra)
+        grouped = self.prefill and k == 8 and 512 <= n <= 4096
+        extra = n * k * self.h if grouped else self.extra
+        launch = self.api.oktin_q4_prefill if grouped else self.api.oktin_q4_moe
+        mid = x.new_empty(n * k * self.m + extra)
         out = torch.empty_like(x)
-        rc = self.api.oktin_q4_moe(self.table, x.data_ptr(), ids.data_ptr(), probs.data_ptr(),
-                                   mid.data_ptr(), out.data_ptr(), n, k, torch.cuda.current_stream().cuda_stream)
+        rc = launch(self.table, x.data_ptr(), ids.data_ptr(), probs.data_ptr(),
+                    mid.data_ptr(), out.data_ptr(), n, k, torch.cuda.current_stream().cuda_stream)
         if rc:
             raise RuntimeError(f"CUDA MoE launch failed ({rc})")
         return out.bfloat16()

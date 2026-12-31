@@ -32,7 +32,14 @@ def dense_limit(end, capacity):
 
 
 def indexed_limit(end, capacity):
-    return min(capacity, max(256, 1 << (end - 1).bit_length()))
+    limit = max(256, 1 << (end - 1).bit_length())
+    if limit > 131072:
+        # Split each subsequent doubling into four intervals. At 128K+1
+        # only 40,960 index rows need scoring instead of 65,536. Both the
+        # verifier and one-token decode use the same upper bound.
+        step = limit // 8
+        limit = ((end + step - 1) // step) * step
+    return min(capacity, limit)
 
 
 class _Replay:

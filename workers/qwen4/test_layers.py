@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from attention import Attention, Delta
+from attention import Attention, Conv, Delta
 from weights import Weights, native, config
 from model import Layer, Positions
 
@@ -64,8 +64,53 @@ def check_gdn(weights, prefix, c, api, x):
         assert (err < .02).all() and state_err < .02
 
 
+def check_conv(api):
+    if not api.thor or not hasattr(api, "oktin_q4_conv4"):
+        return
+    taps = torch.randn(8192, 1, 4, device="cuda", dtype=torch.bfloat16)
+    fast, slow = Conv(taps, api=api), Conv(taps)
+    assert fast.conv4 is not None
+    for n in (1, 33, 128, 513, 3968):
+        x = torch.randn(n, 12352, device=taps.device, dtype=taps.dtype)[:, :8192]
+        assert torch.equal(fast(x).view(torch.int16), slow(x).view(torch.int16))
+        assert torch.equal(fast.history, slow.history)
+    print("PASS four-tap GDN convolution and history")
+
+
+def check_scores(api):
+    if not api.thor or not hasattr(api, "oktin_q4_index"):
+        return
+    for n, m in ((33, 513), (128, 4096)):
+        q = torch.randn(n, 4, 128, device="cuda", dtype=torch.bfloat16)
+        keys = torch.randn(m, 128, device=q.device, dtype=q.dtype)
+        scores = torch.full((n, m), torch.nan, device=q.device)
+        rc = api.oktin_q4_index(q.data_ptr(), keys.data_ptr(), scores.data_ptr(),
+                                n, m, torch.cuda.current_stream().cuda_stream)
+        if rc == 801:
+            print("SKIP QSA index on unsupported PTX")
+            return
+        assert rc == 0, rc
+        ref = (q.float() @ keys.float().T).relu_().sum(1)
+        torch.testing.assert_close(scores, ref, rtol=1e-4, atol=2e-5)
+    # Four tokens complete one block. The masked final key first becomes
+    # eligible on the fourth row. It must displace key zero, even amid ties.
+    q = q[:33].fill_(1)
+    keys = keys[:513].fill_(1)
+    keys[0].zero_()
+    scores = torch.full((len(q), len(keys)), torch.nan, device=q.device)
+    rc = api.oktin_q4_index(q.data_ptr(), keys.data_ptr(), scores.data_ptr(),
+                            len(q), len(keys), torch.cuda.current_stream().cuda_stream)
+    assert rc == 0, rc
+    complete = (2049 + torch.arange(len(q), device=q.device)) // 4
+    scores.masked_fill_(torch.arange(len(keys), device=q.device) >= complete[:, None], -torch.inf)
+    selected = scores.topk(512, sorted=False).indices.sort().values
+    expected = torch.arange(512, device=q.device) + (complete > 512).long()[:, None]
+    assert torch.equal(selected, expected)
+    print("PASS FP32 index scores, partial tiles and causal top-512 membership")
+
+
 def check_sparse(layer):
-    """Match the original BF16 gather and both matrix products bit for bit."""
+    """Keep decode exact and check the FP32 prefill path against a float reference."""
     a = layer.attn
     device = a.keys.device
     if (a.h, a.k, a.d) != (16, 2, 256):
@@ -74,6 +119,11 @@ def check_sparse(layer):
         rows = torch.randint(0, 24, (n, 2051), device=device)
         valid = torch.rand(rows.shape, device=device) > 0.3
         valid[:, 0] = True
+        # First query has just one valid key. Last query covers every tail lane.
+        valid[0, 1:] = False
+        valid[1, :-1] = False
+        valid[1, -1] = True
+        valid[-1, :] = True
         rows.masked_fill_(~valid, 0)
         q = torch.randn(n, a.h, a.d, device=device, dtype=a.keys.dtype)
 
@@ -92,7 +142,21 @@ def check_sparse(layer):
         else:
             expected = reference(q, rows, valid)
         actual = a._sparse(q, rows, valid)
-        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        tail = a.values[rows[1, -1]].repeat_interleave(a.h // a.k, 0).flatten()
+        assert torch.equal(actual[1], tail)
+        if a.api.thor and n >= 32 and hasattr(a.api, "oktin_q4_qsa"):
+            # FP32 dot products and normalization precede the BF16 probability store.
+            groups = q.view(n, a.k, a.h // a.k, a.d).float()
+            def selected(cache):
+                return cache[rows].transpose(1, 2).float()
+            score = (groups @ selected(a.keys).transpose(-1, -2)) * (a.d ** -0.5)
+            p = score.masked_fill(~valid[:, None, None], -torch.inf).softmax(-1)
+            ref = (p.bfloat16().float() @ selected(a.values)).reshape(n, -1)
+            err = (actual.float() - ref).norm() / ref.norm()
+            print("QSA prefill relative error", n, err.item())
+            assert torch.isfinite(actual).all() and err < .004
+        else:
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 def check_indexed(weights, prefix, root, api):
@@ -119,7 +183,7 @@ def check_indexed(weights, prefix, root, api):
     x = torch.randn(a.r + 16, c.hidden_size, dtype=a.inp.dtype, device=a.inp.device)
     pos = a.positions.ids[start:start + len(x)]
 
-    for width in (4096, 32768, 262144):
+    for width in (4096, 32768, 131072, 163840, 196608, 229376, 262144):
         for tied in (False, True):
             scores = torch.randn(8, width // a.r, device=x.device)
             if tied:
@@ -165,6 +229,9 @@ def run():
     c.indexer_budget = c.indexer_compress_ratio * 2
     pos = Positions(c)
     torch.manual_seed(101)
+    api.bulk = api.thor
+    check_scores(api)
+    check_conv(api)
     with Weights(root) as w:
         for kind in ("linear_attention", "full_attention"):
             i = next(i for i, t in enumerate(c.layer_types) if t == kind and i + 1 not in c.ple_layer_ids)

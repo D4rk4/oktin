@@ -35,15 +35,25 @@ def append_history(history, rows, rewind):
 
 
 class Conv:
-    def __init__(self, tensor, dilation=1):
+    def __init__(self, tensor, dilation=1, api=None):
+        self.conv4 = (getattr(api, "oktin_q4_conv4", None) if getattr(api, "thor", False)
+                      and dilation == 1 and tensor.dtype == torch.bfloat16
+                      and tensor.shape == (8192, 1, 4) else None)
         self.w = tensor.squeeze(1).T.contiguous()
         self.step = dilation
         self.history = tensor.new_zeros(((len(self.w) - 1) * dilation, len(tensor)))
 
     def __call__(self, x, rewind=None):
         padded = append_history(self.history, x, rewind)
-        windows = padded.unfold(0, len(self.history) + 1, 1)
-        result = (windows[..., ::self.step].float() * self.w.T).sum(-1)
+        if self.conv4 is not None and 32 <= len(x) <= 4096 and x.dtype == self.w.dtype:
+            result = x.new_empty(x.shape, dtype=torch.float32)
+            rc = self.conv4(padded.data_ptr(), self.w.data_ptr(), result.data_ptr(), len(x),
+                            torch.cuda.current_stream().cuda_stream)
+            if rc:
+                raise RuntimeError(f"CUDA GDN convolution failed ({rc})")
+        else:
+            windows = padded.unfold(0, len(self.history) + 1, 1)
+            result = (windows[..., ::self.step].float() * self.w.T).sum(-1)
         return F.silu(result).to(x.dtype)
 
 
@@ -57,7 +67,7 @@ class Delta:
         self.inp = weights.linear(prefix, "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
         self.tiles = attention_tiles(api, self.inp)
         self.proj = weights.linear(prefix, "out_proj")
-        self.conv = Conv(weights.cuda(prefix + "conv1d.weight"))
+        self.conv = Conv(weights.cuda(prefix + "conv1d.weight"), api=api)
         self.rate = -weights.cuda(prefix + "A_log").float().exp()
         self.bias = weights.cuda(prefix + "dt_bias").float()
         self.gain = weights.cuda(prefix + "norm.weight")
@@ -170,7 +180,7 @@ class Attention:
         if limit <= self.budget:
             return None
         q = rotary(self._head_norm(iq.view(-1, self.i, self.j), self.gains[2]), angles)
-        scores = (q.float() @ self.pool[:limit // r].float().T).relu_().sum(1)
+        scores = self._scores(q, limit // r)
         scores.masked_fill_(self.positions.ids[:limit // r] >= complete[:, None], -torch.inf)
         chosen = scores.topk(self.budget // r, sorted=False).indices
         rows = (chosen[..., None] * r + offsets).flatten(1)
@@ -179,6 +189,23 @@ class Attention:
         valid = torch.cat((rows < complete[:, None] * r, tail <= pos[:, None]), 1)
         rows = torch.cat((rows, tail), 1).masked_fill_(~valid, 0)
         return rows, valid
+
+    def _scores(self, q, count):
+        pool = self.pool[:count]
+        if (self.api.bulk and 32 <= len(q) <= 4096 and 1 <= count <= 262144
+                and (self.i, self.j) == (4, 128) and hasattr(self.api, "oktin_q4_index")
+                and q.dtype == torch.bfloat16 and q.is_contiguous()):
+            # These keys were widened from BF16 for decode. Narrow once per
+            # chunk and write only the head-reduced score matrix to memory.
+            keys = pool.bfloat16()
+            scores = q.new_empty((len(q), count), dtype=torch.float32)
+            rc = self.api.oktin_q4_index(q.data_ptr(), keys.data_ptr(), scores.data_ptr(),
+                                         len(q), count, torch.cuda.current_stream().cuda_stream)
+            if rc == 0:
+                return scores
+            if rc != 801:
+                raise RuntimeError(f"CUDA QSA index failed ({rc})")
+        return (q.float() @ pool.float().T).relu_().sum(1)
 
     def _head_norm(self, x, gain):
         # The two KV heads of the 35B checkpoint make a very short reduction.
@@ -195,6 +222,22 @@ class Attention:
         # selection a second time. Small batches can change the BF16 QK
         # reduction when the strides change, so keep their original layout.
         direct = self.api.thor and n >= 32 and (self.h, self.k, self.d, width) == (16, 2, 256, 2051)
+        if (direct and self.api.bulk and n <= 4096 and len(self.keys) <= 1048576 and hasattr(self.api, "oktin_q4_qsa")
+                and q.dtype == torch.bfloat16 and rows.dtype == torch.long and valid.dtype == torch.bool
+                and q.is_contiguous() and rows.is_contiguous() and valid.is_contiguous()):
+            # Read selected K/V tiles into shared memory. Only the FP32 scores
+            # and BF16 probabilities are materialized for this chunk.
+            scores = q.new_empty((n, self.h, width), dtype=torch.float32)
+            prob = q.new_empty(scores.shape)
+            out = torch.empty_like(q)
+            rc = self.api.oktin_q4_qsa(
+                q.data_ptr(), self.keys.data_ptr(), self.values.data_ptr(), rows.data_ptr(),
+                valid.data_ptr(), scores.data_ptr(), prob.data_ptr(), out.data_ptr(),
+                n, len(self.keys), torch.cuda.current_stream().cuda_stream)
+            if rc == 0:
+                return out.view(n, -1)
+            if rc != 801:  # cudaErrorNotSupported on older PTX.
+                raise RuntimeError(f"CUDA QSA prefill failed ({rc})")
         if direct:
             heads = self.positions.ids[:self.k, None]
             indices = (rows[:, None] * self.k + heads).flatten()

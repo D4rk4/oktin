@@ -196,10 +196,14 @@ fn main() {
         "qwen4_gdn",
         "qwen4_gemv",
         "qwen4_hc",
+        "qwen4_qsa",
+        "qwen4_index",
         "nvfp4_moe",
     ];
     println!("cargo:rerun-if-changed=kernels/fused_ffn.cuh");
     println!("cargo:rerun-if-changed=kernels/nvfp4_tcgen05.cuh");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_prefill.cuh");
+    println!("cargo:rerun-if-changed=kernels/qwen4_gdn_prefill.cuh");
     for name in kernels {
         println!("cargo:rerun-if-changed=kernels/{name}.cu");
     }
@@ -306,8 +310,11 @@ fn main() {
         if supports_compress_mode {
             cmd.args(["--compress-mode", "size"]);
         }
+        if thor && name == "qwen4_gdn" {
+            cmd.arg("-DOKTIN_THOR_GDN");
+        }
         if thor && name == "nvfp4_moe" {
-            cmd.arg("-DOKTIN_TCGEN05");
+            cmd.args(["-DOKTIN_TCGEN05", "-DOKTIN_NVFP4_PREFILL_MMA"]);
         }
         if has_sm61_code {
             cmd.arg("-DOKTIN_HAS_SM61_CODE");

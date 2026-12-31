@@ -207,6 +207,42 @@ unsafe extern "C" {
         middle: i32,
         stream: *mut c_void,
     ) -> i32;
+    fn oktin_nvfp4_moe_prefill(
+        table: *const c_void,
+        count: i32,
+        x: *const f32,
+        ids: *const i32,
+        weights: *const f32,
+        scratch: *mut f32,
+        out: *mut f32,
+        tokens: i32,
+        topk: i32,
+        hidden: i32,
+        middle: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_nvfp4_has_prefill() -> i32;
+    fn oktin_qwen4_index(
+        q: *const c_void,
+        pool: *const c_void,
+        scores: *mut f32,
+        n: i32,
+        m: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_qwen4_qsa(
+        q: *const c_void,
+        keys: *const c_void,
+        values: *const c_void,
+        rows: *const i64,
+        valid: *const u8,
+        scores: *mut f32,
+        prob: *mut c_void,
+        out: *mut c_void,
+        n: i32,
+        context: i32,
+        stream: *mut c_void,
+    ) -> i32;
     fn oktin_nvfp4_moe_tcgen05(
         table: *const c_void,
         count: i32,
@@ -239,6 +275,13 @@ unsafe extern "C" {
         tokens: i32,
         count: i32,
         hidden: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_qwen4_conv4(
+        padded: *const c_void,
+        weights: *const c_void,
+        out: *mut f32,
+        tokens: i32,
         stream: *mut c_void,
     ) -> i32;
     fn oktin_qwen4_gdn(
@@ -396,6 +439,127 @@ pub unsafe extern "C" fn oktin_q4_moe(
             stream,
         )
     }
+}
+
+/// Whether this bridge includes grouped SM_110a prefill.
+#[unsafe(no_mangle)]
+pub extern "C" fn oktin_q4_has_prefill() -> i32 {
+    // SAFETY: Build capability query without device or pointer arguments.
+    unsafe { oktin_nvfp4_has_prefill() }
+}
+
+/// Prefill 512–4096 tokens with row-major 2048/512 experts on Thor.
+///
+/// # Safety
+/// Same lifetime and device obligations as `oktin_q4_moe`. Provide eight
+/// routes per token and scratch for tokens * 8 * (512 + 2048) floats.
+/// Keep the output separate from all inputs and scratch.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_prefill(
+    table: *const c_void,
+    x: *const f32,
+    ids: *const i32,
+    weights: *const f32,
+    scratch: *mut f32,
+    out: *mut f32,
+    tokens: i32,
+    topk: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: As above the caller retains ownership of a live table.
+    let Some(t) = (unsafe { table.cast::<Table>().as_ref() }) else {
+        return 1;
+    };
+    if t.tiled
+        || t.hidden != 2048
+        || t.middle != 512
+        || topk != 8
+        || t.count > 256
+        || !(512..=4096).contains(&tokens)
+    {
+        return 1;
+    }
+    // SAFETY: Shapes checked above. Storage and lifetime are the caller's contract.
+    unsafe {
+        oktin_nvfp4_moe_prefill(
+            t.device.as_ptr(),
+            t.count,
+            x,
+            ids,
+            weights,
+            scratch,
+            out,
+            tokens,
+            topk,
+            t.hidden,
+            t.middle,
+            stream,
+        )
+    }
+}
+
+/// Score every compressed block with all four index heads.
+///
+/// # Safety
+/// Supply contiguous BF16 q[n,4,128], pool[m,128] and disjoint FP32 scores[n,m]
+/// on the same device, alive until stream completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_index(
+    q: *const c_void,
+    pool: *const c_void,
+    scores: *mut f32,
+    n: i32,
+    m: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: Device shapes, storage and stream lifetime are the caller's contract.
+    unsafe { oktin_qwen4_index(q, pool, scores, n, m, stream) }
+}
+
+/// Compute indexed Qwen4 attention using the caller's selected rows.
+///
+/// # Safety
+/// Supply contiguous device storage on one stream. Q and output are BF16
+/// [n,16,256], K/V BF16 [context,2,256], rows and validity [n,2051].
+/// Scratch scores (FP32) and probabilities (BF16) each have n*16*2051
+/// elements. Disjoint writable buffers must stay live until completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_qsa(
+    q: *const c_void,
+    keys: *const c_void,
+    values: *const c_void,
+    rows: *const i64,
+    valid: *const u8,
+    scores: *mut f32,
+    prob: *mut c_void,
+    out: *mut c_void,
+    n: i32,
+    context: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The FFI caller owns the buffers and guarantees their extents.
+    unsafe {
+        oktin_qwen4_qsa(
+            q, keys, values, rows, valid, scores, prob, out, n, context, stream,
+        )
+    }
+}
+
+/// Compute the four-tap causal depthwise convolution before GDN activation.
+///
+/// # Safety
+/// Keep BF16 padded input [tokens+3,8192], BF16 weights [4,8192] and
+/// disjoint FP32 output [tokens,8192] alive on the same device until done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_conv4(
+    padded: *const c_void,
+    weights: *const c_void,
+    out: *mut f32,
+    tokens: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller guarantees device extents and stream lifetime.
+    unsafe { oktin_qwen4_conv4(padded, weights, out, tokens, stream) }
 }
 
 /// Enqueue batch-one Gated DeltaNet on the caller's CUDA stream.

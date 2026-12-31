@@ -7,7 +7,7 @@ import torch
 from attention import append_history
 from dflash import confident_prefix
 from model import select_experts
-from speculative import Greedy, dense_limit, load_draft
+from speculative import Greedy, dense_limit, indexed_limit, load_draft
 
 
 class Target:
@@ -101,6 +101,16 @@ class GreedyTest(unittest.TestCase):
         # Include the boundary itself and drop only strictly less likely suffixes.
         kept = confident_prefix(tokens, torch.tensor([.5, .5, .8, 1., 1., 1., 1.]), cutoff=.25)
         self.assertEqual(kept.tolist(), [0, 1])
+
+    def test_long_indexed_graphs_share_the_anchor_bucket(self):
+        for end, expected in ((256, 256), (4097, 8192), (131072, 131072),
+                              (131073, 163840), (163840, 163840), (163841, 196608),
+                              (196609, 229376), (229377, 262144), (262145, 327680)):
+            limit = indexed_limit(end, 524288)
+            self.assertEqual(limit, expected)
+            self.assertEqual(indexed_limit(end, end), end)
+            self.assertEqual(indexed_limit(min(limit, end + 7), 524288), limit)
+        self.assertEqual(indexed_limit(131073, 150001), 150001)
 
     def test_dense_graph_capacity_matches_decode_and_handles_crossings(self):
         for end, expected in ((7, 512), (512, 512), (513, 1024), (1025, 2048)):
