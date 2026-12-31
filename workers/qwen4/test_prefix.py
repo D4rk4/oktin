@@ -104,6 +104,37 @@ class PrefixTest(unittest.TestCase):
             for point in self.cache.points:
                 self.assertLessEqual(len(point.hidden), draft.window - 1)
 
+    def test_large_prefill_retains_a_fine_grained_tail(self):
+        # The large GEMM chunk must not also be the minimum replay length.
+        draft = Sliding(1)
+        p = list(range(1024))
+        for prompt, expected in ((p, 0), (p, 1024), (p[:-3] + [4] * 19, 896),
+                                 (p[:-3] + [4] * 18 + [5], 1024), (p, 896)):
+            result, hidden = prefill(self.model, prompt, 512, True, draft, self.cache, "t")
+            self.assertEqual(self.cache.hit, expected)
+            self.assertEqual(int(result), sum(prompt) % 17)
+            correct = (torch.tensor(prompt).cumsum(0) % 17)[1-draft.window:]
+            torch.testing.assert_close(hidden.flatten(), correct)
+            self.assertLessEqual(len(self.cache.points), 3)
+        self.assertIn((512, 384, 896, True), self.model.visits)
+
+    def test_bulk_restart_preserves_cold_execution_shapes(self):
+        # Even two chunks that both end on a 128-token boundary can differ
+        # numerically. A warm call must have the same shapes as cold.
+        prompt = list(range(1536))
+        for old, new in ((1024, 1040), (768, 1024), (896, 1100), (900, 1025),
+                         (1100, 1024), (1040, 1040), (1024, 1536)):
+            cache = PrefixCache(True)
+            self.model.visits.clear()
+            prefill(self.model, prompt[:old], 512, True, cache=cache)
+            previous = list(self.model.visits)
+            self.model.visits.clear()
+            prefill(self.model, prompt[:new], 512, True, cache=cache)
+            warm = [v for v in previous if v[2] <= cache.hit] + self.model.visits
+            self.model.visits.clear()
+            prefill(self.model, prompt[:new], 512, True, cache=PrefixCache(True))
+            self.assertEqual(self.model.visits, warm, (old, new, cache.hit))
+
     def test_scope_and_abort(self):
         self.assertEqual(self.run_prompt(self.prompt), 0)
         self.assertEqual(self.run_prompt(self.prompt), 20)

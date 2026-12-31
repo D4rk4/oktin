@@ -12,6 +12,7 @@ from attention import norm
 from codec import Codec
 from dflash import confident_prefix
 from model import Model
+from prefill import PrefixCache, prefill
 from run import Engine
 from speculative import Greedy, load_draft
 from weights import config, native
@@ -146,10 +147,27 @@ def check_rows(model, prompt, continuation):
             assert not different.any(), "Qwen4 MoE greedy verification changed a code token"
 
 
+def check_prefix_logits(model, chunk, tokens):
+    # A changed last question crosses a bulk boundary. Compare the entire
+    # vocabulary, even if a large margin hides logit drift in greedy output.
+    first = (tokens * (4096 // len(tokens) + 1))[:4096]
+    second = first[:-3] + [(first[-3] + 1) % model.c.vocab_size] + first[:18]
+    cache = PrefixCache(True)
+    prefill(model, first, chunk, True, cache=cache)
+    warm, _ = prefill(model, second, chunk, True, cache=cache)
+    warm = warm.clone()
+    cold, _ = prefill(model, second, chunk, True, cache=PrefixCache(True))
+    assert cache.hit == 3968, cache.hit
+    torch.testing.assert_close(warm, cold, rtol=0, atol=0)
+    print("PASS 4096 to 4112, cold and cached logits identical")
+
+
 def check(root, model, api, codec):
     engine = Engine(model)
     engine.warmup()
     source = "\n".join(f"section {i} has label example and priority {i % 5}" for i in range(25))
+    if engine.chunk == 4096:
+        check_prefix_logits(model, engine.chunk, codec.encode(source))
     cases = {
         "literal": ("Reply with exactly the word BLUE and nothing else.", 2),
         "count": ("List integers 1 through 200 separated by commas. No other text.", 128),
@@ -203,7 +221,7 @@ def check(root, model, api, codec):
 if __name__ == "__main__":
     root = Path(os.environ["CK"])
     api = native(os.environ.get("OKTIN_NATIVE", "../../target/release/examples/libqwen4_native.so"))
-    c = config(root, 2048)
+    c = config(root, 8192 if os.getenv("OKTIN_PREFILL_CHUNK") == "4096" else 2048)
     codec = Codec(root, os.environ["Q4_ENCODER_SHA256"], c.vocab_size)
     torch.set_num_threads(2)
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
