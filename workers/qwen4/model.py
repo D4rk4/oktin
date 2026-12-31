@@ -125,20 +125,31 @@ class MoE:
     def __init__(self, weights, prefix, c, api, experts=None):
         self.experts = Experts(weights, prefix, c, api) if experts is None else experts
         self.k = c.num_experts_per_tok
+        # The BF16 draft supplies its own experts without grouped prefill.
+        self.align_tail = api.moe_tail and getattr(self.experts, "prefill", False) and self.k == 8
         self.renorm = getattr(c, "norm_topk_prob", True)
         self.router = weights.linear(prefix, "gate", "shared_expert_gate")
         self.up = weights.linear(prefix + "shared_expert.", "gate_proj", "up_proj")
         self.down = weights.linear(prefix + "shared_expert.", "down_proj")
 
     def __call__(self, x):
-        # Use the same projection geometry for every short verification width.
-        rows = F.pad(x, (0, 0, 0, 8 - len(x))) if len(x) < 8 else x
+        n = len(x)
+        if self.align_tail and 8 < n < 1024:
+            # At 1024 rows the router follows the full block's reduction on Thor.
+            # Grouped W4A32 starts at 512. The rows are independent, so discard
+            # padding here before updating any recurrent state or KV cache.
+            rows = F.pad(x, (0, 0, 0, 1024 - n))
+            x = rows[:max(n, 512)]
+        else:
+            # Use the same projection geometry for every short verification width.
+            rows = F.pad(x, (0, 0, 0, 8 - n)) if n < 8 else x
         logits = F.linear(rows, self.router)[:len(x)]
         probs, ids = select_experts(logits[:, :-1], self.k, self.renorm)
         routed = self.experts(x, ids, probs)
         gate, up = F.linear(x, self.up).chunk(2, -1)
         shared = F.linear(F.silu(gate) * up, self.down)
-        return routed + logits[:, -1:].sigmoid() * shared
+        out = routed + logits[:, -1:].sigmoid() * shared
+        return out[:n] if n < len(x) else out
 
 
 class Layer:

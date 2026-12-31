@@ -69,10 +69,12 @@ The controls below are independent. Each defaults to off. Use the SM_110a bridge
 | --- | --- | --- |
 | `OKTIN_Q4_FIXED_HC=1` | Hyper-Connection projections above eight rows | Pad the final panel to 128 rows and accumulate both matrix products into FP32. Keep BF16 rounding at the mixer boundaries. Short blocks still use their original reductions. |
 | `OKTIN_Q4_STRICT_GEMM=1` | Worker process | Prefer cuBLASLt. Disable both reduced-precision BF16 reductions and split-K before graph capture. This also changes GEMMs outside the mixer. Requires the tuple setter tested on PyTorch 2.14. |
+| `OKTIN_Q4_MOE_TAIL=1` | Grouped W4A32 prefill, 9–1023 rows, top-8 | Pad router input to 1024 rows and compute at least 512 expert rows. Discard padding before returning the layer output. Adds work on short suffixes. |
 | `OKTIN_Q4_SCREENED_HEAD=1` | Speculative target argmax, 1–8 rows | Use the DFlash2 INT8 table to exclude 16-row tiles, then run the ordinary projection for all remaining rows. Full-logit requests bypass screening. |
 | `OKTIN_CUDA_NVFP4_MOE=w4a4` | Routed experts, all widths | Use FlashInfer 0.7.4 and NVIDIA CUTLASS DSL 4.8.0 with a writable JIT cache. Replaces W4A32. Changes activation precision. |
 | `OKTIN_Q4_CHUNK_GDN=1` | 512–4096 prefill rows | Use a Triton WY solve with 32-token chunks and FP32 state. Requires a writable Triton cache. Rewind and decode use the native recurrence. |
 | `OKTIN_Q4_FP8_OUT=1` | GDN and sparse-attention output projections | Quantize input and weight to E4M3 for aligned bulk calls outside graph capture. Fall back to BF16 if a sampled row exceeds 5% relative L2 error. |
+| `OKTIN_Q4_BATCHED_PV=1` | Indexed attention, 2–8 rows | Keep QK per token. Gather V by KV head, then batch the value product across tokens. When both options are enabled, a successful fused verification kernel takes priority. |
 | `OKTIN_Q4_VERIFY_QSA=1` | Indexed attention, 1–8 rows | Fuse gather, QK, softmax and PV with BF16 QK rounding before scaling. The anchor uses the same kernel at every verification width. |
 
 The W4A4 implementation requires 256 experts, hidden width 2048, intermediate width 512 and eight selected experts. Each projection must supply positive finite FP32 scalar `input_scale` and `weight_scale_2`. Gate and up weights must share their second scale within each expert. The loader interleaves up/gate groups in 64-row tiles, swizzles the scale blocks and shares a single CuTe-DSL runner across the 40 layers. The first layer warms all eight capture widths. The two-stage final reduction avoids unordered floating-point atomics. An unavailable W4A4 backend or incompatible checkpoint fails startup.
@@ -223,6 +225,8 @@ python3 -m unittest -q test_server test_speculative test_prefix test_bench_cases
 python3 -m unittest -v test_numerics test_projections test_w4a4 test_screened
 python3 bench_mixer.py --mode strict
 python3 bench_mixer.py --mode panel
+# Compare layer 0 across a 4096 vs 3968 + 128 split on the 128K fixture.
+OKTIN_PREFILL_CHUNK=4096 OKTIN_Q4_MOE_TAIL=1 python3 bench_mixer.py --mode strict --first-layer
 python3 test_chunk_delta.py --checkpoint --bench
 python3 test_w4a4.py --gpu --bench
 python3 test_layers.py  # add --bench for convolution and gate timings on Thor

@@ -104,6 +104,8 @@ def native(lib):
         api.oktin_q4_draft_scores.restype = integer
     api.thor = torch.cuda.get_device_capability() == (11, 0)
     api.fixed_hc = enabled("OKTIN_Q4_FIXED_HC") and api.thor
+    api.moe_tail = enabled("OKTIN_Q4_MOE_TAIL") and api.thor
+    api.batched_pv = enabled("OKTIN_Q4_BATCHED_PV") and api.thor
     api.indexed_fp32_head = enabled("OKTIN_Q4_INDEXED_FP32_HEAD")
     if api.indexed_fp32_head:
         if not api.thor or not hasattr(api, "oktin_q4_logits"):

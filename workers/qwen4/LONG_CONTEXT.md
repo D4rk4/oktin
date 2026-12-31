@@ -158,6 +158,49 @@ On AGX1 the worker discovery suite passed 72 tests, including the shared DFlash2
 - **Short QSA.** The short kernel rounds the QK result to BF16 before FP32 scaling. At eight rows with random indices in 131072 KV slots the worker graph took 0.114 ms versus 0.890 ms. Of 32768 BF16 outputs, 25 differed from the PyTorch path. All widths passed the elementwise comparison at rtol 0.01 and atol 0.002, and the anchor matched bitwise across widths. This test is separate from the exact selected-group comparison and the bitwise prefill comparison.
 
 
+### Following the split through the first MoE
+
+With identical layer-0 inputs, fixing the HC panels removed the GDN state difference, but 3416 router logits and 20 of the 128 sets of experts still changed in the tail. Strict GEMM narrowed the difference to 15 router logits and preserved all expert IDs. It still changed 75 routing probabilities. Even with identical inputs, IDs and probabilities, executing the short expert kernel instead of the bulk kernel changed 512 BF16 values in the strict run.
+
+On this device the router matched the full block at 1024 rows. The grouped W4A32 kernel starts at 512. The optional tail path pads only the feed-forward inputs, runs the router at 1024 rows and the experts at their actual length or 512, whichever is greater. It drops the extra rows before the residual addition. The table counts differing BF16 elements in the final 128 × 4 × 2048 output of layer 0. Both partitions started from the same recurrent state after 126976 tokens of the dependency prompt.
+
+| Setting | Original MoE | Aligned MoE tail |
+| --- | ---: | ---: |
+| Fixed HC | 207469 | 0 |
+| Strict GEMM | 151 | 0 |
+
+The first 3968 outputs and final GDN state also matched in both aligned runs. This comparison covers one layer. Padding can add substantial latency on small inputs. With strict GEMM the layer-0 MoE took 4.34 → 6.78 ms at 95 rows and 22.52 → 5.97 ms at 511 rows in an isolated timing run. The latter crosses the dispatch threshold for the grouped kernel.
+
+To repeat the comparison, set `OKTIN_PREFILL_CHUNK=4096`, keep W4A32 and run the [mixer diagnostic](bench_mixer.py) with the checkpoint and library variables above.
+
+```sh
+for mode in panel strict
+do
+    OKTIN_Q4_MOE_TAIL=0 python3 bench_mixer.py --mode "$mode" --first-layer
+    OKTIN_Q4_MOE_TAIL=1 python3 bench_mixer.py --mode "$mode" --first-layer
+done
+```
+
+### Separating target screening and short attention
+
+We repeated the host-staged 294/400 run with target screening enabled, the original short attention and the same companion suffix. All 14 input digests matched. For all 11 long outputs the text, token count and accepted and proposed token counts matched the dense-target replay. The code subset again used 961 generated tokens and accepted 788 of 1011 proposals. The sandbox produced the same 400 results.
+
+On the synthetic eight-row verification fixture, applying the fused PV kernel to the reference probabilities changed 23 BF16 output elements. Using the fused softmax on the reference scores followed by the reference PV changed two. The complete fused path changed 25. Batching QK in PyTorch also changed some scores. `OKTIN_Q4_BATCHED_PV=1` therefore preserves the original K gather and QK product and gathers V directly into the batched layout. On the tested Thor build this matched the original outputs at widths 1–8. The eight-row graph took 0.67 ms versus 0.85 ms for the original path and 0.11 ms for the fully fused kernel. Check numerical agreement again after changing the hardware or PyTorch version.
+
+We then ran three fresh HTTP sequences on AGX1 with W4A32, both prefill fusions, the screened indexed FP32 head and batched PV. Each used a fresh prefix cache and new verification graphs. We checked all 14 token-ID digests and ran every generated program in the same sandbox. As above, suffix means [D4rk4/oktin#1](https://github.com/D4rk4/oktin/pull/1) at `2efd111` in the harness. The run without that suffix used the schedule in this PR.
+
+| Extra options | Cold TTFT (s) | Repeat (ms) | Code tok/s | Retrieval / 7 | Paint | Deps | Log | Limit | Checks / 400 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Suffix | 64.0840 | 72.3 | 91.34 | 6 | 21 | 79 | 94 | 100 | 294 |
+| Strict GEMM + aligned MoE | 64.9970 | 71.9 | 84.63 | 5 | 25 | 65 | 4 | 100 | 194 |
+| Strict GEMM + aligned MoE + suffix | 60.5392 | 50.4 | 91.34 | 5 | 25 | 65 | 4 | 100 | 194 |
+
+The first run reproduced all 11 long outputs from the 294/400 replay. It retained the same 788 accepted proposals out of 1011 on code. The reduced time for PV in isolation did not translate into a faster median code rate than the earlier 93.67 tok/s.
+
+In the last two runs the cache reused 126976 versus 130944 tokens on four requests. The two schedules produced identical text, token counts, finish reasons and speculation counts for all 14 requests, including 765 of 1023 proposals accepted on code. The first-token time for the painting task fell from 2.5778 s to 0.5228 s with the longer reuse. Equality of decoded text does not establish equality of all logits. Each row represents a single run on a shared device. The two aligned schedules agreed on this fixture and scored below the earlier strict-only run at 255/400. These comparisons change several options at once. No setting met the 320/400 deployment floor.
+
+The expanded worker suite passed 78 tests, including a BF16 MTP fallback check. The HTTP measurements used DFlash2. The only subsequent runtime change protects the MTP draft, which has no grouped-prefill capability flag. CPU tests detected 39 of 41 mutations in the changed runtime lines. The two survivors selected axis 2 instead of −2 on a rank-four tensor and returned a full-length view instead of the original tensor.
+
 ## Earlier SM_110a bulk prefill experiments
 
 The bulk settings below are opt-in. The 128-token path remains available. All HTTP rows use the same 14 request bodies, matching token ID digests, the same checkpoint and up to seven DFlash2 proposals. The first large-chunk prototype changed grouped experts and sparse attention. The subsequent runs added the direct index kernel, four-tap convolution, recurrent prefill and the stable restart schedule in the companion prefix-cache draft. The last two columns measure four generated programs. Reported speed is the median of the four decode rates, so it depends on what the model generated.

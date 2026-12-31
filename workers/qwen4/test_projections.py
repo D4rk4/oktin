@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from attention import Attention
-from model import Mixer
+from model import Mixer, MoE
 from projections import CheckedFP8, output_projection, fixed_panel
 from weights import _gather_order, native
 
@@ -124,6 +124,106 @@ class ErrorBudget(unittest.TestCase):
             mixer.api.fixed_hc = False
             self.assertTrue(torch.equal(mixer._project(x, weight), x))
             self.assertEqual(panel.call_count, 2)
+
+    def test_moe_tail_routing_and_short_path(self):
+        # The experts receive real rows first. Padding must not leak into the output.
+        weights = Mock()
+        weights.linear.side_effect = [torch.randn(10, 4), torch.randn(4, 4), torch.randn(4, 2)]
+        cfg = SimpleNamespace(num_experts_per_tok=8)
+        experts = Mock(prefill=True, side_effect=lambda x, ids, probs: x)
+        api = SimpleNamespace(moe_tail=True)
+        layer = MoE(weights, "", cfg, api, experts)
+        x = torch.randn(1025, 4)
+        for n in (1, 7, 8, 9, 128, 511, 512, 765, 1023, 1024, 1025):
+            with patch("model.F.linear", wraps=F.linear) as linear:
+                y = layer(x[:n])
+            rows = 1024 if 8 < n < 1024 else max(8, n)
+            router_input = linear.call_args_list[0].args[0]
+            self.assertEqual(len(router_input), rows)
+            if n == 8 or n >= 1024:
+                self.assertEqual(router_input.data_ptr(), x.data_ptr())
+            a, ids, probs = experts.call_args.args
+            m = max(512, n) if n > 8 else n
+            self.assertEqual((len(a), len(ids), len(probs)), (m, m, m))
+            self.assertTrue(torch.equal(x[:n], a[:n]))
+            self.assertEqual(torch.count_nonzero(a[n:]).item(), 0)
+            self.assertEqual(y.shape, x[:n].shape)
+            self.assertTrue(y.is_contiguous())
+            gate, up = F.linear(x[:n], layer.up).chunk(2, -1)
+            shared = F.linear(F.silu(gate) * up, layer.down)
+            scale = F.linear(x[:n], layer.router)[..., -1:].sigmoid()
+            torch.testing.assert_close(y, x[:n] + scale * shared)
+        for pref, flag, k in ((False, True, 8), (True, False, 8), (True, True, 2)):
+            experts.prefill, api.moe_tail, cfg.num_experts_per_tok = pref, flag, k
+            weights.linear.side_effect = [torch.randn(10, 4), torch.randn(4, 4), torch.randn(4, 2)]
+            MoE(weights, "", cfg, api, experts)(x[:95])
+            self.assertEqual(len(experts.call_args.args[0]), 95)
+
+    def test_mtp_experts_do_not_use_grouped_prefill(self):
+        from mtp import _Experts
+        experts = _Experts.__new__(_Experts)
+        experts.gate_up = torch.randn(9, 4, 4)
+        experts.down = torch.randn(9, 4, 2)
+        weights = Mock()
+        weights.linear.side_effect = [torch.randn(10, 4), torch.randn(4, 4), torch.randn(4, 2)]
+        cfg = SimpleNamespace(num_experts_per_tok=8)
+        layer = MoE(weights, "", cfg, SimpleNamespace(moe_tail=True), experts)
+        self.assertFalse(layer.align_tail)
+        self.assertEqual(layer(torch.randn(1, 4)).shape, (1, 4))
+
+    def test_batch_values_only(self):
+        a = Attention.__new__(Attention)
+        a.api = SimpleNamespace(thor=True, bulk=True, batched_pv=True)
+        a.h, a.k, a.d = 16, 2, 256
+        a.positions = SimpleNamespace(ids=torch.arange(2))
+        a.keys = torch.zeros(4, 2, 256)
+        a.values = torch.arange(8.).view(4, 2, 1).expand(-1, -1, 256).contiguous()
+        ids = (torch.arange(8) % 4)[:, None].expand(-1, 2051).contiguous()
+        valid = torch.zeros_like(ids, dtype=torch.bool)
+        valid[:, 0] = True
+        shapes = []
+        matmul = torch.Tensor.__matmul__
+
+        def trace(x, y):
+            shapes.append((len(x), x.size(-1), y.is_contiguous()))
+            return matmul(x, y)
+
+        for n in (2, 8):
+            shapes.clear()
+            with patch.object(torch.Tensor, "__matmul__", trace):
+                result = a._sparse(torch.ones(n, 16, 256), ids[:n], valid[:n])
+            self.assertEqual(shapes, [(1, 256, False)] * n + [(n, 2051, True)])
+            expected = a.values[ids[:n, 0]].repeat_interleave(8, dim=1).reshape(n, -1)
+            self.assertTrue(torch.equal(result, expected))
+
+    def test_prefill_starts_at_32_on_thor(self):
+        a = Attention.__new__(Attention)
+        a.api = SimpleNamespace(thor=True, bulk=True, batched_pv=True, oktin_q4_qsa=Mock(return_value=0))
+        a.h, a.k, a.d = 16, 2, 256
+        a.keys = a.values = torch.zeros(1, 2, 256, dtype=torch.bfloat16)
+        q = torch.zeros(32, 16, 256, dtype=torch.bfloat16)
+        ids = torch.zeros(32, 2051, dtype=torch.long)
+        valid = torch.ones_like(ids, dtype=torch.bool)
+        with patch("torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=42)):
+            a._sparse(q, ids, valid)
+            a.api.oktin_q4_qsa.assert_called_once()
+            a.api.thor = False
+            with patch.object(torch.Tensor, "index_select", side_effect=LookupError), self.assertRaises(LookupError):
+                a._sparse(q, ids, valid)
+            a.api.oktin_q4_qsa.assert_called_once()
+
+    def test_short_switches(self):
+        with (patch.dict(os.environ, OKTIN_Q4_BATCHED_PV="1", OKTIN_Q4_MOE_TAIL="1",
+                         OKTIN_PREFILL_CHUNK="4096", OKTIN_Q4_FUSED_TOPK="0"),
+              patch("weights.C.CDLL", return_value=Mock()),
+              patch("weights.torch.cuda.get_device_capability", return_value=(11, 0))):
+            api = native("stub")
+            self.assertIs(api.batched_pv, True)
+            self.assertIs(api.moe_tail, True)
+            with patch.dict(os.environ, OKTIN_Q4_BATCHED_PV="0", OKTIN_Q4_MOE_TAIL="0"):
+                api = native("stub")
+                self.assertIs(api.batched_pv, False)
+                self.assertIs(api.moe_tail, False)
 
     def test_short_kernel_failure_and_unsupported_fallback(self):
         layer = Attention.__new__(Attention)
@@ -281,10 +381,23 @@ class Projections(unittest.TestCase):
             ref = F.linear(x.float(), weight.float())
             self.assertLess(float((full.float() - ref).norm() / ref.norm()), .004)
 
+    def test_moe_tail_checkpoint(self):
+        from weights import Weights, config
+        root = Path(os.environ["CK"])
+        with patch.dict(os.environ, OKTIN_Q4_MOE_TAIL="1", OKTIN_PREFILL_CHUNK="4096",
+                        OKTIN_CUDA_NVFP4_MOE="w4a32"), Weights(root) as weights:
+            layer = MoE(weights, "layers.0.mlp.", config(root, 262144), native(os.environ["OKTIN_NATIVE"]))
+        x = torch.randn(4096, 2048, device="cuda", dtype=torch.bfloat16)
+        ref = layer(x)
+        for n in (9, 95, 128, 511, 512, 768, 1023):
+            y = layer(x[-n:])
+            self.assertTrue(torch.equal(ref[-n:], y), f"MoE changed at {n} rows")
+
     def test_verify(self):
         a = Attention.__new__(Attention)
         a.api = self.api
         a.h, a.k, a.d = 16, 2, 256
+        a.positions = SimpleNamespace(ids=torch.arange(2, device="cuda"))
         a.keys = torch.randn(131072, 2, 256, device="cuda", dtype=torch.bfloat16)
         a.values = torch.randn_like(a.keys)
         q = a.keys.new_empty(8, 16, 256).normal_()
@@ -300,8 +413,14 @@ class Projections(unittest.TestCase):
             return a._sparse(q[:n], rows[:n], valid[:n])
         for n in range(1, 9):
             self.api.verify_qsa = None
+            self.api.batched_pv = False
             expected = run()
             base_ms = graph_ms(run)
+            self.api.batched_pv = True
+            batched = run()
+            self.assertTrue(torch.equal(batched, expected), f"batched PV changed at width {n}")
+            print("batched PV", n, "ms", round(graph_ms(run), 4))
+            self.api.batched_pv = False
             self.api.verify_qsa = fused
             got = run()
             ms = graph_ms(run)

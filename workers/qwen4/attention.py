@@ -280,7 +280,8 @@ class Attention:
         # the two KV heads after a transpose otherwise copies the whole cache
         # selection a second time. Small batches can change the BF16 QK
         # reduction when the strides change, so keep their original layout.
-        direct = self.api.thor and n >= 32 and (self.h, self.k, self.d, width) == (16, 2, 256, 2051)
+        thor = self.api.thor and (self.h, self.k, self.d, width) == (16, 2, 256, 2051)
+        direct = thor and n >= 32
         verify = getattr(self.api, "verify_qsa", None) if 1 <= n <= 8 else None
         short = verify is not None and (self.h, self.k, self.d, width) == (16, 2, 256, 2051)
         if ((short or direct) and self.api.bulk and n <= 4096 and len(self.keys) <= 1048576
@@ -306,27 +307,30 @@ class Attention:
                     return out.view(n, -1)
                 if rc != 801:  # cudaErrorNotSupported on older PTX.
                     raise RuntimeError(f"CUDA QSA prefill failed ({rc})")
-        if direct:
+        batched_pv = thor and 2 <= n <= 8 and getattr(self.api, "batched_pv", False)
+        if direct or batched_pv:
             heads = self.positions.ids[:self.k, None]
             indices = (rows[:, None] * self.k + heads).flatten()
 
-        def gather(cache):
-            if direct:
+        def gather(cache, packed):
+            if packed:
                 data = cache.view(-1, self.d).index_select(0, indices)
                 return data.view(n, self.k, width, self.d)
             return cache.index_select(0, rows.flatten()).view(n, width, self.k, self.d).transpose(1, 2)
 
         def product(a, b):
-            # Batch shape changes BF16 accumulation on Thor. Match decode's
-            # two products per row, retaining batched gathers and softmax.
+            # Keep QK per token during verification. Batching it can change
+            # BF16 accumulation even when the value product matches.
             if self.api.thor and 1 < n <= 8:
                 return torch.cat([x @ y for x, y in zip(a.split(1), b.split(1))])
             return a @ b
 
         q = q.view(n, self.k, self.h // self.k, self.d)
-        scores = product(q, gather(self.keys).transpose(-1, -2))
+        scores = product(q, gather(self.keys, direct).transpose(-1, -2))
         scores = scores.float().mul_(self.d ** -0.5).masked_fill_(~valid[:, None, None], -torch.inf)
-        return product(scores.softmax(-1).to(q.dtype), gather(self.values)).reshape(n, -1)
+        prob = scores.softmax(-1).to(q.dtype)
+        values = gather(self.values, direct or batched_pv)
+        return (prob @ values if batched_pv else product(prob, values)).reshape(n, -1)
 
     def __call__(self, x, pos, angles, limit, indexed=True, rewind=None):
         n = len(x)
