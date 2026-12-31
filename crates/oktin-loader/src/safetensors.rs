@@ -540,7 +540,11 @@ impl SafeTensorsLoader {
                 }
             }
 
-            shards.push(ShardMap { mmap });
+            shards.push(ShardMap {
+                mmap,
+                #[cfg(all(target_os = "linux", feature = "release-weights"))]
+                release_file: vl.then_some(file),
+            });
         }
 
         let mut metadata = ModelMetadata {
@@ -747,14 +751,45 @@ impl ModelFormatLoader for SafeTensorsLoader {
             .ok_or_else(|| LoaderError::TensorNotFound(name.to_string()))?;
         let shard = &self.shards[shard_idx];
         let entry = &self.entries[entry_idx];
-        apply_mmap_advice(
-            &shard.mmap,
-            entry.data_offset as usize,
-            entry.byte_len,
-            hint,
-        )?;
+        let offset = entry.data_offset as usize;
+        let len = entry.byte_len;
+        #[cfg(all(target_os = "linux", feature = "release-weights"))]
+        if shard.release_file.is_some() && hint == AdviceHint::WillNeed {
+            // The one-pass GPU worker should not populate the next layer ahead of demand.
+            return Ok(());
+        }
+        apply_mmap_advice(&shard.mmap, offset, len, hint)?;
+        #[cfg(all(target_os = "linux", feature = "release-weights"))]
+        if hint == AdviceHint::DontNeed
+            && let Some(file) = &shard.release_file
+        {
+            release_file_pages(file, offset, len)?;
+        }
         Ok(())
     }
+}
+
+// After removing the page table entries, also release the clean file cache
+// charged to this cgroup. The advice has no effect on the file contents.
+#[cfg(all(target_os = "linux", feature = "release-weights"))]
+fn release_file_pages(file: &File, offset: usize, len: usize) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let Some(range) = interior_pages(offset, len, mapping_page_size()) else {
+        return Ok(());
+    };
+    // SAFETY: the retained descriptor belongs to this shard for the entire call.
+    let rc = unsafe {
+        libc::posix_fadvise64(
+            file.as_raw_fd(),
+            range.start as i64,
+            range.len() as i64,
+            libc::POSIX_FADV_DONTNEED,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    Ok(())
 }
 
 pub fn detect_format<P: AsRef<Path>>(path: P) -> ModelFormat {
@@ -1612,6 +1647,37 @@ mod tests {
         buf.extend_from_slice(header.as_bytes());
         buf.extend_from_slice(&payload);
         fs::write(path, &buf).expect("write safetensors");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "release-weights"))]
+    #[test]
+    fn one_pass_advice_keeps_tensor_data_and_does_not_change_default_loads() {
+        let dir = temp_model_dir("release_pages");
+        let path = dir.join("model.safetensors");
+        let data = vec![37u8; 3 * mapping_page_size()];
+        let header = format!(
+            r#"{{"w.weight":{{"dtype":"F16","shape":[{}],"data_offsets":[0,{}]}}}}"#,
+            data.len() / 2,
+            data.len()
+        );
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&data);
+        fs::write(&path, bytes).unwrap();
+        let normal = SafeTensorsLoader::open(&path).unwrap();
+        assert!(normal.shards[0].release_file.is_none());
+        drop(normal);
+        let loader = SafeTensorsLoader::open_qwen3_vl(&path).unwrap();
+        assert!(loader.shards[0].release_file.is_some());
+        // Advice must use the mapped inode even if the pathname has changed.
+        fs::rename(&path, dir.join("moved")).unwrap();
+        assert_eq!(loader.weights_slice("w.weight").unwrap(), data);
+        loader
+            .advise_tensor("w.weight", AdviceHint::DontNeed)
+            .unwrap();
+        assert_eq!(loader.weights_slice("w.weight").unwrap(), data);
+        drop(loader);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

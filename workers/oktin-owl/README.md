@@ -27,6 +27,12 @@ docker run --rm --gpus all --network host --init --tmpfs /tmp:size=64m \
 
 The API exposes GET /health, GET /v1/models and non-streaming POST /v1/chat/completions. The decoder uses greedy sampling. It accepts text or one PNG or JPEG data URI. For the point contract it checks each proposed token against the JSON prefix grammar and consults the logits when a token would break the schema or terminate an incomplete response. It returns a validated point or null. The yes/no contract has output validation. Arbitrary grammars and video are unsupported. The only HTTP listener is oktin-edge on 127.0.0.1:8080. It launches the GPU worker on a private Unix socket under /tmp/oktin. This example uses Linux host networking. Use the gateway key policy for any non-loopback listener.
 
+## Linux cold loading
+
+The CUDA worker enables the loader's `release-weights` feature. When loading Qwen3-VL from SafeTensors it skips explicit next-layer prefetch and releases whole pages of each consumed tensor from the mapping and the file cache. The visual tower and the decoder use the same path. This advice is best effort. It may make subsequent starts read weights from disk again. The largest tensor, staging buffers and filesystem read-ahead still need memory. Ordinary SafeTensors loads and the optional Q4 disk cache keep their existing behavior.
+
+Check Linux cold starts against the service cgroup's `memory.peak`, `memory.events` and `memory.swap.current`, host swap-out counters and readiness. Verify output on a real image after startup.
+
 ## Execution
 
 The CPU decodes PNG or JPEG to RGB8. The GPU resamples it with two separable Catmull-Rom passes. A captured CUDA graph then normalizes pixels, builds temporal patches, runs the complete visual tower and produces the four output planes. The decoder and visual tower share these planes on device. Input storage, the workspace and the planes stay allocated across requests. Each model instance keeps up to six graphs keyed by both grid dimensions. The resized frame is replaced before replay, including when a new source image maps to an existing grid.

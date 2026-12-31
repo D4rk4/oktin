@@ -4,7 +4,7 @@ use oktin_ipc::{
     Method, Request,
     worker::{self, Reply},
 };
-use oktin_loader::{ModelFormatLoader, SafeTensorsLoader, TensorDtype};
+use oktin_loader::{AdviceHint, ModelFormatLoader, SafeTensorsLoader, TensorDtype};
 use oktin_owl::{FrameCache, Result, VisionSpec, grid, prompt};
 use serde_json::{Value, json};
 use std::{ffi::c_void, io::Cursor, path::Path, time::Instant};
@@ -66,6 +66,7 @@ impl Tower {
                 return Err(format!("invalid {key}: {:?} {:?}", entry.shape, entry.dtype).into());
             }
             weights.push(DeviceBuf::upload_bytes(loader.weights_slice(&key)?)?);
+            let _ = loader.advise_tensor(&key, AdviceHint::DontNeed);
         }
         let flash_from =
             std::env::var("OKTIN_VL_FLASH_FROM").map_or(Ok(0), |s| s.parse::<usize>())?;

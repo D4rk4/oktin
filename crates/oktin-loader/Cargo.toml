@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 description = "Zero-copy mmap model loader with native 32-byte header for Oktin"
 
+[features]
+release-weights = ["dep:libc"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [dependencies]
 memmap2 = "0.9"
 

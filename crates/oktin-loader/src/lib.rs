@@ -206,6 +206,34 @@ pub enum AdviceHint {
     DontNeed,
 }
 
+// A zero-length POSIX_FADV_DONTNEED would also discard later tensors.
+#[cfg(any(unix, test))]
+fn interior_pages(offset: usize, len: usize, page: usize) -> Option<std::ops::Range<usize>> {
+    let end = offset.checked_add(len)? / page * page;
+    let start = offset.div_ceil(page).checked_mul(page)?;
+    (start < end).then_some(start..end)
+}
+
+#[cfg(unix)]
+fn mapping_page_size() -> usize {
+    #[cfg(all(target_os = "linux", feature = "release-weights"))]
+    {
+        static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *PAGE.get_or_init(|| {
+            // SAFETY: sysconf takes a constant key and no pointers.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            usize::try_from(page)
+                .ok()
+                .filter(|n| *n > 0)
+                .unwrap_or(4096)
+        })
+    }
+    #[cfg(not(all(target_os = "linux", feature = "release-weights")))]
+    {
+        4096
+    }
+}
+
 pub(crate) fn apply_mmap_advice(
     mmap: &Mmap,
     offset: usize,
@@ -222,24 +250,12 @@ pub(crate) fn apply_mmap_advice(
             AdviceHint::Sequential => mmap.advise_range(Advice::Sequential, offset, clamped_len),
             AdviceHint::WillNeed => mmap.advise_range(Advice::WillNeed, offset, clamped_len),
             AdviceHint::DontNeed => {
-                // Linux madvise(MADV_DONTNEED) requires a page-aligned address; align start UP
-                // and end DOWN so we only drop pages strictly contained within this tensor slice
-                // (never silently failing with EINVAL or dropping adjacent tensor bytes).
-                const PAGE_SIZE: usize = 4096;
-                let end = offset.saturating_add(clamped_len);
-                let aligned_start = offset.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
-                let aligned_end = (end / PAGE_SIZE).saturating_mul(PAGE_SIZE);
-                if aligned_end <= aligned_start {
+                let Some(range) = interior_pages(offset, clamped_len, mapping_page_size()) else {
                     return Ok(());
-                }
-                // SAFETY: The mapping is strictly read-only and file-backed; MADV_DONTNEED only hints
-                // the kernel to reclaim page cache pages for already-processed layers.
+                };
+                // SAFETY: this is a read-only file mapping. Leave shared boundary pages alone.
                 unsafe {
-                    mmap.unchecked_advise_range(
-                        UncheckedAdvice::DontNeed,
-                        aligned_start,
-                        aligned_end - aligned_start,
-                    )
+                    mmap.unchecked_advise_range(UncheckedAdvice::DontNeed, range.start, range.len())
                 }
             }
         }
@@ -823,6 +839,8 @@ fn parse_oktin_directory(
 #[derive(Debug)]
 struct ShardMap {
     mmap: Mmap,
+    #[cfg(all(target_os = "linux", feature = "release-weights"))]
+    release_file: Option<File>,
 }
 
 mod safetensors;
@@ -830,3 +848,28 @@ pub use safetensors::{
     ModelInspection, SafeTensorsLoader, TierMemoryEstimate, detect_format, inspect_model_headers,
     open_model_auto,
 };
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    #[test]
+    fn only_release_whole_pages_inside_the_tensor() {
+        for page in [4096, 16384, 65536] {
+            assert_eq!(interior_pages(0, page, page), Some(0..page));
+            assert_eq!(interior_pages(1, page * 3, page), Some(page..page * 3));
+            assert_eq!(
+                interior_pages(page, page * 2 - 1, page),
+                Some(page..page * 2)
+            );
+            assert_eq!(
+                interior_pages(page - 1, page + 1, page),
+                Some(page..page * 2)
+            );
+            // posix_fadvise interprets length zero as the whole remaining file.
+            assert_eq!(interior_pages(0, 0, page), None);
+            assert_eq!(interior_pages(1, page, page), None);
+            assert_eq!(interior_pages(page, page - 1, page), None);
+            assert_eq!(interior_pages(usize::MAX - 1, 2, page), None);
+        }
+    }
+}

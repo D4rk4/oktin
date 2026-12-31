@@ -548,6 +548,7 @@ dependencies = [
 name = "oktin-loader"
 version = "0.1.4"
 dependencies = [
+ "libc",
  "memmap2",
 ]
 

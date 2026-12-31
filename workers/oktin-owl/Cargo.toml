@@ -7,7 +7,7 @@ version = "0.1.0"
 publish = false
 
 [features]
-cuda = ["dep:oktin-cuda", "dep:oktin-daemon", "dep:oktin-protocol"]
+cuda = ["oktin-loader/release-weights", "dep:oktin-cuda", "dep:oktin-daemon", "dep:oktin-protocol"]
 
 [dependencies]
 oktin-loader = { path = "../../crates/oktin-loader" }
