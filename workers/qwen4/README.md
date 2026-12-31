@@ -78,8 +78,18 @@ These are single-client HTTP measurements on one SM_110 GPU with RadixArk/Qwen4-
 | Oktin + Edge, same with packed E2M1 byte permutations | 69.72 | 185 | 266/400 |
 | Oktin + Edge, grouped W4A32 experts, adaptive DFlash2 K≤7 | 72.71 | 185 | 266/400 |
 | Oktin + Edge, grouped W4A32 and DFlash2 with INT8 screening and BF16 reranking | 76.31 | 181 | 266/400 |
+| Oktin + Edge, same with interleaved BF16 attention input weights | 78.26 | 183 | 266/400 |
 
-Run `smoke.py --bench-code` to exercise the same prompts. Grouped W4A32 measured 56.08, 73.32 and 72.71 tokens/s, including first-use CUDA graph capture. A second run measured 63.13, 72.82 and 72.71. The previous build measured 54.32, 69.72 and 69.88 on first use. With DFlash2 screening, first use measured 59.02, 76.80 and 76.31 tokens/s. The repeat measured 65.44, 75.92 and 75.99 tokens/s. All four generated code answers matched the 69.72 build byte for byte with both optimizations. This is a 9.5% increase over that build and 18.75% below the earlier vLLM median. Short graphs cover accepted prefix lengths 1 through 8. The verifier reads its decisions in one host transfer, then on a mismatch restores the pre-block recurrent state and reapplies only the accepted prefix. The vocabulary projection at eight rows measured 4.17 ms with BF16 MMA and 6.94 ms with PyTorch in the cold-weight CUDA microbenchmark. Routed projections still use W4A32 math. The vLLM baseline uses W4A4 experts, several FP8 projections and adaptive verification.
+Run `smoke.py --bench-code` to exercise the same prompts. The first run includes first-use CUDA graph capture.
+
+| Build | First run, tokens/s by prompt | Repeat, tokens/s by prompt |
+| --- | --- | --- |
+| Packed E2M1 | 54.32, 69.72, 69.88 | — |
+| Grouped W4A32 | 56.08, 73.32, 72.71 | 63.13, 72.82, 72.71 |
+| DFlash2 screening | 59.02, 76.80, 76.31 | 65.44, 75.92, 75.99 |
+| Interleaved attention | 60.45, 78.26, 78.61 | 67.24, 78.33, 78.51 |
+
+The three successive optimizations retained all four generated code answers byte for byte. The final first-run median is 12.2% above the packed E2M1 build and 16.7% below the earlier vLLM median. Short graphs cover accepted prefix lengths 1 through 8. The verifier reads its decisions in one host transfer, then on a mismatch restores the pre-block recurrent state and reapplies only the accepted prefix. The vocabulary projection at eight rows measured 4.17 ms with BF16 MMA and 6.94 ms with PyTorch in the cold-weight CUDA microbenchmark. Routed projections still use W4A32 math. The vLLM baseline uses W4A4 experts, several FP8 projections and adaptive verification.
 
 The four code prompts each exercise 100 cases against a single generated function. The harness extracts the first Python block. Interval painting, dependency scheduling, escaped log parsing and rate limiting respectively scored 39/49/78/100 on the last build, 39/49/73/100 with the first MMA build, 7/100/78/40 initially and 22/100/23/100 with vLLM. The initial Oktin paint answer contained four blocks. Its last block scored 100 when examined separately. The later dependency scheduler ignored some prerequisites and counted unrelated nodes. The rate limiter now caches earlier decisions correctly. These scores are sensitive to formatting, the generated algorithm and small logit changes. They cannot establish a general quality ranking.
 
@@ -91,13 +101,15 @@ Eight routes per token used to read the same activation repeatedly. At hidden si
 
 The next change replaced per-nibble integer conversion with byte permutations, used native E4M3 conversion where available and unrolled the eight-route sum. In a separate run alternating the two builds on the same rotating bank, eight rows took 581 µs before and 515 µs after. One row took 82–84 µs before and 75 µs after. Intermediate and final FP32 results matched bit for bit at 1, 3, 5 and 8 rows. The synthetic suite checks all 65,536 four-nibble words with identity inputs. All four generated code answers were unchanged.
 
+On SM_110 the worker caches a second BF16 layout for the 2048-wide attention input matrices. Each warp reads two contiguous half tiles of a 16-by-32 block. Large prefills continue to use the original row-major weights. The 12,352-by-2,048 projection at eight tokens took about 201 µs versus 252–260 µs previously. The full and truncated projections matched the row-major results bit for bit at widths 1–8. The extra layout increased startup allocation from 48.37 to 50.16 GiB on the 35B checkpoint with a 262,144-token context and DFlash2 enabled.
+
 With BF16 router output, the eighth and ninth logits tied at 7,489 of 22,680 layer/token positions during prefill of the four code prompts. Computing the same dot products with FP32 output changed the set of selected experts at 4,535 positions. Sorting already rounded scores stably left all sets unchanged. In the FP32 router experiment the code checks fell to 164/400, including a rate limiter that rejected every repeat request. We kept BF16 logits with FP32 softmax and expert accumulation. Short router projections and query/key RMS reductions use a fixed eight-row shape on Thor. PLE and HC use the same normalization kernel.
 
 A shape-dependent change in a single normalized KV element changed a later greedy decision on one fixed input. After stabilizing the RMS reduction, a teacher-forced check held 72 continuation tokens fixed on each of three code prompts. All vocabulary logits matched across widths 1, 3 and 8 at those 216 positions. This checks row consistency independently of code correctness. It does not imply equality for arbitrary prompts or with the vLLM precision path.
 
 A separate profiling process with the experimental FP32 router timed the same three short requests with active lexical rows staged from host memory outside the timed regions. With all seven proposals the verifier took about 55 ms per round. Cutting the verification prefix when the product of selector probabilities drops below 0.15 reduced this to about 49 ms. The drafter used about 10 ms and state restoration about 1.5 ms. The three 384-token sequences matched the full-width run. The cutoff is a heuristic calibrated on Thor. It uses probabilities normalized over shortlisted candidates and never overrides a target decision.
 
-In an isolated proposer experiment, screening and BF16 reranking reduced draft time from about 9.9 to 8.1 ms per round. Each of the three 384-token continuations matched its BF16-only counterpart. The target still took about 44 ms per verification step on the two faster requests, emitting about four tokens per step. Matching 93.92 tokens/s with four emitted tokens would require the entire step, including drafting and state updates, to take at most 42.6 ms.
+In an isolated proposer experiment, screening and BF16 reranking reduced draft time from about 9.9 to 8.1 ms per round. Each of the three 384-token continuations matched its BF16-only counterpart. Before interleaving attention weights, the target took about 44 ms per verification step on the two faster requests, emitting about four tokens per step. Matching 93.92 tokens/s with four emitted tokens would require the entire step, including drafting and state updates, to take at most 42.6 ms.
 
 ### Grouped expert experiments
 

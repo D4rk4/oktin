@@ -56,6 +56,9 @@ def native(lib):
     api.oktin_q4_gemv.argtypes = [ptr] * 3 + [integer, integer, ptr]
     api.oktin_q4_gemm.argtypes = [ptr] * 3 + [integer] * 3 + [ptr]
     api.oktin_q4_gemm.restype = integer
+    if hasattr(api, "oktin_q4_gemm_packed"):
+        api.oktin_q4_gemm_packed.argtypes = api.oktin_q4_gemm.argtypes
+        api.oktin_q4_gemm_packed.restype = integer
     if hasattr(api, "oktin_q4_draft_scores"):
         api.oktin_q4_draft_scores.argtypes = [ptr] * 5 + [integer, integer, ptr]
         api.oktin_q4_draft_scores.restype = integer
@@ -72,7 +75,16 @@ def native(lib):
     return api
 
 
-def project(api, x, weight):
+def attention_tiles(api, weight):
+    """Keep row-major BF16 for prefill and cache coalesced tiles for short blocks."""
+    rows, width = weight.shape
+    if (api.thor and width == 2048 and 2048 <= rows < 65536 and rows % 16 == 0
+            and hasattr(api, "oktin_q4_gemm_packed")):
+        return weight.view(rows // 16, 16, width // 32, 32).transpose(1, 2).contiguous()
+    return None
+
+
+def project(api, x, weight, tiles=None):
     """Use Thor kernels for a single token and aligned short verification blocks."""
     rows, width = weight.shape
     hc = width == 8192 and rows in (256, 260)
@@ -89,7 +101,15 @@ def project(api, x, weight):
     stream = torch.cuda.current_stream().cuda_stream
     ptrs = x.data_ptr(), weight.data_ptr(), out.data_ptr()
     # Keep the same reduction tree for an anchor alone or inside a verify block.
-    if not tiled:
+    if tiles is not None and tiled:
+        # Dense attention can omit the final indexer projection. The leading
+        # complete row tiles have the same layout in either case.
+        if (tiles.shape[0] * 16 < rows or tiles.shape[1:] != (width // 32, 16, 32)
+                or tiles.dtype != weight.dtype or tiles.device != weight.device or not tiles.is_contiguous()):
+            raise ValueError("invalid BF16 attention tiles")
+        rc = api.oktin_q4_gemm_packed(x.data_ptr(), tiles.data_ptr(), out.data_ptr(),
+                                       len(x), rows, width, stream)
+    elif not tiled:
         rc = api.oktin_q4_gemv(*ptrs, rows, width, stream)
     else:
         rc = api.oktin_q4_gemm(*ptrs, len(x), rows, width, stream)

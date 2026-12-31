@@ -2,7 +2,7 @@
 import torch
 import torch.nn.functional as F
 
-from weights import project
+from weights import attention_tiles, project
 
 
 def norm(x, gain, eps):
@@ -55,6 +55,7 @@ class Delta:
         self.eps = c.rms_norm_eps
         self.state = torch.zeros(self.hv, self.dv, self.dk, device="cuda", dtype=torch.float32)
         self.inp = weights.linear(prefix, "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
+        self.tiles = attention_tiles(api, self.inp)
         self.proj = weights.linear(prefix, "out_proj")
         self.conv = Conv(weights.cuda(prefix + "conv1d.weight"))
         self.rate = -weights.cuda(prefix + "A_log").float().exp()
@@ -72,7 +73,7 @@ class Delta:
 
     def __call__(self, x, *_, rewind=None):
         n = len(x)
-        raw, z, a, b = project(self.api, x, self.inp).split(self.parts, -1)
+        raw, z, a, b = project(self.api, x, self.inp, self.tiles).split(self.parts, -1)
         qkv = self.conv(raw, rewind).contiguous()
         decay = (self.rate * F.softplus(a.float() + self.bias)).exp().contiguous()
         beta = b.sigmoid().float().contiguous()
@@ -121,6 +122,7 @@ class Attention:
         self.r, self.budget = c.indexer_compress_ratio, c.indexer_budget
         self.i, self.j = c.indexer_n_heads, c.indexer_head_dim
         self.inp = weights.linear(prefix, "q_proj", "k_proj", "v_proj", "indexer.index_qk_proj")
+        self.tiles = attention_tiles(api, self.inp)
         self.proj = weights.linear(prefix, "o_proj")
         self.parts = (2 * self.h * self.d, self.k * self.d, self.k * self.d, self.i * self.j, self.j)
         self.gains = [1 + weights.cuda(prefix + key + ".weight").float()
@@ -181,13 +183,13 @@ class Attention:
     def __call__(self, x, pos, angles, limit, indexed=True, rewind=None):
         n = len(x)
         if indexed:
-            qg, k, v, iq, ik = project(self.api, x, self.inp).split(self.parts, -1)
+            qg, k, v, iq, ik = project(self.api, x, self.inp, self.tiles).split(self.parts, -1)
             selection = self._index(iq, ik, pos, angles, limit)
         else:
             if limit > self.budget:
                 raise ValueError("dense request exceeds index budget")
             parts = self.parts[:3]
-            qg, k, v = project(self.api, x, self.inp[:sum(parts)]).split(parts, -1)
+            qg, k, v = project(self.api, x, self.inp[:sum(parts)], self.tiles).split(parts, -1)
             selection = None
         q, gate = qg.view(n, self.h, 2 * self.d).chunk(2, -1)
         q = rotary(self._head_norm(q, self.gains[0]), angles)

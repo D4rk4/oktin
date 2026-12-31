@@ -108,7 +108,7 @@ __global__ void hc_down(const uint32_t *__restrict__ x, const uint32_t *__restri
 
 // Compute W @ X.T in tiles of 16 rows and up to 8 tokens. Warps split K.
 // Unused MMA columns read token zero and are discarded at the store.
-template <int Warps>
+template <int Warps, bool Packed = false>
 __global__ void gemm(const uint4 *__restrict__ x, const uint4 *__restrict__ w,
                      __nv_bfloat16 *__restrict__ out, int tokens, int rows, int hidden) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -120,7 +120,18 @@ __global__ void gemm(const uint4 *__restrict__ x, const uint4 *__restrict__ w,
     float4 sum = {};
 #pragma unroll 4
     for (int i = warp * 4 + lane % 4; i < stride; i += Warps * 4) {
-        const uint4 a = weights[i], b = weights[8 * stride + i], v = input[i];
+        const uint4 v = input[i];
+        uint4 a, b;
+        if constexpr (Packed) {
+            // [rows/16, K/32, 16, 32] makes both half tiles contiguous
+            // across a warp. Each lane still visits exactly the same K values.
+            const uint4 *tile = w + size_t(blockIdx.x) * 16 * stride + (i / 4) * 64;
+            a = tile[lane];
+            b = tile[lane + 32];
+        } else {
+            a = weights[i];
+            b = weights[8 * stride + i];
+        }
         // Both operands use the same permutation of 32 consecutive K elements.
         mma(sum, a.x, b.x, a.y, b.y, v.x, v.y);
         mma(sum, a.z, b.z, a.w, b.w, v.z, v.w);
@@ -202,15 +213,15 @@ __global__ void draft_scores(const uint4 *__restrict__ x, const float *__restric
 #endif
 }
 
-template <int Warps>
+template <int Warps, bool Packed = false>
 int launch_gemm(const void *x, const void *w, void *out, int tokens,
                 int rows, int hidden, cudaStream_t stream) {
     // Check the compiled target too: old PTX can be JIT-compiled on a newer GPU.
     cudaFuncAttributes attr{};
-    cudaError_t err = cudaFuncGetAttributes(&attr, gemm<Warps>);
+    cudaError_t err = cudaFuncGetAttributes(&attr, gemm<Warps, Packed>);
     if (err != cudaSuccess) return int(err);
     if (attr.binaryVersion < 80 || attr.ptxVersion < 80) return int(cudaErrorNotSupported);
-    gemm<Warps><<<rows / 16, dim3(32, Warps), 0, stream>>>(
+    gemm<Warps, Packed><<<rows / 16, dim3(32, Warps), 0, stream>>>(
         static_cast<const uint4 *>(x), static_cast<const uint4 *>(w),
         static_cast<__nv_bfloat16 *>(out), tokens, rows, hidden);
     return int(cudaGetLastError());
@@ -253,6 +264,14 @@ extern "C" int oktin_qwen4_gemm(const void *x, const void *w, void *out, int tok
     auto s = static_cast<cudaStream_t>(stream);
     if (rows >= 65536) return launch_gemm<16>(x, w, out, tokens, rows, hidden, s);
     return launch_gemm<4>(x, w, out, tokens, rows, hidden, s);
+}
+
+extern "C" int oktin_qwen4_gemm_packed(const void *x, const void *w, void *out, int tokens,
+                                       int rows, int hidden, void *stream) {
+    if (!x || !w || !out || (uintptr_t(x) | uintptr_t(w)) % alignof(uint4) || uintptr_t(out) % 2 ||
+        tokens < 1 || tokens > 8 || rows < 16 || rows >= 65536 || rows % 16 || hidden != 2048)
+        return int(cudaErrorInvalidValue);
+    return launch_gemm<4, true>(x, w, out, tokens, rows, hidden, static_cast<cudaStream_t>(stream));
 }
 
 extern "C" int oktin_qwen4_draft_scores(const void *x, const float *sx, const void *w,

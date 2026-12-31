@@ -105,6 +105,27 @@ def check(lib, w, tokens, bench=False):
             print(f"{label} graph p50 cold={cold:.2f} us hot={hot:.2f} us")
 
 
+def check_packed(lib):
+    # Dense verification can omit the final rows used by the indexer.
+    run = lib.oktin_qwen4_gemm_packed
+    run.argtypes, run.restype = lib.oktin_qwen4_gemm.argtypes, ctypes.c_int
+    w = weights(None, 12352, 2048)
+    tiles = w.view(-1, 16, 64, 32).transpose(1, 2).contiguous()
+    x = torch.randn(8, 2048, device=w.device, dtype=w.dtype)
+    stream = torch.cuda.current_stream().cuda_stream
+    for rows in (9216, len(w)):
+        for n in range(1, 9):
+            ref = x.new_empty((n, rows))
+            out = torch.full_like(ref, torch.nan)
+            args = n, rows, 2048, stream
+            assert lib.oktin_qwen4_gemm(x.data_ptr(), w.data_ptr(), ref.data_ptr(), *args) == 0
+            assert run(x.data_ptr(), tiles.data_ptr(), out.data_ptr(), *args) == 0
+            assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+    for n, rows, h in ((9, 16, 2048), (1, 17, 2048), (1, 16, 4096), (1, 65536, 2048)):
+        assert run(x.data_ptr(), tiles.data_ptr(), out.data_ptr(), n, rows, h, stream) == 1
+    print("Packed and row-major attention projections match bit for bit at widths 1..8")
+
+
 def check_draft(lib):
     # A full signed INT8 dot product fits exactly in FP64. Use INT32 logic
     # for the oracle by converting the resulting exact sum back to FP32.
@@ -175,6 +196,7 @@ def main():
     torch.set_float32_matmul_precision("highest")
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
         if torch.cuda.get_device_capability()[0] >= 8:
+            check_packed(lib)
             check_draft(lib)
             for rows in (256, 260):
                 check_hc(lib, rows, args.bench)

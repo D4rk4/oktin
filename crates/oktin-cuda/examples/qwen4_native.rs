@@ -184,6 +184,15 @@ unsafe extern "C" {
         hidden: i32,
         stream: *mut c_void,
     ) -> i32;
+    fn oktin_qwen4_gemm_packed(
+        x: *const c_void,
+        weights: *const c_void,
+        out: *mut c_void,
+        tokens: i32,
+        rows: i32,
+        hidden: i32,
+        stream: *mut c_void,
+    ) -> i32;
     fn oktin_nvfp4_moe_decode(
         table: *const c_void,
         count: i32,
@@ -282,6 +291,25 @@ pub unsafe extern "C" fn oktin_q4_gemm(
 ) -> i32 {
     // SAFETY: The caller guarantees device storage, shapes and stream lifetime.
     unsafe { oktin_qwen4_gemm(x, weights, out, tokens, rows, hidden, stream) }
+}
+
+/// Project a short block using interleaved BF16 attention weights.
+///
+/// # Safety
+/// Same requirements as `oktin_q4_gemm` with weights stored contiguously as
+/// [rows / 16, hidden / 32, 16, 32]. The row and column tiles must be complete.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_gemm_packed(
+    x: *const c_void,
+    weights: *const c_void,
+    out: *mut c_void,
+    tokens: i32,
+    rows: i32,
+    hidden: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller guarantees device storage, shapes and stream lifetime.
+    unsafe { oktin_qwen4_gemm_packed(x, weights, out, tokens, rows, hidden, stream) }
 }
 
 /// Score draft candidates using symmetric INT8 rows. The target stays BF16.
