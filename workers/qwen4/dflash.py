@@ -115,6 +115,13 @@ class DFlash:
         self.embed, self.head, self.eps = model.embed, model.head, c.rms_norm_eps
         self.api = model.api
         self.window, self.k = c.sliding_window, d["selector_top_k"]
+        if not isinstance(self.window, int) or self.window < 2:
+            raise ValueError("DFlash2 requires a causal sliding window")
+        maximum = getattr(c, "max_position_embeddings", None)
+        self.indexed = (type(maximum) is int and maximum > 0
+                        and getattr(c, "use_sliding_window", True)
+                        and getattr(c, "layer_types", None) == ["sliding_attention"] * c.num_hidden_layers)
+        self.limit = min(model.c.context, maximum if self.indexed else model.c.indexer_budget)
         # The target and BF16 reranker retain the original head. Quantize one
         # chunk at a time to avoid materializing a second FP32 vocabulary.
         # On Thor an extra verification position costs about 2.1 ms. The
@@ -129,9 +136,10 @@ class DFlash:
                 part = slice(start, start + 4096)
                 packed[part], scales[part] = quantize_rows(self.head[part])
             self.screen = packed, scales
-        self.limit = min(model.c.indexer_budget, model.c.context)
-        self.filled = 0
-        capacity = self.limit + self.width + 1
+        # A verify block can reject any suffix. Reserve all speculative slots
+        # beyond the anchor's visible past, so they cannot overwrite live KV.
+        past = min(self.limit, self.window - 1)
+        self.capacity = past + self.width + 1
         device = self.embed.device
         with safe_open(path / "model.safetensors", framework="pt", device="cpu") as weights:
             def read(name, *shape):
@@ -142,24 +150,33 @@ class DFlash:
 
             self.fc = read("fc.weight", h, h * len(self.layers))
             self.hidden_norm = read("hidden_norm.weight", h)
-            self.blocks = [DraftLayer(read, i, c, capacity) for i in range(c.num_hidden_layers)]
+            self.blocks = [DraftLayer(read, i, c, self.capacity) for i in range(c.num_hidden_layers)]
             self.final_norm = read("norm.weight", h)
             rank = d["selector_rank"]
             self.pred = read("candidate_selector.predecessor_codebook", vocab, rank)
             self.succ = read("candidate_selector.successor_codebook", vocab, rank)
             self.proj = read("candidate_selector.hidden_projection.weight", rank, h)
         self.masks = torch.full((self.width,), d["mask_token_id"], device=device, dtype=torch.long)
-        self.pos = torch.arange(capacity, device=device)
+        self.pos = torch.arange(self.limit + self.width + 1, device=device)
         exponents = torch.arange(0, c.head_dim, 2, device=device).float() / c.head_dim
-        phase = self.pos.float()[:, None, None] * (c.rope_theta ** -exponents)
-        self.cos, self.sin = phase.cos().bfloat16(), phase.sin().bfloat16()
+        self.inv_freq = c.rope_theta ** -exponents
+        self.angles = self._angles(self.pos) if self.limit <= self.window else None
+        self.origin = self.pos.new_zeros(())
+        self.reset()
 
         # A graph covers exactly one accepted length, irrespective of absolute position.
         self.graphs = {}
-        past = min(self.limit, self.window - 1)
-        self.offsets = self.pos[:past + self.width + 1] - past
+        self.offsets = self.pos[:self.capacity] - past
         distance = self.pos[:self.width + 1, None] - self.offsets
         self.causal = (distance >= 0) & (distance < self.window)
+
+    def reset(self):
+        # The next call sets a fresh left edge before any graph reads the cache.
+        self.filled = 0
+
+    def _angles(self, rows):
+        phase = rows.float()[:, None, None] * self.inv_freq
+        return phase.cos().bfloat16(), phase.sin().bfloat16()
 
     def candidates(self, h):
         if self.screen is None:
@@ -204,14 +221,20 @@ class DFlash:
             # Graph replay changes the anchor position. Pad only on the left,
             # gathering a valid slot for masked rows, never uninitialized KV.
             absolute = rows[-len(x)] + self.offsets
-            mask = self.causal & (absolute >= 0)
-            view = absolute.clamp_min(0)
+            mask = self.causal & (absolute >= self.origin)
+            view = torch.maximum(absolute, self.origin) % self.capacity
         else:
-            distance = rows[-len(x):, None] - self.pos[view]
+            absolute = self.pos[view]
+            distance = rows[-len(x):, None] - absolute
             mask = (distance >= 0) & (distance < self.window)
-        angles = self.cos.index_select(0, rows), self.sin.index_select(0, rows)
+            if view.stop > self.capacity:
+                view = absolute % self.capacity
+        # RoPE and causal distance use absolute positions, only KV wraps.
+        angles = (self._angles(rows) if self.angles is None else
+                  tuple(table.index_select(0, rows) for table in self.angles))
+        slots = rows % self.capacity
         for layer in self.blocks:
-            x = layer(x, context, rows, view, angles, mask)
+            x = layer(x, context, slots, view, angles, mask)
         return self.select(norm(x[1:], self.final_norm, self.eps), anchor)
 
     def _replay(self, hidden, anchor, rows):
@@ -236,17 +259,25 @@ class DFlash:
     @torch.inference_mode()
     def propose(self, hidden, ids, start, graph=False):
         end = start + len(ids)
-        if (not 0 <= start <= self.filled or end > self.limit or ids.ndim != 1 or not len(ids)
+        if (start < 0 or (start and self.filled and start != self.filled)
+                or end > self.limit or ids.ndim != 1 or not len(ids)
                 or ids.dtype != torch.long or hidden.shape != (len(ids), self.fc.size(1))
                 or hidden.dtype != torch.bfloat16 or hidden.device != self.embed.device
                 or ids.device != self.embed.device):
             raise ValueError("invalid DFlash2 accepted prefix")
+        if not self.filled or not start:
+            self.first = start
+            self.origin.fill_(start)
+        # The first call can already start deep inside a long prompt.
+        left = max(self.first, end - self.window + 1)
+        if start < left:
+            hidden = hidden[left - start:]
+            start = left
         stop = end + self.width + 1
         rows = self.pos[start:stop]
-        if graph and start and len(ids) <= self.width + 1:
+        if graph and start and len(hidden) <= self.width + 1:
             result = self._replay(hidden, ids[-1:], rows)
         else:
-            view = slice(max(0, end - self.window + 1), stop)
-            result = self._block(hidden, ids[-1:], rows, view)
+            result = self._block(hidden, ids[-1:], rows, slice(left, stop))
         self.filled = end
         return confident_prefix(*result, cutoff=self.cutoff)

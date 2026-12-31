@@ -180,6 +180,16 @@ class Model:
         for layer in self.layers:
             layer.reset()
 
+    def prefix_states(self):
+        # KV, raw index keys and completed pools are append-only until a miss.
+        for layer in self.layers:
+            if isinstance(layer.attn, Delta):
+                yield layer.attn.state
+                yield layer.attn.conv.history
+            if layer.ple:
+                yield layer.ple.prev
+                yield layer.ple.conv.history
+
     def delta_states(self):
         for layer in self.layers:
             if isinstance(layer.attn, Delta):

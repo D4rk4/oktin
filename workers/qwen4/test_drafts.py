@@ -1,11 +1,14 @@
 """Compare greedy target and optional drafter paths using the same checkpoint."""
 import gc
 import os
+from copy import copy
 from pathlib import Path
 from time import perf_counter
 
 import torch
+import torch.nn.functional as F
 
+from attention import norm
 from codec import Codec
 from dflash import confident_prefix
 from model import Model
@@ -33,6 +36,7 @@ def check_replay(model, draft, prompt):
     sizes = [4, *widths, *reversed(widths)]
     ids = model.positions.ids.new_tensor((prompt * (sum(sizes) // len(prompt) + 1))[:sum(sizes)])
     model.reset()
+    draft.reset()
     selected, hidden = model(ids, model.positions.ids[:len(ids)], len(ids), False, draft.layers, False)
     shifted = torch.cat((ids[1:], selected))
     start = 0
@@ -47,6 +51,70 @@ def check_replay(model, draft, prompt):
         start = end
     assert set(draft.graphs) == set(widths)
     print("DFlash2 replay matches eager proposals for every accepted length", flush=True)
+
+
+def check_draft_window(draft):
+    """Compare graph replay with linear KV storage across 128K and two full wraps."""
+    past, block = draft.window - 1, draft.width + 1
+    capacity = past + block
+    base = 131072 - past - 3
+    sizes = [past, *range(1, block + 1), *([block] * (2 * capacity // block + 1))]
+    if not draft.indexed or base < 0 or base + sum(sizes) > draft.limit:
+        print("Skipping 128K ring check for a draft without sufficient indexed context", flush=True)
+        return
+    assert all(len(layer.keys) == capacity for layer in draft.blocks)
+    # Keep weights and projection batch shapes identical. The reference cache
+    # starts at base, uses contiguous slices and never wraps or reuses slots.
+    layers = [copy(layer) for layer in draft.blocks]
+    for layer in layers:
+        shape = (sum(sizes) + block, layer.nk, layer.d)
+        layer.keys, layer.values = layer.kv.new_empty((2, *shape))
+    positions = draft.pos[base:base + sum(sizes) + block]
+    phase = positions.float()[:, None, None] * draft.inv_freq
+    cos, sin = phase.cos().bfloat16(), phase.sin().bfloat16()
+    draft.reset()
+    start = 0
+    for n in sizes:
+        end = start + n
+        ids = positions[start:end] % len(draft.embed)
+        h = draft.embed.index_select(0, ids).repeat(1, len(draft.layers))
+        actual = draft.propose_graph(h, ids, base + start)
+        context = norm(F.linear(h, draft.fc), draft.hidden_norm, draft.eps)
+        x = draft.embed.index_select(0, torch.cat((ids[-1:], draft.masks)))
+        rows = draft.pos[start:end + block]
+        view = slice(end - past, end + block)
+        distance = positions[end:end + block, None] - positions[view]
+        mask = (distance >= 0) & (distance < draft.window)
+        angles = cos[start:end + block], sin[start:end + block]
+        for layer in layers:
+            x = layer(x, context, rows, view, angles, mask)
+        result = draft.select(norm(x[1:], draft.final_norm, draft.eps), ids[-1:])
+        expected = confident_prefix(*result, cutoff=draft.cutoff)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        start = end
+    slots = positions[view] % capacity
+    for cached, linear in zip(draft.blocks, layers):
+        for name in ("keys", "values"):
+            torch.testing.assert_close(getattr(cached, name)[slots], getattr(linear, name)[view], rtol=0, atol=0)
+    # Cancel and restart with a short suffix in the last legal position.
+    # Poisoning all slots detects reads from the preceding request, including
+    # masked padding if it accidentally gathers a stale NaN.
+    draft.reset()
+    before = draft.propose_graph(h, ids, draft.limit - n).clone()
+    draft.reset()
+    for layer in draft.blocks:
+        layer.keys.fill_(torch.nan)
+        layer.values.fill_(torch.nan)
+    after = draft.propose_graph(h, ids, draft.limit - n)
+    torch.testing.assert_close(after, before, rtol=0, atol=0)
+    assert torch.isfinite(draft.graphs[n][2][1]).all()
+    try:
+        draft.propose_graph(h, ids, draft.limit)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("DFlash2 accepted a span outside the configured context")
+    print("DFlash2 absolute RoPE and ring KV match linear storage across 128K and two wraps", flush=True)
 
 
 def check_rows(model, prompt, continuation):
@@ -93,8 +161,15 @@ def check(root, model, api, codec):
     for mode in ("off", "ngram", "mtp", "dflash2"):
         if mode == "dflash2" and not os.getenv("OKTIN_DFLASH2_DIR"):
             continue
-        draft = load_draft(mode, root, model, api)
+        owner = model
         if mode == "dflash2":
+            # Exercise long absolute positions without a 128K target prefill.
+            owner = copy(model)
+            owner.c = copy(model.c)
+            owner.c.context = min(owner.c.max_position_embeddings, 262144)
+        draft = load_draft(mode, root, owner, api)
+        if mode == "dflash2":
+            check_draft_window(draft)
             check_replay(model, draft, codec.encode(source))
         if draft is not None:
             engine.greedy = Measured(model, draft, graph=True)

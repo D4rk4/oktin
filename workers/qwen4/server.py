@@ -38,7 +38,7 @@ class Reply:
         self.send("worker.sse", text=text)
         self.started = True
 
-    def finish(self, body=None, status=200, prompt=0, output=0):
+    def finish(self, body=None, status=200, prompt=0, output=0, cached=0):
         if self.started:
             if body is not None:
                 self.sse(body)
@@ -51,7 +51,7 @@ class Reply:
             # Leave space for four-byte code points and JSON escaping.
             for pos in range(0, len(text), CHUNK_LIMIT // 4):
                 self.send("delta", text=text[pos:pos + CHUNK_LIMIT // 4])
-        self.send("worker.done", status=status, cached_tokens=0,
+        self.send("worker.done", status=status, cached_tokens=cached,
                   prompt_tokens=prompt, output_tokens=output)
 
     def error(self, status, message):
@@ -243,15 +243,22 @@ def _chat(reply, engine, tokenizer, model, data, prompt, remaining):
         reply.sse(dict(meta, object="chat.completion.chunk", choices=[choice]))
 
     msg, count, stopped = _generate(engine, tokenizer, prompt, params, chunk if stream else None)
+    cached = getattr(engine, "cached_tokens", 0)
     calls = msg.get("tool_calls")
     reason = "tool_calls" if calls else "stop" if stopped else "length"
 
     def usage():
         reasoning = msg.get("reasoning_content")
-        reasoning_tokens = len(tokenizer.encode(reasoning)) if reasoning else 0
+        details = {"reasoning_tokens": len(tokenizer.encode(reasoning)) if reasoning else 0}
+        drafted = getattr(engine, "draft_tokens", 0)
+        if drafted > 0:
+            accepted = getattr(engine, "accepted_tokens", 0)
+            details.update(accepted_prediction_tokens=accepted,
+                           rejected_prediction_tokens=drafted - accepted)
         return dict(prompt_tokens=len(prompt), completion_tokens=count,
                     total_tokens=len(prompt) + count,
-                    completion_tokens_details={"reasoning_tokens": reasoning_tokens})
+                    prompt_tokens_details={"cached_tokens": cached},
+                    completion_tokens_details=details)
 
     result = None
     if stream:
@@ -263,7 +270,7 @@ def _chat(reply, engine, tokenizer, model, data, prompt, remaining):
     else:
         choice = dict(index=0, message=msg, finish_reason=reason)
         result = dict(meta, object="chat.completion", choices=[choice], usage=usage())
-    reply.finish(result, prompt=len(prompt), output=count)
+    reply.finish(result, prompt=len(prompt), output=count, cached=cached)
 
 
 def _detokenize(tokenizer, data, max_context):
@@ -299,6 +306,9 @@ def _execute(reply, method, params, engine, tokenizer, models, max_context):
         raise ValueError("context length exceeded")
     if method == "tokenize":
         return reply.finish(dict(tokens=prompt, count=len(prompt), max_model_len=max_context))
+    # Edge supplies the authenticated tenant outside the client-controlled JSON.
+    tenant = params.get("system")
+    engine.tenant = tenant if isinstance(tenant, str) and tenant else None
     _chat(reply, engine, tokenizer, model, data, prompt, max_context - len(prompt))
 
 

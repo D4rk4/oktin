@@ -4,6 +4,8 @@ from pathlib import Path
 
 import torch
 
+from prefill import prefill
+
 
 def load_draft(mode, root, model, api):
     if mode == "off":
@@ -27,6 +29,10 @@ def dense_limit(end, capacity):
     # The SDPA reduction can change with the KV span. Pick the same bucket
     # regardless of how many proposed tokens survived the confidence cutoff.
     return min(capacity, max(512, 1 << (end - 1).bit_length()))
+
+
+def indexed_limit(end, capacity):
+    return min(capacity, max(256, 1 << (end - 1).bit_length()))
 
 
 class _Replay:
@@ -57,6 +63,8 @@ class Greedy:
         self.target, self.draft = model, draft
         self.propose = getattr(draft, "propose_graph", draft.propose) if graph else draft.propose
         self.limit = min(model.c.indexer_budget, model.c.context)
+        self.indexed = False
+        self.draft_tokens = self.accepted_tokens = 0
         self.ids = model.positions.ids.new_empty(draft.width + 1)
         self.pos = torch.empty_like(self.ids)
         self.graphs = {} if graph else None
@@ -75,15 +83,20 @@ class Greedy:
                 saved.copy_(state)
         return self.target(*args, rewind=rewind), rewind
 
+    def _bucket(self, end):
+        if self.indexed:
+            return indexed_limit(end, self.target.c.context)
+        return dense_limit(end, self.limit)
+
     def _step(self, ids, start):
         n = len(ids)
         self.ids[:n].copy_(ids)
         self.pos[:n].copy_(self.target.positions.ids[start:start+n])
-        limit = dense_limit(start + n, self.limit)
-        args = self.ids[:n], self.pos[:n], limit, False, self.draft.layers, True
+        limit = self._bucket(start + n)
+        args = self.ids[:n], self.pos[:n], limit, self.indexed, self.draft.layers, True
         if self.graphs is None:
             return self._record(args)
-        key = (n, limit)
+        key = (n, limit, self.indexed)
         if key not in self.graphs:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
@@ -96,7 +109,7 @@ class Greedy:
     def _verify(self, block, start):
         # A wider KV bucket may use a different reduction. End this block
         # at the same bucket as its first token, then propose again.
-        room = dense_limit(start + 1, self.limit) - start
+        room = self._bucket(start + 1) - start
         block = block[:room]
         (predicted, hidden), rewind = self._step(block, start)
         accepted = 1  # The first input is always the previous target decision.
@@ -105,10 +118,12 @@ class Greedy:
         chosen, proposed = torch.stack((predicted, block)).tolist()
         while accepted < len(block) and chosen[accepted - 1] == proposed[accepted]:
             accepted += 1
+        self.draft_tokens += len(block) - 1
+        self.accepted_tokens += accepted - 1
         if self.replay is not None:
             self.replay.accept(accepted)
         if accepted < len(block):
-            # Dense causal KV through the accepted prefix is already valid.
+            # Causal KV and complete index groups through the prefix are valid.
             # Later slots are masked until overwritten by the next block.
             for state, saved in self.states:
                 state.copy_(saved)
@@ -116,23 +131,21 @@ class Greedy:
                 restore(accepted)
         return predicted[:accepted], hidden[:accepted], chosen[:accepted]
 
-    def generate(self, prompt, limit, chunk):
-        self.target.reset()
+    def generate(self, prompt, limit, chunk, *, indexed=False, cache=None, tenant=None):
+        self.indexed = indexed
+        self.draft_tokens = self.accepted_tokens = 0
         if self.replay is not None:
             self.replay.control.zero_()
-        ids = self.ids.new_tensor(prompt)
-        parts = []
-        for start in range(0, len(ids), chunk):
-            end = min(start + chunk, len(ids))
-            pos = self.target.positions.ids[start:end]
-            first, features = self.target(ids[start:end], pos, end, False, self.draft.layers, False)
-            parts.append(features)
+        if hasattr(self.draft, "reset"):
+            self.draft.reset()
+        first, hidden = prefill(self.target, prompt, chunk, indexed, self.draft, cache, tenant)
         yield int(first[0])
         if limit == 1:
             return
-        hidden = torch.cat(parts)
-        shifted = torch.cat((ids[1:], first))
-        remain, start = limit - 1, 0
+        start = len(prompt) - len(hidden)
+        ids = self.ids.new_tensor(prompt[start + 1:])
+        shifted = torch.cat((ids, first))
+        remain = limit - 1
         while remain:
             block = shifted[-1:]
             if remain > 1:

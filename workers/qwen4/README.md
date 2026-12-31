@@ -52,7 +52,7 @@ On SM_110a the W4A16 kernel groups up to eight routes for each expert. Producer 
 
 ## Generation
 
-The worker consumes the global `OKTIN_SPECULATIVE` selection. Omission or `off` runs only the target. No draft weights or recurrent snapshots are allocated in this mode.
+The worker consumes the global `OKTIN_SPECULATIVE` selection. Omission or `off` runs only the target. This skips draft weights and verification snapshots. Prompt caching is a separate opt-in.
 
 - `ngram` reuses the bounded suffix proposer from Oktin's protocol crate.
 - `mtp` needs the checkpoint's single BF16 prediction layer with shared target embeddings and head.
@@ -60,9 +60,17 @@ The worker consumes the global `OKTIN_SPECULATIVE` selection. Omission or `off` 
 
 On Thor with 2048 hidden channels the DFlash2 proposer screens the full vocabulary using signed INT8 dot products with per-row scales. It recomputes 64 candidates per position with the original BF16 head before passing the best 16 to the checkpoint selector. For 248,320 vocabulary entries the extra INT8 table takes 485 MiB plus about 1 MiB for scales. It is allocated only with DFlash2. The target still projects the entire vocabulary with its original weights. This optimization can change proposed tokens. Only target decisions are committed.
 
-Only greedy requests whose full prompt and output budget fit within the dense attention budget use drafts. Other requests use the ordinary target path. The target verifies every proposed block. On Thor, when the bridge exports replay and the proposer uses at most seven positions, each GDN layer commits the first verified input and records FP32 factors for the rest. The next verification first applies the accepted suffix. Request reset discards pending updates. Other paths snapshot the recurrent state, restore it on rejection and rerun the accepted prefix. Both paths rewind convolution and lexical history on rejection. Future KV slots stay masked until overwritten. Batch-dependent numerical rounding may change greedy ties.
+Greedy DFlash2 requests can use indexed target attention beyond the dense budget, including 128K prompts. This requires a draft with all sliding-attention layers and a declared maximum position covering the prompt and requested output. Only its visible window of target features is retained. The draft uses absolute rotary positions with a circular KV buffer. MTP, n-gram and other draft layouts stay within the dense budget. Sampling and ineligible requests use the target alone. The target verifies every proposed block. On Thor, when the bridge exports replay and the proposer uses at most seven positions, each GDN layer commits the first verified input and records FP32 factors for the rest. The next verification first applies the accepted suffix. Request reset discards pending updates. Other paths snapshot the recurrent state, restore it on rejection and rerun the accepted prefix. Both paths rewind convolution and lexical history on rejection. Future KV slots stay masked until overwritten. Batch-dependent numerical rounding may change greedy ties.
 
-The worker provides health checks, model list and detail, tokenization, detokenization and text chat completions with JSON or SSE responses. It supports template reasoning options and automatic function calls. It does not execute tools. There is no continuous batching, cross-request prefix reuse, image input, grammar-constrained decoding or raw completions route. A configured context limit is an allocation limit, not a long-context quality result.
+The worker provides health checks, model list and detail, tokenization, detokenization and text chat completions with JSON or SSE responses. It supports template reasoning options and automatic function calls. It does not execute tools. There is no continuous batching, image input, grammar-constrained decoding or raw completions route. A configured context limit is an allocation limit, not a long-context quality result.
+
+## Reusing a document
+
+Set `OKTIN_ZDR_MODE=standard` and `OKTIN_ALLOW_PREFIX_CACHE=1` on the worker to retain a prompt in memory across requests. The default, strict and ephemeral modes disable reuse. The worker takes the tenant from Edge's private IPC envelope. Requests without a tenant invalidate the cache unless `OKTIN_PREFIX_CACHE_SINGLE_TENANT=1` is set. Use that override only on a dedicated endpoint where all anonymous requests belong to one trust domain. A client-supplied user name or system message cannot select the cache.
+
+One worker keeps at most three checkpoints for one token sequence. An exact repeat can reuse the final prediction. A changed question can resume at a retained chunk boundary if every token through that point matches. Switching tenants, draft features, attention modes or chunk sizes forces a miss. There is no disk persistence. Restarting the worker drops the entries.
+
+Inspect `usage.prompt_tokens_details.cached_tokens` in JSON or the final SSE usage chunk (`stream_options.include_usage=true`). The worker also reports hits to Edge. For speculative requests the completion details count accepted and rejected candidates presented to the target.
 
 ## Jetson AGX Thor measurements
 
@@ -140,7 +148,7 @@ The experiments drew on the [Transformers router](https://github.com/huggingface
 
 ### Long contexts
 
-See [128K prefill, decode and retrieval](LONG_CONTEXT.md) for the single-client Thor measurements, the effect of pairing prefill routes, exactness checks for sparse gathering and research references. These runs exceed the dense budget and use target-only decoding.
+See [128K prefill, decode and retrieval](LONG_CONTEXT.md) for the single-client Thor measurements, the effect of pairing prefill routes, exactness checks for sparse gathering and research references. The report separates the earlier target-only baseline from the matched DFlash2 and cache runs with vLLM.
 
 ## Check
 
@@ -164,7 +172,7 @@ python3 tests/qwen4_gdn.py --lib ./libqwen4_gdn.so
 python3 tests/qwen4_hc.py --lib ./libqwen4_hc.so --bench
 python3 tests/qwen4_gemv.py --lib ./libqwen4_gemv.so --bench --checkpoint "$CK"
 cd ../../workers/qwen4
-python3 -m unittest -q test_server test_speculative
+python3 -m unittest -q test_server test_speculative test_prefix
 python3 test_layers.py
 python3 test_drafts.py
 ```

@@ -86,7 +86,7 @@ def events(response):
 
 def stream(response, data, start):
     text = []
-    first = finish = counts = reason = None
+    first = finish = counts = reason = cached = None
     chunks = events(response)
     head = next(chunks, {})
     require(head.get("choices") and head["choices"][0]["delta"].get("role") == "assistant",
@@ -98,6 +98,7 @@ def stream(response, data, start):
         if not chunk["choices"]:
             require(finish is not None, "premature stream usage")
             counts = usage(chunk["usage"], data["max_tokens"])
+            cached = (chunk["usage"].get("prompt_tokens_details") or {}).get("cached_tokens")
             continue
         require(finish is None, "events after finish")
         choice, = chunk["choices"]
@@ -114,7 +115,7 @@ def stream(response, data, start):
     rate = (c - 1) / (finish - first) if finish > first else 0
     print(f"stream model={data['model']} prompt={p} completion={c} finish={reason} "
           f"ttft_ms={(first-start)*1000:.1f} wall_s={perf_counter()-start:.3f} "
-          f"decode_tok_s={rate:.2f}", flush=True)
+          f"decode_tok_s={rate:.2f} cached={cached}", flush=True)
     return "".join(text), reason, p
 
 

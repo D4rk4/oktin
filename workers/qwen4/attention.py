@@ -140,30 +140,37 @@ class Attention:
         blocks = (c.context + self.r - 1) // self.r
         self.keys = self.inp.new_zeros((c.context, self.k, self.d))
         self.values = torch.zeros_like(self.keys)
-        self.raw = self.inp.new_zeros((blocks * self.r, self.j))
-        self.pool = self.inp.new_zeros((blocks, self.j))
+        # A spare block absorbs a partial write in a fixed-size CUDA graph.
+        self.raw = self.inp.new_zeros(((blocks + 1) * self.r, self.j))
+        # Keep the original BF16 rounding. Widen each completed key once on
+        # Thor instead of converting the entire index for every query.
+        dtype = torch.float32 if api.thor else self.inp.dtype
+        self.pool = self.inp.new_zeros((blocks + 1, self.j), dtype=dtype)
 
     def reset(self):
         # All accessible slots are overwritten before reading, even after cancellation.
         pass
 
     def _index(self, iq, ik, pos, angles, limit):
-        r, eps = self.r, self.c.rms_norm_eps
+        r = self.r
         self.raw.index_copy_(0, pos, ik)
         offsets = self.positions.ids[:r]
-        # All prefill chunks start at a block boundary. Decode recomputes
-        # only the current block, which stays invisible until it is complete.
+        # Consecutive rows close at most ceil(n/r) blocks, starting at
+        # floor(pos[0]/r). The last candidate may be incomplete. Never read
+        # rejected keys from its suffix or touch a block before the prefix.
+        complete = (pos + 1) // r
         blocks = pos[::r] // r
+        blocks.masked_fill_(blocks >= complete[-1:], len(self.pool) - 1)
         starts = blocks * r
         rows = (starts[:, None] + offsets).flatten()
         means = self.raw.index_select(0, rows).view(-1, r, self.j).float().mean(1).to(ik.dtype)
-        pooled = norm(means, self.gains[3], eps)
-        self.pool.index_copy_(0, blocks, rotary(pooled[:, None], self.positions.angles(starts))[:, 0])
+        pooled = self._head_norm(means[:, None], self.gains[3])
+        keys = rotary(pooled, self.positions.angles(starts))[:, 0]
+        self.pool.index_copy_(0, blocks, keys.to(self.pool.dtype))
         if limit <= self.budget:
             return None
-        q = rotary(norm(iq.view(-1, self.i, self.j), self.gains[2], eps), angles)
+        q = rotary(self._head_norm(iq.view(-1, self.i, self.j), self.gains[2]), angles)
         scores = (q.float() @ self.pool[:limit // r].float().T).relu_().sum(1)
-        complete = (pos + 1) // r
         scores.masked_fill_(self.positions.ids[:limit // r] >= complete[:, None], -torch.inf)
         chosen = scores.topk(self.budget // r, sorted=False).indices
         rows = (chosen[..., None] * r + offsets).flatten(1)
@@ -198,10 +205,17 @@ class Attention:
                 return data.view(n, self.k, width, self.d)
             return cache.index_select(0, rows.flatten()).view(n, width, self.k, self.d).transpose(1, 2)
 
+        def product(a, b):
+            # Batch shape changes BF16 accumulation on Thor. Match decode's
+            # two products per row, retaining batched gathers and softmax.
+            if self.api.thor and 1 < n <= 8:
+                return torch.cat([x @ y for x, y in zip(a.split(1), b.split(1))])
+            return a @ b
+
         q = q.view(n, self.k, self.h // self.k, self.d)
-        scores = q @ gather(self.keys).transpose(-1, -2)
+        scores = product(q, gather(self.keys).transpose(-1, -2))
         scores = scores.float().mul_(self.d ** -0.5).masked_fill_(~valid[:, None, None], -torch.inf)
-        return (scores.softmax(-1).to(q.dtype) @ gather(self.values)).reshape(n, -1)
+        return product(scores.softmax(-1).to(q.dtype), gather(self.values)).reshape(n, -1)
 
     def __call__(self, x, pos, angles, limit, indexed=True, rewind=None):
         n = len(x)

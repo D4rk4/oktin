@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from attention import Delta
+from attention import Attention, Delta
 from weights import Weights, native, config
 from model import Layer, Positions
 
@@ -76,16 +76,85 @@ def check_sparse(layer):
         valid[:, 0] = True
         rows.masked_fill_(~valid, 0)
         q = torch.randn(n, a.h, a.d, device=device, dtype=a.keys.dtype)
-        groups = q.view(n, a.k, a.h // a.k, a.d)
 
-        def gather(cache):
-            return cache.index_select(0, rows.flatten()).view(n, -1, a.k, a.d).transpose(1, 2)
+        def reference(q, rows, valid):
+            groups = q.view(len(q), a.k, a.h // a.k, a.d)
 
-        scores = (groups @ gather(a.keys).transpose(-1, -2)).float().mul_(a.d ** -0.5)
-        probs = scores.masked_fill_(~valid[:, None, None], -torch.inf).softmax(-1)
-        expected = (probs.to(q.dtype) @ gather(a.values)).reshape(n, -1)
+            def gather(cache):
+                return cache.index_select(0, rows.flatten()).view(len(q), -1, a.k, a.d).transpose(1, 2)
+
+            scores = (groups @ gather(a.keys).transpose(-1, -2)).float().mul_(a.d ** -0.5)
+            probs = scores.masked_fill_(~valid[:, None, None], -torch.inf).softmax(-1)
+            return (probs.to(q.dtype) @ gather(a.values)).reshape(len(q), -1)
+
+        if a.api.thor and n <= 8:
+            expected = torch.cat([reference(*r) for r in zip(q.split(1), rows.split(1), valid.split(1))])
+        else:
+            expected = reference(q, rows, valid)
         actual = a._sparse(q, rows, valid)
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def check_indexed(weights, prefix, root, api):
+    """Speculative rows must select exactly the same ordered keys as decode."""
+    class Capture(Attention):
+        def _index(self, *args):
+            self.selection = super()._index(*args)
+            return self.selection
+
+        def _sparse(self, q, rows, valid):
+            self.q = q
+            self.y = super()._sparse(q, rows, valid)
+            return self.y
+
+    c = config(root, 4096)
+    if c.indexer_budget >= c.context - 32:
+        return
+    a = Capture(weights, prefix, c, Positions(c), api)
+    # A synthetic history followed by real attention projections. Old rejected
+    # writes remain resident. Only the causally accessible prefix may be used.
+    for data in (a.keys, a.values, a.raw, a.pool[:-1]):
+        data.normal_()
+    start = c.context - a.r - 16
+    x = torch.randn(a.r + 16, c.hidden_size, dtype=a.inp.dtype, device=a.inp.device)
+    pos = a.positions.ids[start:start + len(x)]
+
+    for width in (4096, 32768, 262144):
+        for tied in (False, True):
+            scores = torch.randn(8, width // a.r, device=x.device)
+            if tied:
+                scores.round_()
+            k = a.budget // a.r
+            ref = torch.cat([s.topk(k, sorted=False).indices for s in scores.split(1)])
+            for n in range(2, 9):
+                actual = scores[:n].topk(k, sorted=False).indices
+                assert torch.equal(actual, ref[:n]), ("topk order", width, n, tied)
+    print("PASS ordered topk through 262144 positions with ties")
+
+    def run(i, n, reject=False):
+        p = pos[i:i+n]
+        rows = x[i:i+n]
+        out = a(-rows if reject else rows, p, a.positions.angles(p), c.context)
+        return (*a.selection, a.q.view(torch.int16), a.y.view(torch.int16), out.view(torch.int16))
+
+    ref = [torch.cat(parts) for parts in zip(*(run(i, 1) for i in range(len(x))))]
+    pool = a.pool[:(start + len(x)) // a.r].clone()
+
+    def compare(i, n):
+        for name, actual, expect in zip(("topk", "valid", "q", "sparse", "output"), run(i, n), ref):
+            target = expect[i:i+n]
+            assert torch.equal(actual, target), (name, i, n, (actual != target).sum().item())
+        end = (start + i + n) // a.r
+        assert torch.equal(a.pool[:end], pool[:end]), ("pool", i, n)
+
+    for offset in range(a.r):
+        for width in range(1, 9):
+            compare(offset, width)
+            for kept in range(1, width):
+                # Overwrite just the rejected suffix, then resume there.
+                run(offset + kept, width - kept, reject=True)
+                compare(offset + kept, 8)
+    print("PASS indexed QSA offsets, widths, rejected suffixes and output")
 
 
 @torch.inference_mode()
@@ -110,6 +179,8 @@ def run():
             ref = forward(0, len(x))
             layer.reset()
             if kind == "full_attention":
+                if api.thor:
+                    check_indexed(w, f"layers.{i}.self_attn.", root, api)
                 check_sparse(layer)
                 # Dropping the index is safe only when the entire request fits.
                 p = pos.ids[:c.indexer_budget]

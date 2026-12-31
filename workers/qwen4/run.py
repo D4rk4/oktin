@@ -7,7 +7,8 @@ import torch
 from codec import Codec
 from model import Model
 from server import serve
-from speculative import Greedy, dense_limit, load_draft
+from prefill import PrefixCache, prefill
+from speculative import Greedy, dense_limit, indexed_limit, load_draft
 from weights import config, native
 
 
@@ -31,6 +32,8 @@ class Engine:
     """One sequence owns the mutable caches until its generator is closed."""
     def __init__(self, model, graph=True, draft=None):
         self.model = model
+        self.cache = PrefixCache.from_environment()
+        self.tenant = None
         self.greedy = Greedy(model, draft, graph) if draft is not None else None
         self.graph = graph
         self.c = model.c
@@ -59,7 +62,7 @@ class Engine:
         self.pos.fill_(position)
         if not self.graph:
             return self.model(self.ids, self.pos, position + 1, self.indexed)
-        limit = min(self.c.context, max(256, 1 << position.bit_length()))
+        limit = indexed_limit(position + 1, self.c.context)
         if not self.indexed:
             limit = dense_limit(position + 1, min(self.c.context, self.c.indexer_budget))
         key = (limit, self.indexed)
@@ -72,14 +75,17 @@ class Engine:
         graph.replay()
         return logits
 
-    def prefill(self, prompt):
-        self.model.reset()
-        ids = torch.tensor(prompt, device="cuda", dtype=torch.long)
-        for start in range(0, len(prompt), self.chunk):
-            end = min(start + self.chunk, len(prompt))
-            positions = self.model.positions.ids[start:end]
-            logits = self.model(ids[start:end], positions, end, self.indexed)
-        return logits
+    @property
+    def cached_tokens(self):
+        return self.cache.hit if self.cache is not None else 0
+
+    @property
+    def draft_tokens(self):
+        return self.greedy.draft_tokens if self.greedy else 0
+
+    @property
+    def accepted_tokens(self):
+        return self.greedy.accepted_tokens if self.greedy else 0
 
     def generate(self, prompt, max_tokens, temperature, top_p, top_k, seed):
         if not prompt or len(prompt) + max_tokens > self.c.context:
@@ -87,10 +93,15 @@ class Engine:
         rng = None if seed is None else torch.Generator(device="cuda").manual_seed(seed)
         # A request crossing the budget needs compressed keys from its first token.
         self.indexed = len(prompt) + max_tokens > self.c.indexer_budget
-        if self.greedy is not None and not self.indexed and temperature == 0:
-            yield from self.greedy.generate(prompt, max_tokens, self.chunk)
-            return
-        logits = self.prefill(prompt)
+        if self.greedy is not None:
+            self.greedy.draft_tokens = self.greedy.accepted_tokens = 0
+            draft = self.greedy.draft
+            eligible = (not self.indexed or getattr(draft, "indexed", False))
+            if temperature == 0 and eligible and len(prompt) + max_tokens <= getattr(draft, "limit", self.c.context):
+                yield from self.greedy.generate(prompt, max_tokens, self.chunk, indexed=self.indexed,
+                                                cache=self.cache, tenant=self.tenant)
+                return
+        logits, _ = prefill(self.model, prompt, self.chunk, self.indexed, cache=self.cache, tenant=self.tenant)
         for i in range(max_tokens):
             if i:
                 logits = self.decode(token, len(prompt) + i - 1)

@@ -60,6 +60,10 @@ class Engine:
 
     def generate(self, prompt_ids, max_tokens, temperature, top_p, top_k, seed):
         assert threading.current_thread() is self.owner
+        if prompt_ids == list(b"tenant"):
+            prompt_ids = list(json.dumps(self.tenant).encode())
+        stats = prompt_ids == list(b"stats")
+        self.cached_tokens, self.draft_tokens, self.accepted_tokens = (3, 5, 2) if stats else (0, 0, 0)
         if prompt_ids == list(b"wait"):
             self.blocked.set()
             assert self.release.wait(5)
@@ -222,6 +226,32 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(result["usage"]["completion_tokens"], events[-1]["output_tokens"])
         self.assertEqual(result["usage"]["total_tokens"], events[-1]["output_tokens"] + 6)
         self.assertEqual(result["usage"]["completion_tokens_details"]["reasoning_tokens"], 0)
+
+    def test_tenant_is_scoped_to_the_ipc_request(self):
+        data = chat("tenant", system="untrusted", tenant="forged")
+        for ipc, expected in (({"system": "team-a"}, "team-a"), ({}, None),
+                              ({"system": "team-b"}, "team-b"), ({"system": ""}, None),
+                              ({"system": 42}, None)):
+            reply = body(self.call(data=data, **ipc))
+            self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]), expected)
+
+    def test_cache_and_draft_usage_in_json_and_sse(self):
+        for stream in (False, True):
+            events = self.call(data=chat("stats", stream=stream, stream_options={"include_usage": True}))
+            result = json.loads(events[-3]["text"].removeprefix("data: ")) if stream else body(events)
+            usage = result["usage"]
+            self.assertEqual(usage["prompt_tokens"], 5)
+            self.assertEqual(events[-1]["prompt_tokens"], 5)
+            self.assertEqual(events[-1]["cached_tokens"], 3)
+            self.assertEqual(usage["prompt_tokens_details"], {"cached_tokens": 3})
+            self.assertEqual(usage["completion_tokens_details"],
+                             {"reasoning_tokens": 0, "accepted_prediction_tokens": 2,
+                              "rejected_prediction_tokens": 3})
+        events = self.call(data=chat("cold"))
+        usage = body(events)["usage"]
+        self.assertEqual(events[-1]["cached_tokens"], 0)
+        self.assertEqual(usage["prompt_tokens_details"], {"cached_tokens": 0})
+        self.assertEqual(usage["completion_tokens_details"], {"reasoning_tokens": 0})
 
     def test_tool_calls_and_thinking(self):
         tool = {"type": "function", "function": {"name": "lookup"}}
