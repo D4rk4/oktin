@@ -1,0 +1,22 @@
+FROM rust:1.101-slim-bookworm AS rust
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH OKTIN_CUDA_ARCH=sm_86
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY sidecars/oktin-edge ./sidecars/oktin-edge
+RUN cargo build --locked --release -p oktin-edge
+COPY workers/oktin-owl/Cargo.* workers/oktin-owl/build.rs workers/oktin-owl/vision.cu workers/oktin-owl/*.cuh ./workers/oktin-owl/
+COPY workers/oktin-owl/src ./workers/oktin-owl/src
+RUN cargo build --locked --release --features cuda --manifest-path workers/oktin-owl/Cargo.toml
+
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+COPY --from=build /src/target/release/oktin-edge /usr/local/bin/oktin-edge
+COPY --from=build /src/workers/oktin-owl/target/release/oktin-owl /usr/local/bin/oktin-owl
+ENV HOME=/tmp TOKENIZERS_PARALLELISM=false RAYON_NUM_THREADS=2
+USER 10001:10001
+HEALTHCHECK --interval=15s --timeout=6s --start-period=120s --retries=4 CMD ["/usr/local/bin/oktin-edge","--check","--bind","127.0.0.1:8080"]
+ENTRYPOINT ["/usr/local/bin/oktin-edge","--worker-bin","/usr/local/bin/oktin-owl","--socket","/tmp/oktin/oktin-owl.sock","--max-connections","4"]
+CMD ["--bind","127.0.0.1:8080","--no-auth-loopback"]

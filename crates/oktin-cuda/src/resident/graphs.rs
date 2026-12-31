@@ -8,21 +8,21 @@ use crate::CudaError;
 use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
-struct CaptureAbortGuard {
+pub(super) struct CaptureAbortGuard {
     stream: *mut c_void,
     active: bool,
 }
 
 #[cfg(feature = "cuda")]
 impl CaptureAbortGuard {
-    fn new(stream: *mut c_void) -> Self {
+    pub(super) fn new(stream: *mut c_void) -> Self {
         Self {
             stream,
             active: true,
         }
     }
 
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.active = false;
     }
 }

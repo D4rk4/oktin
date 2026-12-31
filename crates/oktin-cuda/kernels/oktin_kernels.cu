@@ -166,6 +166,10 @@ int oktin_cuda_stream_sync(void* stream) {
     return (int)cudaStreamSynchronize((cudaStream_t)stream);
 }
 
+int oktin_cuda_copy_kv(void* dst, const void* src, size_t bytes, void* stream) {
+    return (int)cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToDevice,(cudaStream_t)stream);
+}
+
 int oktin_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {
     return (int)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t)stream);
 }
@@ -3792,6 +3796,16 @@ int oktin_add_bf16_bias_batch(float* d_dst, const void* d_bias_bf16, int batch_m
     return (int)cudaGetLastError();
 }
 
+__global__ void kernel_visual_merge(float* hidden, const float* image, int count, int add) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) hidden[i] = add ? hidden[i] + image[i] : image[i];
+}
+
+int oktin_visual_merge(float* hidden, const float* image, int count, int add) {
+    kernel_visual_merge<<<(count+255)/256, 256, 0, decode_stream()>>>(hidden, image, count, add);
+    return (int)cudaGetLastError();
+}
+
 __global__ void kernel_rope_kv_append_batch(
     float* __restrict__ q,
     float* __restrict__ k,
@@ -3807,7 +3821,7 @@ __global__ void kernel_rope_kv_append_batch(
     int rotary_dim,
     const __nv_bfloat16* __restrict__ q_norm_w,
     const __nv_bfloat16* __restrict__ k_norm_w,
-    float rms_eps
+    float rms_eps, int image_start, int gh, int gw
 ) {
     __shared__ float s_norm[8];
     int b = blockIdx.x;
@@ -3823,7 +3837,19 @@ __global__ void kernel_rope_kv_append_batch(
     if (idx < rhalf) {
         i0 = idx;
         i1 = idx + rhalf;
-        float angle = (float)pos * __ldg(&inv_freq[idx]);
+        // Shift the whole sequence by image_len - max(grid) so normal
+        // autoregressive decode positions need no per-image state.
+        int coord = pos;
+        if (gh > 0 && pos < image_start + gh * gw) {
+            coord += gh * gw - max(gh, gw);
+            if (pos >= image_start) {
+                int patch = pos - image_start;
+                coord -= patch;
+                if (idx < 60 && idx % 3 == 1) coord += patch / gw;
+                if (idx < 60 && idx % 3 == 2) coord += patch % gw;
+            }
+        }
+        float angle = (float)coord * __ldg(&inv_freq[idx]);
         __sincosf(angle, &sin_a, &cos_a);
     } else {
         i0 = (rhalf << 1) + (idx - rhalf);
@@ -3865,7 +3891,7 @@ int oktin_rope_kv_append_batch(
     const float* d_inv_freq,
     int batch_m, int start_pos,
     int num_heads, int num_kv_heads, int head_dim, int rotary_dim,
-    const void* d_q_norm_w, const void* d_k_norm_w, float rms_eps
+    const void* d_q_norm_w, const void* d_k_norm_w, float rms_eps, int image_start, int gh, int gw
 ) {
     int half = head_dim >> 1;
     if (half <= 0 || batch_m <= 0) return 0;
@@ -3878,7 +3904,7 @@ int oktin_rope_kv_append_batch(
         d_inv_freq, batch_m, start_pos, num_heads, num_kv_heads, head_dim, rotary_dim,
         (const __nv_bfloat16*)d_q_norm_w,
         (const __nv_bfloat16*)d_k_norm_w,
-        rms_eps
+        rms_eps, image_start, gh, gw
     );
     return (int)cudaGetLastError();
 }

@@ -3,6 +3,30 @@ use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
+    pub(super) fn oktin_fused_ffn_supported() -> i32;
+    pub(super) fn oktin_pack_ffn_scales(
+        gate: *const c_void,
+        up: *const c_void,
+        dst: *mut c_void,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub(super) fn oktin_fused_ffn_q4(
+        g: *const u8,
+        u: *const u8,
+        ws: *const c_void,
+        x: *const c_void,
+        xs: *const f32,
+        xb: *const f32,
+        pairs: *mut c_void,
+        scales: *mut f32,
+        bias: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub(super) fn oktin_cuda_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
     pub(super) fn oktin_cuda_free(dev_ptr: *mut c_void) -> i32;
     pub(super) fn oktin_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -15,6 +39,12 @@ unsafe extern "C" {
     #[cfg(test)]
     pub(super) fn oktin_cuda_get_active_stream() -> *mut c_void;
     pub(super) fn oktin_cuda_set_active_stream(stream: *mut c_void);
+    pub(super) fn oktin_cuda_copy_kv(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
     pub(super) fn oktin_cuda_memcpy_h2d_async(
         dst: *mut c_void,
         src: *const c_void,
@@ -309,6 +339,12 @@ unsafe extern "C" {
         batch_m: i32,
         dim: i32,
     ) -> i32;
+    pub(super) fn oktin_visual_merge(
+        hidden: *mut f32,
+        image: *const f32,
+        count: i32,
+        add: i32,
+    ) -> i32;
     pub(super) fn oktin_rope_kv_append_batch(
         d_q: *mut f32,
         d_k: *mut f32,
@@ -325,6 +361,9 @@ unsafe extern "C" {
         d_q_norm_w: *const c_void,
         d_k_norm_w: *const c_void,
         rms_eps: f32,
+        image_start: i32,
+        gh: i32,
+        gw: i32,
     ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_bf16_batch(
         d_q: *const f32,

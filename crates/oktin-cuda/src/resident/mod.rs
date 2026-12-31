@@ -15,6 +15,39 @@ mod kv_store;
 #[cfg(feature = "cuda")]
 mod multi_gpu;
 #[cfg(feature = "cuda")]
+mod visual_graph;
+
+#[cfg(any(test, feature = "cuda"))]
+#[derive(Debug, PartialEq, Eq)]
+struct VisualGraphKey {
+    position: usize,
+    rows: usize,
+    image_start: usize,
+    gh: usize,
+    gw: usize,
+    planes: usize,
+}
+#[cfg(any(test, feature = "cuda"))]
+impl VisualGraphKey {
+    fn new(
+        position: usize,
+        rows: usize,
+        image_start: usize,
+        gh: usize,
+        gw: usize,
+        planes: usize,
+    ) -> Self {
+        Self {
+            position,
+            rows,
+            image_start,
+            gh,
+            gw,
+            planes,
+        }
+    }
+}
+#[cfg(feature = "cuda")]
 mod prefill;
 #[cfg(feature = "cuda")]
 mod speculative;
@@ -143,6 +176,9 @@ pub struct ResidentCudaEngine {
     d_argmax_vals: DeviceBuf,
     d_argmax_idxs: DeviceBuf,
     prefill_scratch: Option<PrefillScratch>,
+    ffn_scales: Vec<DeviceBuf>,
+    visual_graphs: visual_graph::VisualGraphs,
+    capture_visual: bool,
     governor_prefill_chunk: usize,
     governor_yield_ms: u64,
     verify_logits: Option<(usize, DeviceBuf)>,
@@ -190,6 +226,7 @@ impl Drop for ResidentCudaEngine {
                 // Ensure no async D2H/H2D DMA into pinned buffers or graphs is in flight before freeing.
                 let _ = oktin_cuda_stream_sync(self.decode_stream);
             }
+            self.visual_graphs.clear();
             if !self.cuda_graph.is_null() || !self.cuda_graph_exec.is_null() {
                 let _ = oktin_cuda_graph_destroy(self.cuda_graph, self.cuda_graph_exec);
                 self.cuda_graph = std::ptr::null_mut();
@@ -418,6 +455,9 @@ impl ResidentCudaEngine {
             d_x_bias: DeviceBuf::alloc(max_groups * 4)?,
             d_argmax_vals: DeviceBuf::alloc(64 * 4)?,
             d_argmax_idxs: DeviceBuf::alloc(64 * 4)?,
+            ffn_scales: Vec::new(),
+            visual_graphs: Default::default(),
+            capture_visual: std::env::var("OKTIN_VL_PREFILL_GRAPH").as_deref() != Ok("0"),
             prefill_scratch: Some(PrefillScratch::alloc(&cfg, 64.min(cfg.max_seq.max(1)))?),
             governor_prefill_chunk: 0,
             governor_yield_ms: 0,
@@ -482,6 +522,24 @@ impl ResidentCudaEngine {
             return Err(CudaError::KernelError(-3));
         }
         Ok(())
+    }
+
+    /// Snapshot the last completed prefill/decode logits for constrained sampling.
+    pub fn last_logits(&self) -> Result<Vec<f32>, CudaError> {
+        let n = self.d_logits.bytes() / std::mem::size_of::<f32>();
+        let mut logits = vec![0.0f32; n];
+        // The greedy pass synchronizes the selected token before returning.
+        let rc = unsafe {
+            oktin_cuda_memcpy_d2h(
+                logits.as_mut_ptr().cast(),
+                self.d_logits.as_ptr(),
+                std::mem::size_of_val(logits.as_slice()),
+            )
+        };
+        if rc != 0 {
+            return Err(CudaError::KernelError(rc));
+        }
+        Ok(logits)
     }
 
     pub fn set_sampling(&mut self, cfg: SamplingConfig) {
@@ -3504,4 +3562,46 @@ mod splitk_policy_tests {
         assert!(kv_mode_supports_splitk(KvMode::Affine8));
         assert!(kv_mode_supports_splitk(KvMode::Bf16));
     }
+}
+
+/// Keep the final uncached image chunk on the large tensor-core path.
+/// A short cached suffix still uses the normal small-batch dispatch.
+#[cfg(any(feature = "cuda", test))]
+fn visual_batch_len(left: usize, cap: usize) -> usize {
+    if left <= cap || cap < 256 {
+        return left.min(cap);
+    }
+    (left - 128).min(cap) / 64 * 64
+}
+
+#[cfg(test)]
+mod visual_batch_tests {
+    #[test]
+    fn large_image_batches_avoid_a_tiny_final_gemm() {
+        for cap in [256, 512, 768, 1024, 1152] {
+            for length in 1024..=2420 {
+                let mut left = length;
+                while left > 0 {
+                    let n = super::visual_batch_len(left, cap);
+                    assert!((128..=cap).contains(&n));
+                    if n != left {
+                        assert_eq!(n % 64, 0)
+                    }
+                    left -= n;
+                }
+            }
+        }
+        assert_eq!(super::visual_batch_len(23, 512), 23);
+        assert_eq!(super::visual_batch_len(4, 8), 4);
+    }
+}
+
+#[test]
+fn graph_key_separates_grids_positions_and_shape() {
+    let key = VisualGraphKey::new(0, 1152, 4, 39, 52, 101);
+    assert_ne!(key, VisualGraphKey::new(0, 1152, 4, 52, 39, 101));
+    assert_ne!(key, VisualGraphKey::new(1152, 1152, 4, 39, 52, 101));
+    assert_ne!(key, VisualGraphKey::new(0, 1100, 4, 39, 52, 101));
+    assert_ne!(key, VisualGraphKey::new(0, 1152, 4, 39, 52, 202));
+    assert_ne!(key, VisualGraphKey::new(0, 1152, 5, 39, 52, 101));
 }

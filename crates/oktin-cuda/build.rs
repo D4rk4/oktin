@@ -192,6 +192,7 @@ fn find_cuda_lib_dir(nvcc: &Path) -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=kernels/oktin_kernels.cu");
     println!("cargo:rerun-if-changed=kernels/mini_blas_gemm.cu");
+    println!("cargo:rerun-if-changed=kernels/fused_ffn.cuh");
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_EMBED_PTX");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");

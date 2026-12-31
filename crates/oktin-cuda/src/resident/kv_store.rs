@@ -69,6 +69,44 @@ impl ResidentCudaEngine {
         &mut self.graph_buckets
     }
 
+    /// Copy disjoint token ranges on the decode stream without moving any
+    /// allocation referenced by a graph. The caller owns slot validity.
+    pub fn copy_bf16_kv(&mut self, from: usize, to: usize, count: usize) -> Result<(), CudaError> {
+        if self.kv_quant != oktin_protocol::KvMode::Bf16
+            || self.cpu_layer_count() != 0
+            || self.k_caches.len() != self.layers.len()
+            || self.v_caches.len() != self.layers.len()
+            || from.abs_diff(to) < count
+            || count == 0
+            || from.max(to).saturating_add(count) > self.cfg.max_seq
+        {
+            return Err(CudaError::KernelError(-1));
+        }
+        let stride = self
+            .cfg
+            .kv_dim
+            .checked_mul(2)
+            .ok_or(CudaError::KernelError(-1))?;
+        for buf in self.k_caches.iter().chain(&self.v_caches) {
+            if stride == 0 || buf.bytes() / stride < from.max(to).saturating_add(count) {
+                return Err(CudaError::KernelError(-1));
+            }
+            // SAFETY: token offsets and length are bounded by this allocation.
+            let rc = unsafe {
+                oktin_cuda_copy_kv(
+                    buf.as_ptr().byte_add(to * stride),
+                    buf.as_ptr().byte_add(from * stride),
+                    count * stride,
+                    self.decode_stream,
+                )
+            };
+            if rc != 0 {
+                return Err(CudaError::KernelError(rc));
+            }
+        }
+        Ok(())
+    }
+
     pub fn clear_kv(&mut self) {
         oktin_protocol::zeroize_u32(&mut self.cached_tokens);
         self.cached_tokens.clear();
@@ -103,6 +141,7 @@ impl ResidentCudaEngine {
                 cfg.max_seq * cfg.num_kv_heads * 4,
             ),
         };
+        self.visual_graphs.clear();
         self.k_caches.clear();
         self.v_caches.clear();
         self.k_scales.clear();
@@ -155,6 +194,7 @@ impl ResidentCudaEngine {
     /// Next request transparently re-allocates KV buffers and re-captures graphs.
     pub fn trim_vram(&mut self) -> usize {
         let mut reclaimed = 0usize;
+        self.visual_graphs.clear();
         if let Some(sc) = self.prefill_scratch.take() {
             reclaimed += sc.b_tokens.bytes()
                 + sc.b_hidden.bytes()
@@ -202,6 +242,7 @@ impl ResidentCudaEngine {
             }
         }
         reclaimed += self.kv_cache_bytes();
+        self.visual_graphs.clear();
         self.k_caches.clear();
         self.v_caches.clear();
         self.k_scales.clear();
@@ -217,6 +258,7 @@ impl ResidentCudaEngine {
 
     pub fn total_vram_bytes(&self) -> usize {
         let mut sum = self.embed_w.bytes() + self.final_norm_w.bytes();
+        sum += self.ffn_scales.iter().map(DeviceBuf::bytes).sum::<usize>();
         if let Some(ref lh) = self.lm_head_w {
             sum += lh.bytes();
         }

@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "oktin-owl"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[features]
+cuda = ["dep:oktin-cuda", "dep:oktin-daemon", "dep:oktin-protocol"]
+
+[dependencies]
+oktin-loader = { path = "../../crates/oktin-loader" }
+oktin-cuda = { path = "../../crates/oktin-cuda", features = ["cuda"], optional = true }
+oktin-daemon = { path = "../../crates/oktin-daemon", features = ["cuda"], optional = true }
+oktin-protocol = { path = "../../crates/oktin-protocol", optional = true }
+image = { version = "0.25", default-features = false, features = ["png","jpeg"] }
+serde_json = "1"
+base64 = "0.22"
+oktin-ipc = { path = "../../crates/oktin-ipc" }
+tokenizers = { version = "0.22", default-features = false, features=["fancy-regex"] }
+
+[[bin]]
+name="oktin-owl"
+path="src/main.rs"
+required-features=["cuda"]
