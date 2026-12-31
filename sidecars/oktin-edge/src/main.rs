@@ -11,10 +11,13 @@ fn print_usage() {
     println!(
         "Oktin Edge v{} — Commercial IaaS API Gateway Sidecar\n\n\
          USAGE:\n\
-           oktin-edge [--bind <ip:port>] [--socket <path>] [--key <token:tenant_id:rps:price>] [--max-connections <N>] [--no-auth-loopback]\n\n\
+           oktin-edge [--bind <ip:port>] [--socket <path>] [--worker | --worker-bin <program>] [--key <token:tenant_id:rps:price>] [--max-connections <N>] [--no-auth-loopback]\n\n\
          OPTIONS:\n\
            --bind              HTTP listen address (default: 127.0.0.1:8080)\n\
            --socket            Path to Oktin Unix Domain Socket (default: $XDG_RUNTIME_DIR/oktin/oktin.sock)\n\
+           --worker            Serve a dedicated JSON worker using --socket (including POST /v1/point)\n\
+           --worker-bin        Start the worker executable and pass --socket via OKTIN_WORKER_SOCKET\n\
+           --check             Check the health of the local listener at --bind and exit\n\
            --key               Register API key in format 'TOKEN:TENANT_ID:RPS:PRICE_PER_1M'\n\
                                Example: --key sk-demo-123:tenant-demo:20:1.50\n\
            --max-connections   Maximum concurrent active HTTP connections (default: {})\n\
@@ -26,6 +29,27 @@ fn print_usage() {
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn check(addr: SocketAddr) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let timeout = std::time::Duration::from_secs(4);
+    let mut local = addr;
+    local.set_ip(if addr.is_ipv4() {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    } else {
+        std::net::Ipv6Addr::LOCALHOST.into()
+    });
+    let mut s = std::net::TcpStream::connect_timeout(&local, timeout)?;
+    s.set_read_timeout(Some(timeout))?;
+    s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut r = String::new();
+    s.take(4096).read_to_string(&mut r)?;
+    if r.starts_with("HTTP/1.1 200 ") {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("service unavailable"))
+    }
 }
 
 fn main() {
@@ -71,7 +95,21 @@ fn main() {
         }
     };
 
+    if args.iter().any(|a| a == "--check") {
+        process::exit(i32::from(check(bind_addr).is_err()));
+    }
+    let worker_bin = parse_flag(&args, "--worker-bin");
+    let worker = worker_bin.is_some() || args.iter().any(|a| a == "--worker");
+    if (args.iter().any(|a| a == "--worker-bin") && worker_bin.is_none())
+        || (worker && parse_flag(&args, "--socket").is_none())
+    {
+        eprintln!(
+            "Specify --socket <private-worker-socket> and either --worker or --worker-bin <program>"
+        );
+        process::exit(1)
+    }
     let mut gateway = CommercialGateway::new(&socket_path);
+    gateway.set_worker(worker);
     let no_auth_loopback = args.iter().any(|a| a == "--no-auth-loopback");
     if no_auth_loopback {
         gateway.set_loopback_no_auth(true);
@@ -128,13 +166,35 @@ fn main() {
         }
     };
 
+    if let Some(bin) = worker_bin {
+        if socket_path.exists() {
+            eprintln!("Refusing to replace an existing worker socket");
+            process::exit(1);
+        }
+        let mut child = process::Command::new(bin)
+            .env("OKTIN_WORKER_SOCKET", &socket_path)
+            .spawn()
+            .unwrap_or_else(|e| {
+                eprintln!("Cannot start worker: {e}");
+                process::exit(1)
+            });
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            eprintln!("Worker exited, stopping gateway");
+            process::exit(1);
+        });
+    }
     println!("Oktin Edge sidecar running on http://{bind_addr}");
     println!("Connecting to Oktin UDS: {}", socket_path.display());
     println!("Endpoints available:");
     println!("  GET  /health (and /healthz)");
-    println!("  GET  /v1/models");
-    println!("  POST /v1/trim");
-    println!("  POST /v1/chat/completions (JSON or SSE stream)");
+    if worker {
+        println!("  JSON routes depend on worker capabilities, including POST /v1/point");
+    } else {
+        println!("  GET  /v1/models");
+        println!("  POST /v1/trim");
+        println!("  POST /v1/chat/completions (JSON or SSE stream)");
+    }
     println!("  GET  /v1/metering");
 
     if let Err(err) = edge_server.serve() {

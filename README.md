@@ -73,6 +73,14 @@ Routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/message
 
 ---
 
+#### Dedicated JSON workers and screenshot grounding
+
+Use `oktin-edge --bind 127.0.0.1:8081 --no-auth-loopback --socket /tmp/oktin-point/point.sock --worker-bin /path/to/owl-point` for a dedicated worker. Edge starts the program with `OKTIN_WORKER_SOCKET` set to the same private path. For a separately supervised worker use `--worker` with `--socket` instead. Give each worker a distinct socket in a private runtime directory.
+
+The gateway handles HTTP, loopback and API-key policy, admission and metering. POST `/v1/point` accepts JSON containing a base64 PNG and target. A compatible point worker returns a proposal requiring review. One proposal may be in flight per gateway. The body limit is 16 MiB for point and chat, 2 MiB for text workers. GET `/health` checks the worker. Use `oktin-edge --bind 127.0.0.1:8081 --check` for a local probe.
+
+Dedicated workers receive a standard IPC request with the original JSON in `prompt` and the gateway tenant in `system`. They reply through `oktin_ipc::worker` with bounded delta frames and a final status and usage event. This mode handles non-streaming requests on supported routes only. Regular daemon and streaming routes keep their default behavior when worker mode is off.
+
 ## Measured Benchmarks (`v0.1.4.4`, Q4)
 
 | Model | Hardware / Backend | Load | TTFT | Decode | Peak RSS / VRAM |

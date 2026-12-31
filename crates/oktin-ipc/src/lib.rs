@@ -1,3 +1,4 @@
+pub mod worker;
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -17,6 +18,7 @@ pub type IpcStream = TcpStream;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Method {
     Ping,
+    Point,
     ModelsList,
     InferStream,
     InferCancel,
@@ -42,6 +44,7 @@ impl Method {
     pub fn parse(s: &str) -> Self {
         match s {
             "ping" => Method::Ping,
+            "point" => Method::Point,
             "models.list" => Method::ModelsList,
             "infer.stream" => Method::InferStream,
             "infer.cancel" => Method::InferCancel,
@@ -67,6 +70,7 @@ impl Method {
     pub fn as_str(&self) -> &str {
         match self {
             Method::Ping => "ping",
+            Method::Point => "point",
             Method::ModelsList => "models.list",
             Method::InferStream => "infer.stream",
             Method::InferCancel => "infer.cancel",
