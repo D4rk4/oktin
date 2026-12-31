@@ -54,8 +54,10 @@ __device__ __forceinline__ void prefill_dot(float4 &v, unsigned a, unsigned b,
 // Four lanes visit four adjacent 16-value scale blocks. Both operands use
 // the same permutation within the 64 columns. E2M1 * E4M3FN is exact in
 // BF16. The per-matrix scale stays in FP32 until all K have accumulated.
-template <bool Gate, int Routes>
-__global__ void mma_projection(Batch p, const MmaPlan<Routes> *plan, float *down) {
+template <bool Gate, int Routes, bool Direct = false>
+__global__ void mma_projection(Batch p, const MmaPlan<Routes> *plan, float *down,
+                               const uint4 *bf16_input) {
+    static_assert(Gate || !Direct);
     constexpr int K = Gate ? 2048 : 512;
     const int item = blockIdx.y;
     if (item >= plan->count) return;
@@ -72,7 +74,7 @@ __global__ void mma_projection(Batch p, const MmaPlan<Routes> *plan, float *down
     // the 64-column slice so both stores and reads use all 32 banks.
     static_assert(Routes == 16 || Routes == 32);
     constexpr int stride = Routes * 4, fragments = Routes / 8;
-    __shared__ unsigned x[16][4 * stride];
+    __shared__ unsigned x[Direct ? 8 : 16][4 * stride];
     const int group = t % 16, stripe = group / 4;
     float4 hi[fragments] = {}, lo[fragments] = {};
 #pragma unroll 1
@@ -82,9 +84,23 @@ __global__ void mma_projection(Batch p, const MmaPlan<Routes> *plan, float *down
         for (int part = 0; part < Routes / 16; ++part) {
             const int slot = t / 16 + 16 * part;
             const int src = g.routes[slot < g.size ? slot : 0];
+            const int dest = stripe * stride + (slot ^ (2 * stripe)) * 4 + group % 4;
+            if constexpr (Direct) {
+                // A BF16 input has no rounding residual. Stage its 16 columns
+                // in two vector loads without a widened global or shared tile.
+                const int start = ((src / 8) * K + base + group * 16) / 8;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint4 v = bf16_input[start + j];
+                    x[4*j][dest] = v.x;
+                    x[4*j+1][dest] = v.y;
+                    x[4*j+2][dest] = v.z;
+                    x[4*j+3][dest] = v.w;
+                }
+                continue;
+            }
             const float *input = Gate ? p.x + (src / 8) * K : p.scratch + src * K;
             const auto *v = reinterpret_cast<const float4 *>(input + base + group * 16);
-            const int dest = stripe * stride + (slot ^ (2 * stripe)) * 4 + group % 4;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float4 f = v[j];
@@ -100,9 +116,10 @@ __global__ void mma_projection(Batch p, const MmaPlan<Routes> *plan, float *down
                 residue |= rh | ru;
             }
         }
-        // Gate/up normally receive BF16 values widened by the worker.
-        // Skip the second dot for an already exact input tile.
-        const bool correction = __syncthreads_or(residue != 0);
+        // FP32 inputs, including the down projection, keep the low term.
+        bool correction = false;
+        if constexpr (Direct) __syncthreads();
+        else correction = __syncthreads_or(residue != 0);
 #pragma unroll 2
         for (int k = 0; k < 4; ++k) {
             const int off = base / 16 + 4 * k;
@@ -120,7 +137,7 @@ __global__ void mma_projection(Batch p, const MmaPlan<Routes> *plan, float *down
                 for (int i = 0; i < fragments; ++i) {
                     const int col = k * stride + (lane ^ (k * 8)) + i * 32;
                     prefill_dot(hi[i], a0, b0, a1, b1, x[j][col], x[j+1][col]);
-                    if (correction)
+                    if (!Direct && correction)
                         prefill_dot(lo[i], a0, b0, a1, b1, x[8+j][col], x[9+j][col]);
                 }
             }
@@ -148,16 +165,19 @@ __global__ void mma_projection(Batch p, const MmaPlan<Routes> *plan, float *down
 }
 
 template <int Routes>
-int mma_prefill(Batch p, int tokens, cudaStream_t s) {
+int mma_prefill(Batch p, int tokens, cudaStream_t s, const uint4 *bf16_input = nullptr) {
     // Each route has a separate down result in the caller's scratch.
     float *down = p.scratch + size_t(tokens) * 8 * 512;
     auto *plan = reinterpret_cast<MmaPlan<Routes> *>(p.out);
     const int groups = (tokens * 8 + p.count * (Routes - 1)) / Routes;
     plan_mma<Routes><<<1, 256, 0, s>>>(p, tokens * 8, plan);
     if (auto err = cudaGetLastError(); err != cudaSuccess) return int(err);
-    mma_projection<true, Routes><<<dim3(8, groups), 256, 0, s>>>(p, plan, down);
+    if (bf16_input)
+        mma_projection<true, Routes, true><<<dim3(8, groups), 256, 0, s>>>(p, plan, down, bf16_input);
+    else
+        mma_projection<true, Routes><<<dim3(8, groups), 256, 0, s>>>(p, plan, down, nullptr);
     if (auto err = cudaGetLastError(); err != cudaSuccess) return int(err);
-    mma_projection<false, Routes><<<dim3(16, groups), 256, 0, s>>>(p, plan, down);
+    mma_projection<false, Routes><<<dim3(16, groups), 256, 0, s>>>(p, plan, down, nullptr);
     if (auto err = cudaGetLastError(); err != cudaSuccess) return int(err);
     sum_routes<<<dim3(8, tokens), 256, 0, s>>>(p, down);
     return int(cudaGetLastError());

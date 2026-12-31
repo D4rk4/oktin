@@ -108,9 +108,9 @@ __global__ void hc_down(const uint32_t *__restrict__ x, const uint32_t *__restri
 
 // Compute W @ X.T in tiles of 16 rows and up to 8 tokens. Warps split K.
 // Unused MMA columns read token zero and are discarded at the store.
-template <int Warps, bool Packed = false>
+template <int Warps, bool Packed = false, typename Output = __nv_bfloat16>
 __global__ void gemm(const uint4 *__restrict__ x, const uint4 *__restrict__ w,
-                     __nv_bfloat16 *__restrict__ out, int tokens, int rows, int hidden) {
+                     Output *__restrict__ out, int tokens, int rows, int hidden) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int group = lane / 4, row = blockIdx.x * 16 + group;
@@ -152,11 +152,11 @@ __global__ void gemm(const uint4 *__restrict__ x, const uint4 *__restrict__ w,
     const int token = 2 * (lane % 4);
     if (token >= tokens) return;
     out += size_t(token) * rows + row;
-    out[0] = __float2bfloat16_rn(sum.x);
-    out[8] = __float2bfloat16_rn(sum.z);
+    out[0] = Output(sum.x);
+    out[8] = Output(sum.z);
     if (token + 1 < tokens) {
-        out[rows] = __float2bfloat16_rn(sum.y);
-        out[size_t(rows) + 8] = __float2bfloat16_rn(sum.w);
+        out[rows] = Output(sum.y);
+        out[size_t(rows) + 8] = Output(sum.w);
     }
 #endif
 }
@@ -213,17 +213,17 @@ __global__ void draft_scores(const uint4 *__restrict__ x, const float *__restric
 #endif
 }
 
-template <int Warps, bool Packed = false>
+template <int Warps, bool Packed = false, typename Output = __nv_bfloat16>
 int launch_gemm(const void *x, const void *w, void *out, int tokens,
                 int rows, int hidden, cudaStream_t stream) {
     // Check the compiled target too: old PTX can be JIT-compiled on a newer GPU.
     cudaFuncAttributes attr{};
-    cudaError_t err = cudaFuncGetAttributes(&attr, gemm<Warps, Packed>);
+    cudaError_t err = cudaFuncGetAttributes(&attr, gemm<Warps, Packed, Output>);
     if (err != cudaSuccess) return int(err);
     if (attr.binaryVersion < 80 || attr.ptxVersion < 80) return int(cudaErrorNotSupported);
-    gemm<Warps, Packed><<<rows / 16, dim3(32, Warps), 0, stream>>>(
+    gemm<Warps, Packed, Output><<<rows / 16, dim3(32, Warps), 0, stream>>>(
         static_cast<const uint4 *>(x), static_cast<const uint4 *>(w),
-        static_cast<__nv_bfloat16 *>(out), tokens, rows, hidden);
+        static_cast<Output *>(out), tokens, rows, hidden);
     return int(cudaGetLastError());
 }
 } // namespace
@@ -264,6 +264,18 @@ extern "C" int oktin_qwen4_gemm(const void *x, const void *w, void *out, int tok
     auto s = static_cast<cudaStream_t>(stream);
     if (rows >= 65536) return launch_gemm<16>(x, w, out, tokens, rows, hidden, s);
     return launch_gemm<4>(x, w, out, tokens, rows, hidden, s);
+}
+
+// Keep the target vocabulary scores in FP32 through argmax. Use the same
+// 16-warp reduction for a single anchor and for a complete verify block.
+extern "C" int oktin_qwen4_logits(const void *x, const void *w, float *out, int tokens,
+                                  int rows, int hidden, void *stream) {
+    if (!x || !w || !out || (uintptr_t(x) | uintptr_t(w)) % alignof(uint4) ||
+        uintptr_t(out) % alignof(float) || tokens < 1 || tokens > 8 ||
+        rows < 65536 || rows % 16 || (hidden != 2048 && hidden != 4096))
+        return int(cudaErrorInvalidValue);
+    return launch_gemm<16, false, float>(x, w, out, tokens, rows, hidden,
+                                        static_cast<cudaStream_t>(stream));
 }
 
 extern "C" int oktin_qwen4_gemm_packed(const void *x, const void *w, void *out, int tokens,

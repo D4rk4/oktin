@@ -1,5 +1,7 @@
 """GPU regression on two real layers, including compressed attention and recurrent state."""
+import argparse
 import os
+import statistics
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -70,11 +72,39 @@ def check_conv(api):
     taps = torch.randn(8192, 1, 4, device="cuda", dtype=torch.bfloat16)
     fast, slow = Conv(taps, api=api), Conv(taps)
     assert fast.conv4 is not None
-    for n in (1, 33, 128, 513, 3968):
+    if api.bulk and hasattr(api, "oktin_q4_conv_silu"):
+        assert fast.conv_silu is not None
+    for n in (1, 33, 128, 511, 512, 513, 3968, 4096, 8):
         x = torch.randn(n, 12352, device=taps.device, dtype=taps.dtype)[:, :8192]
         assert torch.equal(fast(x).view(torch.int16), slow(x).view(torch.int16))
         assert torch.equal(fast.history, slow.history)
-    print("PASS four-tap GDN convolution and history")
+    rewind = []
+    x = torch.randn(512, 8192, device=taps.device, dtype=taps.dtype)
+    assert torch.equal(fast(x, rewind), slow(x))
+    for restore in rewind:
+        restore(5)
+    assert torch.equal(fast.history, x[2:5])
+    print("PASS four-tap GDN convolution, strided input, tail and rewind")
+
+
+def check_gate(delta):
+    if delta.norm_gate is None:
+        return
+    gain = delta.gain
+    for n in (511, 512, 513, 3968, 4096):
+        y = torch.randn(n, 32, 128, device=gain.device, dtype=gain.dtype)
+        y[0].zero_()
+        y[1] *= 1e-4
+        z = torch.randn(n, 12352, device=y.device, dtype=y.dtype)[:, 8192:12288]
+        z[2, ::2] = 50
+        z[2, 1::2] = -50
+        value = y.float()
+        inv = torch.rsqrt(value.square().mean(-1, keepdim=True) + delta.eps)
+        normed = (value * inv).bfloat16() * gain
+        expected = (normed.flatten(1) * z.float().sigmoid()).bfloat16()
+        actual = delta._gated(y, z)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), n
+    print("PASS strided GDN RMSNorm, BF16 gain and sigmoid")
 
 
 def check_scores(api):
@@ -221,8 +251,39 @@ def check_indexed(weights, prefix, root, api):
     print("PASS indexed QSA offsets, widths, rejected suffixes and output")
 
 
+def bench_activations(api):
+    """Compare the two activation paths with 4096 strided projection rows."""
+    if not api.bulk or not all(hasattr(api, op) for op in ("oktin_q4_conv_silu", "oktin_q4_norm_gate")):
+        raise RuntimeError("activation benchmark requires the Thor prefill kernels")
+
+    def elapsed(fn):
+        fn()
+        events = [torch.cuda.Event(enable_timing=True) for _ in range(12)]
+        for event in events:
+            event.record()
+            fn()
+        torch.cuda.synchronize()
+        return statistics.median(a.elapsed_time(b) for a, b in zip(events, events[1:]))
+
+    taps = torch.randn(8192, 1, 4, device="cuda", dtype=torch.bfloat16)
+    old, new = Conv(taps, api=api), Conv(taps, api=api)
+    old.conv_silu = None
+    projection = taps.new_empty(4096, 12352).normal_()
+    raw, z = projection[:, :8192], projection[:, 8192:12288]
+    y = taps.new_empty(4096, 32, 128).normal_()
+    gain = taps.new_empty(128).normal_()
+    eager = SimpleNamespace(gain=gain, gate=torch.sigmoid, eps=1e-6, norm_gate=None)
+    fused = SimpleNamespace(gain=gain, eps=eager.eps, norm_gate=api.oktin_q4_norm_gate)
+    for name, before, after in (
+        ("conv_silu", lambda: old(raw), lambda: new(raw)),
+        ("norm_gate", lambda: Delta._gated(eager, y, z), lambda: Delta._gated(fused, y, z)),
+    ):
+        assert torch.equal(before().view(torch.int16), after().view(torch.int16))
+        print(f"{name} old_ms={elapsed(before):.4f} fused_ms={elapsed(after):.4f}")
+
+
 @torch.inference_mode()
-def run():
+def run(bench=False):
     root = Path(os.environ["CK"])
     api = native(os.environ.get("OKTIN_NATIVE", "../../target/release/examples/libqwen4_native.so"))
     c = config(root, 128)
@@ -238,6 +299,10 @@ def run():
             layer = Layer(w, c, i, api, pos)
             x = torch.randn(24, c.hc_count, c.hidden_size, dtype=torch.bfloat16, device="cuda")
             if kind == "linear_attention":
+                if api.thor and hasattr(api, "oktin_q4_norm_gate") and c.output_gate_type == "sigmoid":
+                    if (c.linear_num_value_heads, c.linear_value_head_dim) == (32, 128):
+                        assert layer.attn.norm_gate is not None
+                check_gate(layer.attn)
                 check_gdn(w, f"layers.{i}.linear_attn.", c, api, x[:2, 0].contiguous())
 
             def forward(a, b):
@@ -260,6 +325,11 @@ def run():
             print(kind, "chunk/step relative error", err.item())
             assert err < .02
 
+    if bench:
+        bench_activations(api)
+
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bench", action="store_true", help="time the GDN activations on Thor")
+    run(parser.parse_args().bench)

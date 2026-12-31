@@ -203,7 +203,7 @@ class Model:
             capture = aux if layers and i in layers else None
             x = layer(x, ids, pos, angles, limit, indexed, capture, rewind)
         mixed, _ = self.mixer(x if verify else x[-1:])
-        logits = project(self.api, mixed, self.head)
+        logits = project(self.api, mixed, self.head, fp32=indexed and self.api.indexed_fp32_head)
         if layers is None:
             return logits.float() if verify else logits.float()[0]
         return logits.argmax(-1), torch.cat(aux, -1) if layers else x

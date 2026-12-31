@@ -39,11 +39,24 @@ class Conv:
         self.conv4 = (getattr(api, "oktin_q4_conv4", None) if getattr(api, "thor", False)
                       and dilation == 1 and tensor.dtype == torch.bfloat16
                       and tensor.shape == (8192, 1, 4) else None)
+        self.conv_silu = (getattr(api, "oktin_q4_conv_silu", None)
+                          if self.conv4 and getattr(api, "bulk", False) else None)
         self.w = tensor.squeeze(1).T.contiguous()
         self.step = dilation
         self.history = tensor.new_zeros(((len(self.w) - 1) * dilation, len(tensor)))
 
     def __call__(self, x, rewind=None):
+        if (self.conv_silu and rewind is None and 512 <= len(x) <= 4096
+                and x.dtype == self.w.dtype and x.shape == (len(x), 8192)
+                and x.stride(1) == 1 and 8192 <= x.stride(0) <= 32768):
+            result = x.new_empty(x.shape)
+            rc = self.conv_silu(x.data_ptr(), self.history.data_ptr(), self.w.data_ptr(),
+                                result.data_ptr(), len(x), x.stride(0), torch.cuda.current_stream().cuda_stream)
+            if rc:
+                raise RuntimeError(f"CUDA GDN convolution and SiLU failed ({rc})")
+            # This copy follows the kernel on its stream. Keep raw QKV for the next chunk.
+            self.history.copy_(x[-len(self.history):])
+            return result
         padded = append_history(self.history, x, rewind)
         if self.conv4 is not None and 32 <= len(x) <= 4096 and x.dtype == self.w.dtype:
             result = x.new_empty(x.shape, dtype=torch.float32)
@@ -72,6 +85,10 @@ class Delta:
         self.bias = weights.cuda(prefix + "dt_bias").float()
         self.gain = weights.cuda(prefix + "norm.weight")
         self.gate = {"sigmoid": torch.sigmoid, "silu": F.silu}[c.output_gate_type]
+        self.norm_gate = (getattr(api, "oktin_q4_norm_gate", None)
+                          if api.bulk and c.output_gate_type == "sigmoid" and (self.hv, self.dv) == (32, 128)
+                          and self.gain.shape == (128,) and self.gain.dtype == torch.bfloat16
+                          and self.gain.is_contiguous() else None)
         v = self.dv * self.hv
         self.parts = (2 * self.dk * self.hk + v, v, self.hv, self.hv)
         if self.inp.shape != (sum(self.parts), c.hidden_size) or self.conv.w.size(1) != self.parts[0]:
@@ -109,8 +126,19 @@ class Delta:
             advance(n)
             if rewind is not None:
                 rewind.append(advance)
+        return project(self.api, self._gated(out, z), self.proj)
+
+    def _gated(self, out, z):
+        if (self.norm_gate and 512 <= len(out) <= 4096 and out.dtype == z.dtype == torch.bfloat16
+                and out.is_contiguous() and z.stride(1) == 1 and 4096 <= z.stride(0) <= 32768):
+            result = z.new_empty(z.shape)
+            rc = self.norm_gate(out.data_ptr(), z.data_ptr(), self.gain.data_ptr(), result.data_ptr(),
+                                len(out), z.stride(0), self.eps, torch.cuda.current_stream().cuda_stream)
+            if rc:
+                raise RuntimeError(f"CUDA GDN normalization and gate failed ({rc})")
+            return result
         y = norm(out, 1.0, self.eps) * self.gain
-        return project(self.api, (y.flatten(1) * self.gate(z.float())).to(x.dtype), self.proj)
+        return (y.flatten(1) * self.gate(z.float())).to(out.dtype)
 
 
 def rotary(x, angles):

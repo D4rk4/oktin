@@ -155,6 +155,29 @@ def check_draft(lib):
     print("INT8 draft projection matches scaled integer sums for all blocks 1..8")
 
 
+def check_logits(lib, weight):
+    op = lib.oktin_qwen4_logits
+    op.argtypes, op.restype = lib.oktin_qwen4_gemm.argtypes, ctypes.c_int
+    n, h = weight.shape
+    x = weight.new_empty(8, h).normal_()
+    raw = torch.empty(8, n, device=x.device, dtype=torch.float32)
+    rounded = x.new_empty(8, n)
+    stream = torch.cuda.current_stream().cuda_stream
+    args = x.data_ptr(), weight.data_ptr()
+    for dims in ((0, n, h), (9, n, h), (1, 16, h), (8, n - 1, h), (8, n, 1024)):
+        assert op(*args, raw.data_ptr(), *dims, stream) == 1
+    assert op(*args, raw.data_ptr() + 2, 1, n, h, stream) == 1
+    assert lib.oktin_qwen4_gemm(*args, rounded.data_ptr(), 8, n, h, stream) == 0
+    assert op(*args, raw.data_ptr(), 8, n, h, stream) == 0
+    assert torch.equal(raw.bfloat16(), rounded) and (raw != rounded).any()
+    ref = raw.clone()
+    for length in range(1, 9):
+        raw.fill_(torch.nan)
+        assert op(*args, raw.data_ptr(), length, n, h, stream) == 0
+        assert torch.equal(raw[:length], ref[:length]) and raw[length:].isnan().all()
+    print("FP32 vocabulary scores match across verification widths")
+
+
 def check_hc(lib, rows, bench):
     # The 260-row case has four injection outputs in a partial MMA tile.
     w = weights(None, rows, 8192)
@@ -207,6 +230,8 @@ def main():
         check(lib, weights(None, 65536, 4096), 3)
         for n, h in ((2048, 4096), (8192, 2048), (12352, 2048), (248320, 2048)):
             w = weights(args.checkpoint, n, h)
+            if n == 248320 and torch.cuda.get_device_capability()[0] >= 8:
+                check_logits(lib, w)
             for t in ((1, 7, 8) if n == 248320 else (1, 8)):
                 check(lib, w, t, args.bench)
 

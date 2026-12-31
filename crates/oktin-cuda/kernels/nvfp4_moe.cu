@@ -484,6 +484,34 @@ extern "C" int oktin_nvfp4_moe_prefill(const void *table, int count, const float
                                   topk, hidden, middle, stream);
 }
 
+// Same scratch and disjoint FP32 output as prefill. Never fall back to a
+// kernel that interprets the BF16 input as FP32.
+extern "C" int oktin_nvfp4_moe_prefill_bf16(const void *table, int count, const void *x,
+                                            const int *ids, const float *weights, float *scratch,
+                                            float *out, int tokens, int topk, int hidden,
+                                            int middle, void *stream) {
+#ifdef OKTIN_NVFP4_PREFILL_MMA
+    if (hidden != 2048 || middle != 512 || topk != 8 || count < 1 || count > 256 ||
+        tokens < 512 || tokens > 4096 || !table || !x || !ids || !weights || !scratch || !out ||
+        (uintptr_t(x) | uintptr_t(scratch)) % 16 ||
+        (uintptr_t(out) | uintptr_t(weights) | uintptr_t(ids)) % 4 ||
+        uintptr_t(table) % alignof(Expert))
+        return int(cudaErrorInvalidValue);
+    const auto src = uintptr_t(x), dst = uintptr_t(out);
+    const size_t elements = size_t(tokens) * hidden;
+    if (src > dst ? src - dst < elements * sizeof(float) : dst - src < elements * sizeof(uint16_t))
+        return int(cudaErrorInvalidValue);
+    Batch p{static_cast<const Expert *>(table), nullptr, ids, weights, scratch, out,
+            count, topk, hidden, middle};
+    auto s = static_cast<cudaStream_t>(stream);
+    const auto *input = static_cast<const uint4 *>(x);
+    if (tokens >= 2048) return mma_prefill<32>(p, tokens, s, input);
+    return mma_prefill<16>(p, tokens, s, input);
+#else
+    return int(cudaErrorNotSupported);
+#endif
+}
+
 extern "C" int oktin_nvfp4_has_tcgen05() {
 #ifdef OKTIN_TCGEN05
     return 1;

@@ -184,6 +184,15 @@ unsafe extern "C" {
         hidden: i32,
         stream: *mut c_void,
     ) -> i32;
+    fn oktin_qwen4_logits(
+        x: *const c_void,
+        weights: *const c_void,
+        out: *mut f32,
+        tokens: i32,
+        rows: i32,
+        hidden: i32,
+        stream: *mut c_void,
+    ) -> i32;
     fn oktin_qwen4_gemm_packed(
         x: *const c_void,
         weights: *const c_void,
@@ -211,6 +220,20 @@ unsafe extern "C" {
         table: *const c_void,
         count: i32,
         x: *const f32,
+        ids: *const i32,
+        weights: *const f32,
+        scratch: *mut f32,
+        out: *mut f32,
+        tokens: i32,
+        topk: i32,
+        hidden: i32,
+        middle: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_nvfp4_moe_prefill_bf16(
+        table: *const c_void,
+        count: i32,
+        x: *const c_void,
         ids: *const i32,
         weights: *const f32,
         scratch: *mut f32,
@@ -275,6 +298,25 @@ unsafe extern "C" {
         tokens: i32,
         count: i32,
         hidden: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_qwen4_conv_silu(
+        x: *const c_void,
+        history: *const c_void,
+        weights: *const c_void,
+        out: *mut c_void,
+        tokens: i32,
+        stride: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_qwen4_norm_gate(
+        y: *const c_void,
+        z: *const c_void,
+        gain: *const c_void,
+        out: *mut c_void,
+        tokens: i32,
+        stride: i32,
+        eps: f32,
         stream: *mut c_void,
     ) -> i32;
     fn oktin_qwen4_conv4(
@@ -349,6 +391,24 @@ pub unsafe extern "C" fn oktin_q4_gemm(
 ) -> i32 {
     // SAFETY: The caller guarantees device storage, shapes and stream lifetime.
     unsafe { oktin_qwen4_gemm(x, weights, out, tokens, rows, hidden, stream) }
+}
+
+/// Project the target vocabulary without rounding scores to BF16.
+///
+/// # Safety
+/// As for `oktin_q4_gemm`, with a disjoint FP32 output [tokens, rows].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_logits(
+    x: *const c_void,
+    weights: *const c_void,
+    out: *mut f32,
+    tokens: i32,
+    rows: i32,
+    hidden: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller guarantees device storage, shapes and stream lifetime.
+    unsafe { oktin_qwen4_logits(x, weights, out, tokens, rows, hidden, stream) }
 }
 
 /// Project a short block using interleaved BF16 attention weights.
@@ -448,6 +508,17 @@ pub extern "C" fn oktin_q4_has_prefill() -> i32 {
     unsafe { oktin_nvfp4_has_prefill() }
 }
 
+impl Table {
+    fn supports_prefill(&self, tokens: i32, topk: i32) -> bool {
+        !self.tiled
+            && self.hidden == 2048
+            && self.middle == 512
+            && topk == 8
+            && self.count <= 256
+            && (512..=4096).contains(&tokens)
+    }
+}
+
 /// Prefill 512–4096 tokens with row-major 2048/512 experts on Thor.
 ///
 /// # Safety
@@ -470,18 +541,55 @@ pub unsafe extern "C" fn oktin_q4_prefill(
     let Some(t) = (unsafe { table.cast::<Table>().as_ref() }) else {
         return 1;
     };
-    if t.tiled
-        || t.hidden != 2048
-        || t.middle != 512
-        || topk != 8
-        || t.count > 256
-        || !(512..=4096).contains(&tokens)
-    {
+    if !t.supports_prefill(tokens, topk) {
         return 1;
     }
     // SAFETY: Shapes checked above. Storage and lifetime are the caller's contract.
     unsafe {
         oktin_nvfp4_moe_prefill(
+            t.device.as_ptr(),
+            t.count,
+            x,
+            ids,
+            weights,
+            scratch,
+            out,
+            tokens,
+            topk,
+            t.hidden,
+            t.middle,
+            stream,
+        )
+    }
+}
+
+/// Prefill from BF16 without staging a widened copy of the input.
+///
+/// # Safety
+/// As for `oktin_q4_prefill`, except x points to a 16-byte aligned, contiguous
+/// BF16 [tokens,2048] array. Scratch and output are still FP32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_prefill_bf16(
+    table: *const c_void,
+    x: *const c_void,
+    ids: *const i32,
+    weights: *const f32,
+    scratch: *mut f32,
+    out: *mut f32,
+    tokens: i32,
+    topk: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: As above the caller retains ownership of a live table.
+    let Some(t) = (unsafe { table.cast::<Table>().as_ref() }) else {
+        return 1;
+    };
+    if !t.supports_prefill(tokens, topk) {
+        return 1;
+    }
+    // SAFETY: Shapes checked above. Storage and lifetime are the caller's contract.
+    unsafe {
+        oktin_nvfp4_moe_prefill_bf16(
             t.device.as_ptr(),
             t.count,
             x,
@@ -543,6 +651,46 @@ pub unsafe extern "C" fn oktin_q4_qsa(
             q, keys, values, rows, valid, scores, prob, out, n, context, stream,
         )
     }
+}
+
+/// Convolve a strided QKV projection and apply SiLU on the current stream.
+///
+/// # Safety
+/// Keep BF16 x [tokens,8192] with row stride in elements, history [3,8192],
+/// weights [4,8192] and disjoint output [tokens,8192] live on the same device.
+/// The caller commits history after the kernel on the same stream.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_conv_silu(
+    x: *const c_void,
+    history: *const c_void,
+    weights: *const c_void,
+    out: *mut c_void,
+    tokens: i32,
+    stride: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller guarantees device extents and stream lifetime.
+    unsafe { oktin_qwen4_conv_silu(x, history, weights, out, tokens, stride, stream) }
+}
+
+/// Apply RMS normalization, gain and a sigmoid gate to GDN outputs.
+///
+/// # Safety
+/// Keep BF16 y and disjoint out [tokens,32,128], z [tokens,4096] with
+/// row stride in elements, and gain [128] live on the same device until done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_norm_gate(
+    y: *const c_void,
+    z: *const c_void,
+    gain: *const c_void,
+    out: *mut c_void,
+    tokens: i32,
+    stride: i32,
+    eps: f32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller guarantees device extents and stream lifetime.
+    unsafe { oktin_qwen4_norm_gate(y, z, gain, out, tokens, stride, eps, stream) }
 }
 
 /// Compute the four-tap causal depthwise convolution before GDN activation.

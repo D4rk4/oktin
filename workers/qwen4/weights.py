@@ -48,6 +48,10 @@ def native(lib):
     api.oktin_q4_drop.restype = None
     api.oktin_q4_moe.argtypes = [ptr] * 6 + [integer, integer, ptr]
     api.oktin_q4_moe.restype = integer
+    if hasattr(api, "oktin_q4_conv_silu"):
+        api.oktin_q4_conv_silu.argtypes = [ptr] * 4 + [integer, integer, ptr]
+    if hasattr(api, "oktin_q4_norm_gate"):
+        api.oktin_q4_norm_gate.argtypes = [ptr] * 4 + [integer, integer, C.c_float, ptr]
     if hasattr(api, "oktin_q4_conv4"):
         api.oktin_q4_conv4.argtypes = [ptr] * 3 + [integer, ptr]
         api.oktin_q4_conv4.restype = integer
@@ -69,11 +73,23 @@ def native(lib):
         api.oktin_q4_draft_scores.argtypes = [ptr] * 5 + [integer, integer, ptr]
         api.oktin_q4_draft_scores.restype = integer
     api.thor = torch.cuda.get_device_capability() == (11, 0)
+    mode = os.getenv("OKTIN_Q4_INDEXED_FP32_HEAD", "0")
+    if mode not in ("0", "1"):
+        raise ValueError("OKTIN_Q4_INDEXED_FP32_HEAD must be 0 or 1")
+    api.indexed_fp32_head = mode == "1"
+    if api.indexed_fp32_head:
+        if not api.thor or not hasattr(api, "oktin_q4_logits"):
+            raise RuntimeError("indexed FP32 logits require the Thor vocabulary kernel")
+        api.oktin_q4_logits.argtypes = api.oktin_q4_gemm.argtypes
+        api.oktin_q4_logits.restype = integer
     api.bulk = api.thor and int(os.getenv("OKTIN_PREFILL_CHUNK", "128")) >= 512
     api.prefill = api.bulk and hasattr(api, "oktin_q4_has_prefill") and api.oktin_q4_has_prefill()
     if api.prefill:
         api.oktin_q4_prefill.argtypes = api.oktin_q4_moe.argtypes
         api.oktin_q4_prefill.restype = integer
+        if hasattr(api, "oktin_q4_prefill_bf16"):
+            api.oktin_q4_prefill_bf16.argtypes = api.oktin_q4_moe.argtypes
+            api.oktin_q4_prefill_bf16.restype = integer
     if hasattr(api, "oktin_q4_index"):
         api.oktin_q4_index.argtypes = [ptr] * 3 + [integer, integer, ptr]
         api.oktin_q4_index.restype = integer
@@ -101,7 +117,7 @@ def attention_tiles(api, weight):
     return None
 
 
-def project(api, x, weight, tiles=None):
+def project(api, x, weight, tiles=None, *, fp32=False):
     """Use Thor kernels for a single token and aligned short verification blocks."""
     rows, width = weight.shape
     hc = width == 8192 and rows in (256, 260)
@@ -113,12 +129,18 @@ def project(api, x, weight, tiles=None):
             or not x.is_cuda or weight.device != x.device
             or not x.is_contiguous() or not weight.is_contiguous()
             or (x.data_ptr() | weight.data_ptr()) % 32):
+        if fp32:
+            raise ValueError("unsupported indexed FP32 vocabulary projection")
         return torch.nn.functional.linear(x, weight)
-    out = x.new_empty((len(x), rows))
+    out = x.new_empty((len(x), rows), dtype=torch.float32 if fp32 else x.dtype)
     stream = torch.cuda.current_stream().cuda_stream
     ptrs = x.data_ptr(), weight.data_ptr(), out.data_ptr()
     # Keep the same reduction tree for an anchor alone or inside a verify block.
-    if tiles is not None and tiled:
+    if fp32:
+        if tiles is not None or not dense or not tiled or rows < 65536:
+            raise ValueError("invalid indexed FP32 vocabulary shape")
+        rc = api.oktin_q4_logits(*ptrs, len(x), rows, width, stream)
+    elif tiles is not None and tiled:
         # Dense attention can omit the final indexer projection. The leading
         # complete row tiles have the same layout in either case.
         if (tiles.shape[0] * 16 < rows or tiles.shape[1:] != (width // 32, 16, 32)
@@ -207,14 +229,18 @@ class Experts:
         n, k = ids.shape
         if x.shape != (n, self.h) or probs.shape != ids.shape:
             raise ValueError("expert input shape mismatch")
-        x = x.float().contiguous()
         ids = ids.int().contiguous()
         probs = probs.float().contiguous()
         grouped = self.prefill and k == 8 and 512 <= n <= 4096
         extra = n * k * self.h if grouped else self.extra
         launch = self.api.oktin_q4_prefill if grouped else self.api.oktin_q4_moe
-        mid = x.new_empty(n * k * self.m + extra)
-        out = torch.empty_like(x)
+        if (grouped and x.dtype == torch.bfloat16 and x.is_contiguous()
+                and x.data_ptr() % 16 == 0 and hasattr(self.api, "oktin_q4_prefill_bf16")):
+            launch = self.api.oktin_q4_prefill_bf16
+        else:
+            x = x.float().contiguous()
+        mid = x.new_empty(n * k * self.m + extra, dtype=torch.float32)
+        out = torch.empty_like(x, dtype=torch.float32)
         rc = launch(self.table, x.data_ptr(), ids.data_ptr(), probs.data_ptr(),
                     mid.data_ptr(), out.data_ptr(), n, k, torch.cuda.current_stream().cuda_stream)
         if rc:

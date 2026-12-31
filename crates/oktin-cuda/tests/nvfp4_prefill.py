@@ -28,6 +28,7 @@ def check(args):
     ref = signature(baseline.oktin_nvfp4_moe_decode)
     decode = signature(lib.oktin_nvfp4_moe_decode)
     candidate = signature(lib.oktin_nvfp4_moe_prefill)
+    direct = signature(lib.oktin_nvfp4_moe_prefill_bf16)
     lib.oktin_nvfp4_has_prefill.argtypes = []
     lib.oktin_nvfp4_has_prefill.restype = ctypes.c_int
     enabled = lib.oktin_nvfp4_has_prefill()
@@ -38,6 +39,7 @@ def check(args):
                      for expert in experts for w, s, g in expert)
     desc = torch.tensor(list(table), dtype=torch.uint8, device="cuda")
     x = torch.randn(4097, 2048, device="cuda").bfloat16().float()
+    bf16 = x.bfloat16()
     ids = torch.randint(256, (4097, 8), device="cuda", dtype=torch.int32)
     weights = torch.randn(ids.shape, device="cuda").softmax(-1)
     # Force an overfull expert, masked routes, duplicate picks, and a masked token.
@@ -51,10 +53,19 @@ def check(args):
     out = torch.empty_like(x)
     stream = torch.cuda.current_stream().cuda_stream
 
+    def launch(op, n, data):
+        return op(desc.data_ptr(), len(experts), data.data_ptr(), ids.data_ptr(), weights.data_ptr(),
+                  mid.data_ptr(), out.data_ptr(), n, 8, 2048, 512, stream)
+
     def run(op, n):
-        status = op(desc.data_ptr(), len(experts), x.data_ptr(), ids.data_ptr(), weights.data_ptr(),
-                    mid.data_ptr(), out.data_ptr(), n, 8, 2048, 512, stream)
+        status = launch(op, n, bf16 if op is direct else x)
         assert not status, (n, status)
+
+    # A rejected direct input must never fall back to reading it as FP32.
+    assert launch(direct, 511, bf16) and launch(direct, 4097, bf16)
+    assert launch(direct, 512, bf16.flatten()[1:])
+    if not enabled:
+        assert launch(direct, 512, bf16)
 
     for n in (1, 8, 128, 511, 512, 513, 1024, 1537, 2047, 2048, 2049, 4095, 4096, 4097):
         valid = (ids[:n] >= 0) & (ids[:n] < 256)
@@ -88,6 +99,13 @@ def check(args):
         repeat = out[:n].clone()
         run(candidate, n)
         assert torch.equal(repeat, out[:n]), n
+        if fast:
+            expected_mid = mid[:n][valid]
+            mid[:n].fill_(torch.nan)
+            out[:n].fill_(torch.nan)
+            run(direct, n)
+            assert torch.equal(out[:n], repeat) and torch.equal(mid[:n][valid], expected_mid)
+            assert mid[:n][~valid].isnan().all() and (scratch[stop:stop + 32] == 123).all()
         print(n, *report, f"bf16_changed={rounded:.4%}", flush=True)
 
     # No groups means the final reduction must still produce zeros.
@@ -113,7 +131,8 @@ def check(args):
     for n in (128, 512, 1024, 2048, 4096):
         old = bench(ref, n)
         new = bench(candidate, n)
-        print(f"n={n} ref_ms={old:.4f} mma_ms={new:.4f} speedup={old/new:.2f}", flush=True)
+        extra = f" direct_ms={bench(direct, n):.4f}" if enabled and n >= 512 else ""
+        print(f"n={n} ref_ms={old:.4f} mma_ms={new:.4f} speedup={old/new:.2f}{extra}", flush=True)
 
 
 if __name__ == "__main__":

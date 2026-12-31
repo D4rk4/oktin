@@ -194,6 +194,7 @@ fn main() {
         "oktin_kernels",
         "mini_blas_gemm",
         "qwen4_gdn",
+        "qwen4_activations",
         "qwen4_gemv",
         "qwen4_hc",
         "qwen4_qsa",
@@ -301,12 +302,11 @@ fn main() {
     for (name, dst) in kernels.into_iter().zip(&objects) {
         let src = format!("kernels/{name}.cu");
         let mut cmd = Command::new(&nvcc);
-        cmd.args([
-            "-O3",
-            "-std=c++17",
-            "--use_fast_math",
-            "-Xfatbin=-compress-all",
-        ]);
+        cmd.args(["-O3", "-std=c++17", "-Xfatbin=-compress-all"]);
+        // The fused GDN activations replace PyTorch's FP32 exp and division.
+        if name != "qwen4_activations" {
+            cmd.arg("--use_fast_math");
+        }
         if supports_compress_mode {
             cmd.args(["--compress-mode", "size"]);
         }

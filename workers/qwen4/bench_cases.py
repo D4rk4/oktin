@@ -1,10 +1,12 @@
-"""Emit the 400 synthetic (task, arguments, expected result) triples as JSONL.
+"""Emit 400 synthetic test cases or score one complete sandbox run.
 
 Use a separate sandbox for candidate code. This module never executes model output.
 """
+import argparse
 import json
 import random
 import re
+from pathlib import Path
 
 
 def paint(rng):
@@ -90,8 +92,48 @@ def limit(rng):
         yield [events, cap, window], out
 
 
-if __name__ == "__main__":
+FLOOR = 320
+
+
+def cases():
     rng = random.Random(74113)
     for task in (paint, deps, log, limit):
-        for args, answer in task(rng):
-            print(json.dumps([task.__name__, args, answer]))
+        for index, (args, answer) in enumerate(task(rng)):
+            yield task.__name__, index, args, answer
+
+
+def score(lines):
+    """Read one ordered sandbox run. A missing third field explicitly marks an error."""
+    passed = {}
+    for (task, index, _, answer), line in zip(cases(), lines, strict=True):
+        row = json.loads(line)
+        if (not isinstance(row, list) or len(row) not in (2, 3) or type(row[1]) is not int
+                or row[:2] != [task, index]):
+            raise ValueError(f"expected a result for {task} case {index}")
+        # Keep JSON booleans distinct from numbers and errors distinct from null.
+        correct = len(row) == 3 and json.dumps(row[2], sort_keys=True) == json.dumps(answer, sort_keys=True)
+        passed[task] = passed.get(task, 0) + int(correct)
+    return passed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--score", type=Path,
+                        help="read sandbox JSONL rows [task, zero-based index, result] or [task, index] on error")
+    args = parser.parse_args()
+    if args.score is None:
+        for task, _, inputs, answer in cases():
+            print(json.dumps([task, inputs, answer]))
+        return
+    try:
+        with args.score.open(encoding="utf-8") as lines:
+            counts = score(lines)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    total = sum(counts.values())
+    print(json.dumps({**counts, "total": total, "required": FLOOR, "passed": total >= FLOOR}))
+    return int(total < FLOOR)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
