@@ -1,0 +1,157 @@
+"""Eager DFlash2 proposals for Qwen4. Only the target may commit generated tokens."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
+
+from attention import norm, rotary
+
+
+class DynamicConv:
+    """Two causal taps, with the same normalized input predicting both kernels."""
+    def __init__(self, read, prefix, h, group):
+        self.groups = h // group
+        self.base = read(prefix + "base_kernel", 2, 2, h).view(2, 2, self.groups, group)
+        self.proj = read(prefix + "kernel_projection.weight", 4 * self.groups, h)
+
+    def kernels(self, u):
+        delta = F.linear(u, self.proj).view(len(u), 2, 2, self.groups, 1)
+        return (self.base + delta).flatten(-2).unbind(1)
+
+    @staticmethod
+    def apply(x, kernel):
+        y = kernel[:, 0] * x
+        y[1:] += kernel[1:, 1] * x[:-1]
+        return y
+
+
+class DraftLayer:
+    def __init__(self, read, i, c, capacity):
+        prefix = f"layers.{i}."
+        h, m, d = c.hidden_size, c.intermediate_size, c.head_dim
+        self.eps, self.d = c.rms_norm_eps, d
+        self.nq, self.nk = c.num_attention_heads, c.num_key_value_heads
+        self.input_norm = read(prefix + "input_layernorm.weight", h)
+        self.post_norm = read(prefix + "post_attention_layernorm.weight", h)
+        group = c.dflash_config["conv_group_size"]
+        self.attn_conv = DynamicConv(read, prefix + "attention_conv.", h, group)
+        self.mlp_conv = DynamicConv(read, prefix + "mlp_conv.", h, group)
+        a = prefix + "self_attn."
+        self.q = read(a + "q_proj.weight", self.nq * d, h)
+        self.kv = torch.cat([read(a + name + "_proj.weight", self.nk * d, h) for name in ("k", "v")])
+        self.o = read(a + "o_proj.weight", h, self.nq * d)
+        self.q_norm = read(a + "q_norm.weight", d)
+        self.k_norm = read(a + "k_norm.weight", d)
+        self.keys, self.values = self.kv.new_empty((2, capacity, self.nk, d))
+        mlp = prefix + "mlp."
+        self.up = torch.cat([read(mlp + name + "_proj.weight", m, h) for name in ("gate", "up")])
+        self.down = read(mlp + "down_proj.weight", h, m)
+
+    def attention(self, x, context, start, first, angles, mask):
+        # The next proposal replaces speculative slots with accepted target features.
+        stop = start + len(context) + len(x)
+        kv = F.linear(torch.cat((context, x)), self.kv).view(-1, 2, self.nk, self.d)
+        k, v = kv.unbind(1)
+        self.keys[start:stop] = rotary(norm(k, self.k_norm, self.eps), angles)
+        self.values[start:stop] = v
+        q = F.linear(x, self.q).view(-1, self.nq, self.d)
+        q = rotary(norm(q, self.q_norm, self.eps), (angles[0][-len(x):], angles[1][-len(x):]))
+        y = F.scaled_dot_product_attention(
+            q.transpose(0, 1)[None], self.keys[first:stop].transpose(0, 1)[None],
+            self.values[first:stop].transpose(0, 1)[None], attn_mask=mask, enable_gqa=True)
+        return F.linear(y[0].transpose(0, 1).reshape(len(x), -1), self.o)
+
+    def __call__(self, x, context, start, first, angles, mask):
+        u = norm(x, self.input_norm, self.eps)
+        before, after = self.attn_conv.kernels(u)
+        y = self.attention(DynamicConv.apply(u, before), context, start, first, angles, mask)
+        x = x + DynamicConv.apply(y, after)
+        u = norm(x, self.post_norm, self.eps)
+        before, after = self.mlp_conv.kernels(u)
+        gate, up = F.linear(DynamicConv.apply(u, before), self.up).chunk(2, -1)
+        y = F.linear(F.silu(gate) * up, self.down)
+        return x + DynamicConv.apply(y, after)
+
+
+class DFlash:
+    def __init__(self, path: Path, model):
+        c = SimpleNamespace(**json.loads((path / "config.json").read_text()))
+        if c.architectures != ["DFlash2DraftModel"] or not c.is_causal or c.use_gemma_norm:
+            raise ValueError("expected a causal DFlash2DraftModel with ordinary RMSNorm")
+        d = c.dflash_config
+        h, vocab = c.hidden_size, c.vocab_size
+        self.width = d["block_size"] - 1
+        self.layers = tuple(i + 1 for i in d["target_layer_ids"])
+        if (not self.layers or tuple(sorted(set(self.layers))) != self.layers or
+                self.layers[0] < 1 or self.layers[-1] >= model.c.num_hidden_layers):
+            raise ValueError("invalid DFlash2 target layers")
+        if (h != model.c.hidden_size or vocab != model.c.vocab_size or c.draft_vocab_size != vocab
+                or model.embed.shape != (vocab, h) or model.head.shape != (vocab, h)
+                or not 0 <= d["mask_token_id"] < vocab or self.width != 7
+                or d["conv_kernel_size"] != 2 or h % d["conv_group_size"]
+                or c.num_attention_heads % c.num_key_value_heads or c.head_dim % 2):
+            raise ValueError("incompatible DFlash2 target or draft dimensions")
+        self.embed, self.head, self.eps = model.embed, model.head, c.rms_norm_eps
+        self.window, self.k = c.sliding_window, d["selector_top_k"]
+        self.limit = min(model.c.indexer_budget, model.c.context)
+        self.filled = 0
+        capacity = self.limit + self.width + 1
+        device = self.embed.device
+        with safe_open(path / "model.safetensors", framework="pt", device="cpu") as weights:
+            def read(name, *shape):
+                w = weights.get_tensor(name)
+                if w.dtype != torch.bfloat16 or w.shape != shape:
+                    raise ValueError(f"expected DFlash2 BF16 {name} with shape {shape}")
+                return w.to(device)
+
+            self.fc = read("fc.weight", h, h * len(self.layers))
+            self.hidden_norm = read("hidden_norm.weight", h)
+            self.blocks = [DraftLayer(read, i, c, capacity) for i in range(c.num_hidden_layers)]
+            self.final_norm = read("norm.weight", h)
+            rank = d["selector_rank"]
+            self.pred = read("candidate_selector.predecessor_codebook", vocab, rank)
+            self.succ = read("candidate_selector.successor_codebook", vocab, rank)
+            self.proj = read("candidate_selector.hidden_projection.weight", rank, h)
+        self.masks = torch.full((self.width,), d["mask_token_id"], device=device, dtype=torch.long)
+        self.pos = torch.arange(capacity, device=device)
+        exponents = torch.arange(0, c.head_dim, 2, device=device).float() / c.head_dim
+        phase = self.pos.float()[:, None, None] * (c.rope_theta ** -exponents)
+        self.cos, self.sin = phase.cos().bfloat16(), phase.sin().bfloat16()
+
+    def select(self, h, anchor):
+        unary, ids = F.linear(h, self.head).topk(self.k)
+        # Score all adjacent candidate pairs at once. Follow the greedy path on-device.
+        parents = torch.cat((anchor.expand(1, self.k), ids[:-1]))
+        pred = self.pred.index_select(0, parents.flatten()).view(self.width, self.k, -1)
+        succ = self.succ.index_select(0, ids.flatten()).view(self.width, self.k, -1)
+        features = pred.float() * F.linear(h, self.proj).float()[:, None]
+        scores = torch.bmm(features, succ.float().transpose(1, 2)) + unary.float()[:, None]
+        index = anchor.new_zeros(1)
+        path = []
+        for best in scores.argmax(-1).unbind():
+            index = best.index_select(0, index)
+            path.append(index)
+        return ids.gather(1, torch.stack(path)).flatten()
+
+    @torch.inference_mode()
+    def propose(self, hidden, ids, start):
+        end = start + len(ids)
+        if (not 0 <= start <= self.filled or end > self.limit or ids.ndim != 1 or not len(ids)
+                or ids.dtype != torch.long or hidden.shape != (len(ids), self.fc.size(1))
+                or hidden.dtype != torch.bfloat16 or hidden.device != self.embed.device
+                or ids.device != self.embed.device):
+            raise ValueError("invalid DFlash2 accepted prefix")
+        context = norm(F.linear(hidden, self.fc), self.hidden_norm, self.eps)
+        anchor = ids[-1:]
+        x = self.embed.index_select(0, torch.cat((anchor, self.masks)))
+        first, stop = max(0, end - self.window + 1), end + len(x)
+        distance = self.pos[end:stop, None] - self.pos[first:stop]
+        mask = (distance >= 0) & (distance < self.window)
+        angles = self.cos[start:stop], self.sin[start:stop]
+        for layer in self.blocks:
+            x = layer(x, context, start, first, angles, mask)
+        self.filled = end
+        return self.select(norm(x[1:], self.final_norm, self.eps), anchor)

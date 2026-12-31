@@ -1,0 +1,413 @@
+//! One CUDA descriptor table per routed layer. The Python owner retains the
+//! original PyTorch weights, block scales and any graphs that refer to them.
+
+use oktin_cuda::nvfp4::{DecodeShape, Expert, Matrix, Shape, upload_experts};
+use oktin_cuda::resident::DeviceBuf;
+use std::ffi::c_void;
+use std::ptr;
+
+struct Table {
+    hidden: i32,
+    middle: i32,
+    count: i32,
+    device: DeviceBuf,
+}
+
+fn valid_span<T>(base: *const T, count: usize, stride_bytes: usize) -> bool {
+    !base.is_null()
+        && base.is_aligned()
+        && count
+            .checked_mul(stride_bytes)
+            .and_then(|bytes| base.addr().checked_add(bytes))
+            .is_some()
+}
+
+unsafe fn descriptors(
+    hidden: i32,
+    middle: i32,
+    count: i32,
+    weights: *const u8,
+    scales: *const u8,
+    scale2: *const f32,
+) -> Option<Vec<Expert>> {
+    let shape = Shape::new(hidden as usize, middle as usize).ok()?;
+    let count = count as usize;
+    // Validate the expert count before reading the caller's scale array.
+    DecodeShape::new(shape, count, 1, 1).ok()?;
+    let w = shape.weight_bytes();
+    let s = shape.scale_bytes();
+    let projections = 3 * count;
+    if !valid_span(weights, projections, w)
+        || !valid_span(scales, projections, s)
+        || !valid_span(scale2, projections, size_of::<f32>())
+    {
+        return None;
+    }
+    // SAFETY: count is bounded and the caller supplies [count, 3] host floats.
+    let gains = unsafe { std::slice::from_raw_parts(scale2.cast::<[f32; 3]>(), count) };
+    let matrix = |i, gain| {
+        Matrix::new(
+            shape,
+            weights.wrapping_add(i * w),
+            w,
+            scales.wrapping_add(i * s),
+            s,
+            gain,
+        )
+        .ok()
+    };
+    let mut experts = Vec::with_capacity(count);
+    for (i, &[gate, up, down]) in gains.iter().enumerate() {
+        experts.push(Expert {
+            gate: matrix(i * 3, gate)?,
+            up: matrix(i * 3 + 1, up)?,
+            down: matrix(i * 3 + 2, down)?,
+        });
+    }
+    Some(experts)
+}
+
+/// Upload descriptors once, outside graph capture. Returns null on failure.
+///
+/// # Safety
+/// Supply contiguous gate/up/down CUDA weights and block scales with
+/// `hidden * middle / 2` and `hidden * middle / 16` bytes per matrix.
+/// `scale2` points to `count * 3` host FP32 values read only during this call.
+/// Keep both device tensors alive until after the last use of the table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_table(
+    hidden: i32,
+    middle: i32,
+    count: i32,
+    weights: *const u8,
+    scales: *const u8,
+    scale2: *const f32,
+) -> *mut c_void {
+    // SAFETY: The FFI caller supplies the host scale array as documented.
+    let Some(experts) = (unsafe { descriptors(hidden, middle, count, weights, scales, scale2) })
+    else {
+        return ptr::null_mut();
+    };
+    let Ok(device) = upload_experts(&experts) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(Table {
+        hidden,
+        middle,
+        count,
+        device,
+    }))
+    .cast()
+}
+
+/// Release the descriptor allocation without freeing PyTorch storage.
+///
+/// # Safety
+/// Pass null or exactly one live handle from `oktin_q4_table` after all
+/// launches have completed and no captured graph can replay this table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_drop(table: *mut c_void) {
+    if !table.is_null() {
+        // SAFETY: The caller transfers the unique handle back exactly once.
+        unsafe { drop(Box::from_raw(table.cast::<Table>())) };
+    }
+}
+
+unsafe extern "C" {
+    fn oktin_qwen4_gemv(
+        x: *const c_void,
+        weights: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        hidden: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_nvfp4_moe_decode(
+        table: *const c_void,
+        count: i32,
+        x: *const f32,
+        ids: *const i32,
+        weights: *const f32,
+        scratch: *mut f32,
+        out: *mut f32,
+        tokens: i32,
+        topk: i32,
+        hidden: i32,
+        middle: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_qwen4_hc_norm(
+        x: *const c_void,
+        gain: *const f32,
+        out: *mut c_void,
+        tokens: i32,
+        count: i32,
+        hidden: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_qwen4_hc_mix(
+        x: *const c_void,
+        gate: *const c_void,
+        out: *mut c_void,
+        tokens: i32,
+        count: i32,
+        hidden: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_qwen4_gdn(
+        qkv: *const c_void,
+        decay: *const f32,
+        beta: *const f32,
+        state: *mut f32,
+        out: *mut c_void,
+        tokens: i32,
+        heads_k: i32,
+        heads_v: i32,
+        dim_k: i32,
+        dim_v: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}
+
+/// Project one BF16 token on the caller's CUDA stream.
+///
+/// # Safety
+/// Supply contiguous device buffers for x[hidden], weights[rows, hidden] and
+/// a disjoint out[rows]. Keep all buffers live until the stream completes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_gemv(
+    x: *const c_void,
+    weights: *const c_void,
+    out: *mut c_void,
+    rows: i32,
+    hidden: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller guarantees device storage, shapes and stream lifetime.
+    unsafe { oktin_qwen4_gemv(x, weights, out, rows, hidden, stream) }
+}
+
+/// Enqueue routed experts on the caller's CUDA stream and return the CUDA status.
+///
+/// # Safety
+/// Use a live table and contiguous device arrays on the same device.
+/// x/out are [tokens, hidden], ids/weights [tokens, topk], and scratch
+/// [tokens, topk, middle]. Keep them live without conflicting accesses until
+/// the stream finishes, even if a later kernel fails to launch.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_moe(
+    table: *const c_void,
+    x: *const f32,
+    ids: *const i32,
+    weights: *const f32,
+    scratch: *mut f32,
+    out: *mut f32,
+    tokens: i32,
+    topk: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller keeps this handle live throughout the launch.
+    let Some(t) = (unsafe { table.cast::<Table>().as_ref() }) else {
+        return 1; // cudaErrorInvalidValue
+    };
+    // SAFETY: The kernel checks launch bounds and pointer alignment. Device
+    // storage and the stream are supplied under the FFI contract above.
+    unsafe {
+        oktin_nvfp4_moe_decode(
+            t.device.as_ptr(),
+            t.count,
+            x,
+            ids,
+            weights,
+            scratch,
+            out,
+            tokens,
+            topk,
+            t.hidden,
+            t.middle,
+            stream,
+        )
+    }
+}
+
+/// Enqueue batch-one Gated DeltaNet on the caller's CUDA stream.
+///
+/// # Safety
+/// Provide contiguous BF16 qkv [tokens, 2*heads_k*dim_k + heads_v*dim_v]
+/// and out [tokens, heads_v, dim_v], FP32 decay/beta [tokens, heads_v] and
+/// mutable state [heads_v, dim_v, dim_k]. Keep these device buffers alive
+/// without conflicting accesses until the stream completes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_gdn(
+    qkv: *const c_void,
+    decay: *const f32,
+    beta: *const f32,
+    state: *mut f32,
+    out: *mut c_void,
+    tokens: i32,
+    heads_k: i32,
+    heads_v: i32,
+    dim_k: i32,
+    dim_v: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: Arguments and stream are forwarded without conversion.
+    unsafe {
+        oktin_qwen4_gdn(
+            qkv, decay, beta, state, out, tokens, heads_k, heads_v, dim_k, dim_v, stream,
+        )
+    }
+}
+
+/// Normalize the hidden channels on the caller's CUDA stream.
+///
+/// # Safety
+/// Supply contiguous BF16 input and output [tokens, count, hidden] and FP32
+/// gain [count, hidden] on the stream's device. Keep them live without
+/// conflicting accesses until the stream completes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_hc_norm(
+    x: *const c_void,
+    gain: *const f32,
+    out: *mut c_void,
+    tokens: i32,
+    count: i32,
+    hidden: i32,
+    eps: f32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller guarantees device memory and stream validity.
+    unsafe { oktin_qwen4_hc_norm(x, gain, out, tokens, count, hidden, eps, stream) }
+}
+
+/// Mix the hidden channels on the caller's CUDA stream.
+///
+/// # Safety
+/// Supply contiguous BF16 x and gate [tokens, count, hidden] and output
+/// [tokens, hidden] on the stream's device. Keep them live without
+/// conflicting accesses until the stream completes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_hc_mix(
+    x: *const c_void,
+    gate: *const c_void,
+    out: *mut c_void,
+    tokens: i32,
+    count: i32,
+    hidden: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller guarantees device memory and stream validity.
+    unsafe { oktin_qwen4_hc_mix(x, gate, out, tokens, count, hidden, stream) }
+}
+
+/// Return the number of proposed tokens or -1 for invalid buffer metadata.
+///
+/// # Safety
+/// Supply separate host arrays of `len` accepted IDs and `capacity` writable IDs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_ngram(
+    history: *const u32,
+    len: usize,
+    out: *mut u32,
+    capacity: usize,
+) -> i32 {
+    if !(1..=4096).contains(&len)
+        || !(1..=8).contains(&capacity)
+        || !valid_span(history, len, size_of::<u32>())
+        || !valid_span(out, capacity, size_of::<u32>())
+    {
+        return -1;
+    }
+    // SAFETY: The FFI caller supplies the bounded, readable host history.
+    let ids = unsafe { std::slice::from_raw_parts(history, len) };
+    let mut draft = Vec::with_capacity(capacity);
+    oktin_protocol::propose_ngram_draft(ids, 5, 2, capacity, &mut draft);
+    let n = draft.len().min(capacity);
+    // SAFETY: The caller provides space for at least n output IDs.
+    unsafe { ptr::copy_nonoverlapping(draft.as_ptr(), out, n) };
+    n as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ngram_uses_the_most_recent_suffix_and_respects_output_capacity() {
+        let ids = [1, 2, 9, 9, 9, 1, 2, 7, 8, 1, 2];
+        let mut out = [0; 8];
+        // SAFETY: Invalid sizes and null pointers are rejected before access.
+        unsafe {
+            assert_eq!(
+                oktin_q4_ngram(ids.as_ptr(), ids.len(), out.as_mut_ptr(), 1),
+                1
+            );
+            assert_eq!(&out[..2], &[7, 0]);
+            assert_eq!(
+                oktin_q4_ngram(ids.as_ptr(), ids.len(), out.as_mut_ptr(), 8),
+                2
+            );
+            assert_eq!(&out[..2], &[7, 8]);
+            assert_eq!(oktin_q4_ngram(ids.as_ptr(), 2, out.as_mut_ptr(), 8), 0);
+            assert_eq!(oktin_q4_ngram(ids.as_ptr(), 4097, out.as_mut_ptr(), 8), -1);
+            assert_eq!(oktin_q4_ngram(ids.as_ptr(), 2, out.as_mut_ptr(), 9), -1);
+            assert_eq!(oktin_q4_ngram(ptr::null(), 2, out.as_mut_ptr(), 8), -1);
+            assert_eq!(oktin_q4_ngram(ids.as_ptr(), 2, ptr::null_mut(), 8), -1);
+        }
+    }
+
+    #[test]
+    fn contiguous_gate_up_down_descriptors_match_the_cuda_layout() {
+        let w = [0u64; 6 * 16];
+        let s = [0u8; 6 * 16];
+        let gains = [0.5, 1., 2., 3., 4., 5.];
+        // SAFETY: Host spans match two experts. Device addresses are never read here.
+        let table =
+            unsafe { descriptors(16, 16, 2, w.as_ptr().cast(), s.as_ptr(), gains.as_ptr()) }
+                .unwrap();
+        assert_eq!(table.len(), 2);
+        for (i, m) in table
+            .iter()
+            .flat_map(|e| [&e.gate, &e.up, &e.down])
+            .enumerate()
+        {
+            // SAFETY: Check the fields as consumed by the 64-bit C kernel.
+            let p = std::ptr::from_ref(m).cast::<u8>();
+            unsafe {
+                assert_eq!(
+                    p.cast::<*const u8>().read(),
+                    w.as_ptr().cast::<u8>().add(i * 128)
+                );
+                assert_eq!(p.add(8).cast::<*const u8>().read(), s.as_ptr().add(i * 16));
+                assert_eq!(p.add(16).cast::<f32>().read(), gains[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_metadata_is_rejected_before_upload() {
+        let base = std::ptr::dangling::<u64>().cast::<u8>();
+        let gains = [1.0; 6];
+        let invalid = [1., 1., 1., 1., 1., f32::NAN];
+        // SAFETY: The invalid counts must be rejected before constructing a host slice.
+        for (h, n, w, s, g) in [
+            (17, 2, base, base, gains.as_ptr()),
+            (16, -1, base, base, gains.as_ptr()),
+            (16, 4097, base, base, gains.as_ptr()),
+            (16, 2, base.wrapping_add(1), base, gains.as_ptr()),
+            (16, 2, base, std::ptr::null(), gains.as_ptr()),
+            (16, 2, base, base, std::ptr::null()),
+            (16, 2, base, base, invalid.as_ptr()),
+            (
+                16,
+                2,
+                base,
+                std::ptr::without_provenance(usize::MAX),
+                gains.as_ptr(),
+            ),
+        ] {
+            assert!(unsafe { descriptors(h, 16, n, w, s, g) }.is_none());
+        }
+    }
+}

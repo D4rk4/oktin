@@ -20,3 +20,9 @@ rayon = { version = "1.10", optional = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "qwen4_native"
+crate-type = ["cdylib"]
+required-features = ["cuda"]
+test = true

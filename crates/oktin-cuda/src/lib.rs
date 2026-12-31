@@ -2,6 +2,7 @@ use std::fmt;
 use std::process::Command;
 
 pub mod mini_blas;
+pub mod nvfp4;
 pub mod nvrtc;
 pub mod resident;
 

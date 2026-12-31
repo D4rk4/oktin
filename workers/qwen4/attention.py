@@ -1,0 +1,182 @@
+"""Batch-one Qwen4 attention with persistent GDN and compressed-key caches."""
+import torch
+import torch.nn.functional as F
+
+from weights import project
+
+
+def norm(x, gain, eps):
+    y = x.float()
+    return (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * gain).to(x.dtype)
+
+
+def append_history(history, rows, rewind):
+    padded = torch.cat((history, rows))
+    history.copy_(padded[len(rows):])
+    if rewind is not None:
+        # Keep the pre-update history and all rows in the existing cat buffer.
+        rewind.append(lambda n: history.copy_(padded[n:n + len(history)]))
+    return padded
+
+
+class Conv:
+    def __init__(self, tensor, dilation=1):
+        self.w = tensor.squeeze(1).T.contiguous()
+        self.step = dilation
+        self.history = tensor.new_zeros(((len(self.w) - 1) * dilation, len(tensor)))
+
+    def __call__(self, x, rewind=None):
+        padded = append_history(self.history, x, rewind)
+        windows = padded.unfold(0, len(self.history) + 1, 1)
+        result = (windows[..., ::self.step].float() * self.w.T).sum(-1)
+        return F.silu(result).to(x.dtype)
+
+
+class Delta:
+    def __init__(self, weights, prefix, c, api):
+        self.api = api
+        self.hk, self.hv = c.linear_num_key_heads, c.linear_num_value_heads
+        self.dk, self.dv = c.linear_key_head_dim, c.linear_value_head_dim
+        self.eps = c.rms_norm_eps
+        self.state = torch.zeros(self.hv, self.dv, self.dk, device="cuda", dtype=torch.float32)
+        self.inp = weights.linear(prefix, "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
+        self.proj = weights.linear(prefix, "out_proj")
+        self.conv = Conv(weights.cuda(prefix + "conv1d.weight"))
+        self.rate = -weights.cuda(prefix + "A_log").float().exp()
+        self.bias = weights.cuda(prefix + "dt_bias").float()
+        self.gain = weights.cuda(prefix + "norm.weight")
+        self.gate = {"sigmoid": torch.sigmoid, "silu": F.silu}[c.output_gate_type]
+        v = self.dv * self.hv
+        self.parts = (2 * self.dk * self.hk + v, v, self.hv, self.hv)
+        if self.inp.shape != (sum(self.parts), c.hidden_size) or self.conv.w.size(1) != self.parts[0]:
+            raise ValueError(f"GDN projection shape mismatch in {prefix}")
+
+    def reset(self):
+        self.state.zero_()
+        self.conv.history.zero_()
+
+    def __call__(self, x, *_, rewind=None):
+        n = len(x)
+        raw, z, a, b = project(self.api, x, self.inp).split(self.parts, -1)
+        qkv = self.conv(raw, rewind).contiguous()
+        decay = (self.rate * F.softplus(a.float() + self.bias)).exp().contiguous()
+        beta = b.sigmoid().float().contiguous()
+        out = x.new_empty((n, self.hv, self.dv))
+
+        def advance(count):
+            rc = self.api.oktin_q4_gdn(qkv.data_ptr(), decay.data_ptr(), beta.data_ptr(),
+                                      self.state.data_ptr(), out.data_ptr(), count, self.hk, self.hv,
+                                      self.dk, self.dv, torch.cuda.current_stream().cuda_stream)
+            if rc:
+                raise RuntimeError(f"CUDA GDN launch failed ({rc})")
+
+        advance(n)
+        if rewind is not None:
+            rewind.append(advance)
+        y = norm(out, 1.0, self.eps) * self.gain
+        return project(self.api, (y.flatten(1) * self.gate(z.float())).to(x.dtype), self.proj)
+
+
+def rotary(x, angles):
+    cos, sin = angles
+    a, b, tail = x.split([cos.size(-1), cos.size(-1), x.size(-1) - 2 * cos.size(-1)], -1)
+    return torch.cat((a * cos - b * sin, b * cos + a * sin, tail), -1)
+
+
+class Positions:
+    def __init__(self, c):
+        p = c.rope_parameters
+        width = int(c.head_dim * p.get("partial_rotary_factor", 1.0))
+        if width % 2 or width > min(c.head_dim, c.indexer_head_dim):
+            raise ValueError("invalid rotary width")
+        steps = torch.arange(0, width, 2, device="cuda", dtype=torch.float32) / width
+        self.inv_freq = p["rope_theta"] ** -steps
+        self.ids = torch.arange(c.context + c.indexer_compress_ratio, device="cuda")
+
+    def angles(self, positions):
+        phase = positions.float()[:, None, None] * self.inv_freq
+        return phase.cos().bfloat16(), phase.sin().bfloat16()
+
+
+class Attention:
+    def __init__(self, weights, prefix, c, positions, api):
+        self.api = api
+        self.c, self.positions = c, positions
+        self.h, self.k, self.d = c.num_attention_heads, c.num_key_value_heads, c.head_dim
+        self.r, self.budget = c.indexer_compress_ratio, c.indexer_budget
+        self.i, self.j = c.indexer_n_heads, c.indexer_head_dim
+        self.inp = weights.linear(prefix, "q_proj", "k_proj", "v_proj", "indexer.index_qk_proj")
+        self.proj = weights.linear(prefix, "o_proj")
+        self.parts = (2 * self.h * self.d, self.k * self.d, self.k * self.d, self.i * self.j, self.j)
+        self.gains = [1 + weights.cuda(prefix + key + ".weight").float()
+                      for key in ("q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm")]
+        blocks = (c.context + self.r - 1) // self.r
+        self.keys = self.inp.new_zeros((c.context, self.k, self.d))
+        self.values = torch.zeros_like(self.keys)
+        self.raw = self.inp.new_zeros((blocks * self.r, self.j))
+        self.pool = self.inp.new_zeros((blocks, self.j))
+
+    def reset(self):
+        # All accessible slots are overwritten before reading, even after cancellation.
+        pass
+
+    def _index(self, iq, ik, pos, angles, limit):
+        r, eps = self.r, self.c.rms_norm_eps
+        self.raw.index_copy_(0, pos, ik)
+        offsets = self.positions.ids[:r]
+        # All prefill chunks start at a block boundary. Decode recomputes
+        # only the current block, which stays invisible until it is complete.
+        blocks = pos[::r] // r
+        starts = blocks * r
+        rows = (starts[:, None] + offsets).flatten()
+        means = self.raw.index_select(0, rows).view(-1, r, self.j).float().mean(1).to(ik.dtype)
+        pooled = norm(means, self.gains[3], eps)
+        self.pool.index_copy_(0, blocks, rotary(pooled[:, None], self.positions.angles(starts))[:, 0])
+        if limit <= self.budget:
+            return None
+        q = rotary(norm(iq.view(-1, self.i, self.j), self.gains[2], eps), angles)
+        scores = (q.float() @ self.pool[:limit // r].float().T).relu_().sum(1)
+        complete = (pos + 1) // r
+        scores.masked_fill_(self.positions.ids[:limit // r] >= complete[:, None], -torch.inf)
+        chosen = scores.topk(self.budget // r, sorted=False).indices
+        rows = (chosen[..., None] * r + offsets).flatten(1)
+        # Unfilled top-k slots and the trailing partial block are disjoint.
+        tail = complete[:, None] * r + offsets[:-1]
+        valid = torch.cat((rows < complete[:, None] * r, tail <= pos[:, None]), 1)
+        rows = torch.cat((rows, tail), 1).masked_fill_(~valid, 0)
+        return rows, valid
+
+    def _sparse(self, q, rows, valid):
+        n, width = rows.shape
+        def gather(cache):
+            return cache.index_select(0, rows.flatten()).view(n, width, self.k, self.d).transpose(1, 2)
+        q = q.view(n, self.k, self.h // self.k, self.d)
+        scores = q @ gather(self.keys).transpose(-1, -2)
+        scores = scores.float().mul_(self.d ** -0.5).masked_fill_(~valid[:, None, None], -torch.inf)
+        return (scores.softmax(-1).to(q.dtype) @ gather(self.values)).reshape(n, -1)
+
+    def __call__(self, x, pos, angles, limit, indexed=True, rewind=None):
+        n, eps = len(x), self.c.rms_norm_eps
+        if indexed:
+            qg, k, v, iq, ik = project(self.api, x, self.inp).split(self.parts, -1)
+            selection = self._index(iq, ik, pos, angles, limit)
+        else:
+            if limit > self.budget:
+                raise ValueError("dense request exceeds index budget")
+            parts = self.parts[:3]
+            qg, k, v = project(self.api, x, self.inp[:sum(parts)]).split(parts, -1)
+            selection = None
+        q, gate = qg.view(n, self.h, 2 * self.d).chunk(2, -1)
+        q = rotary(norm(q, self.gains[0], eps), angles)
+        k = rotary(norm(k.view(n, self.k, self.d), self.gains[1], eps), angles)
+        self.keys.index_copy_(0, pos, k)
+        self.values.index_copy_(0, pos, v.view(n, self.k, self.d))
+        if selection is None:
+            mask = self.positions.ids[:limit] <= pos[:, None]
+            y = F.scaled_dot_product_attention(
+                q.transpose(0, 1)[None], self.keys[:limit].transpose(0, 1)[None],
+                self.values[:limit].transpose(0, 1)[None], attn_mask=mask, enable_gqa=True)
+            y = y[0].transpose(0, 1).reshape(n, -1)
+        else:
+            y = self._sparse(q, *selection)
+        return project(self.api, y * gate.reshape(n, -1).sigmoid(), self.proj)

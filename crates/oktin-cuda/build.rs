@@ -190,9 +190,18 @@ fn find_cuda_lib_dir(nvcc: &Path) -> Option<PathBuf> {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=kernels/oktin_kernels.cu");
-    println!("cargo:rerun-if-changed=kernels/mini_blas_gemm.cu");
+    let kernels = [
+        "oktin_kernels",
+        "mini_blas_gemm",
+        "qwen4_gdn",
+        "qwen4_gemv",
+        "qwen4_hc",
+        "nvfp4_moe",
+    ];
     println!("cargo:rerun-if-changed=kernels/fused_ffn.cuh");
+    for name in kernels {
+        println!("cargo:rerun-if-changed=kernels/{name}.cu");
+    }
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_EMBED_PTX");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -266,8 +275,7 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let obj_path = out_dir.join("oktin_kernels.o");
-    let mini_blas_obj_path = out_dir.join("mini_blas_gemm.o");
+    let objects = kernels.map(|name| out_dir.join(format!("{name}.o")));
     let lib_path = if cfg!(target_os = "windows") {
         out_dir.join("oktin_kernels.lib")
     } else {
@@ -282,11 +290,8 @@ fn main() {
         .is_some_and(|cc| cc >= 61);
 
     let supports_compress_mode = nvcc_supports_compress_mode(&nvcc);
-    let sources = [
-        ("kernels/oktin_kernels.cu", &obj_path),
-        ("kernels/mini_blas_gemm.cu", &mini_blas_obj_path),
-    ];
-    for (src, dst) in sources {
+    for (name, dst) in kernels.into_iter().zip(&objects) {
+        let src = format!("kernels/{name}.cu");
         let mut cmd = Command::new(&nvcc);
         cmd.args([
             "-O3",
@@ -326,7 +331,7 @@ fn main() {
             ]);
         }
         let status = cmd
-            .args(["-c", src, "-o"])
+            .args(["-c", &src, "-o"])
             .arg(dst)
             .status()
             .expect("failed to invoke nvcc");
@@ -336,8 +341,7 @@ fn main() {
     let archive_ok = if cfg!(target_os = "windows") {
         Command::new(&nvcc)
             .arg("-lib")
-            .arg(&obj_path)
-            .arg(&mini_blas_obj_path)
+            .args(&objects)
             .arg("-o")
             .arg(&lib_path)
             .status()
@@ -347,8 +351,7 @@ fn main() {
         Command::new("ar")
             .args(["crs"])
             .arg(&lib_path)
-            .arg(&obj_path)
-            .arg(&mini_blas_obj_path)
+            .args(&objects)
             .status()
             .expect("failed to invoke ar")
             .success()

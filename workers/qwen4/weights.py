@@ -1,0 +1,146 @@
+"""Direct loading of sharded ModelOpt Qwen4-MoE checkpoints for oktin-cuda."""
+import ctypes as C
+import json
+import weakref
+from contextlib import ExitStack
+from types import SimpleNamespace
+
+import torch
+from safetensors import safe_open
+
+
+def config(root, context):
+    meta = json.loads((root / "config.json").read_text())
+    text = meta.get("text_config", meta)
+    if text["model_type"] not in ("qwen4_moe_text", "qwen4_moe"):
+        raise ValueError("expected a Qwen4 MoE text config")
+    c = SimpleNamespace(**text)
+    c.output_gate_type = getattr(c, "output_gate_type", None) or c.hidden_act
+    if not 1 <= context <= c.max_position_embeddings:
+        raise ValueError("context outside checkpoint limits")
+    if not 1 <= c.hc_count <= 16 or c.indexer_compress_ratio < 1 or c.indexer_budget < 1:
+        raise ValueError("unsupported hyper-connection or index geometry")
+    if len(c.layer_types) != c.num_hidden_layers or set(c.layer_types) - {
+            "linear_attention", "full_attention", "indexed_attention"}:
+        raise ValueError("unsupported attention layout")
+    if (c.linear_num_value_heads % c.linear_num_key_heads or
+            c.linear_key_head_dim not in (64, 128, 256) or c.linear_value_head_dim % 16 or
+            c.indexer_kv_heads != 1 or c.num_attention_heads % c.num_key_value_heads or
+            c.indexer_budget % c.indexer_compress_ratio or
+            c.hidden_act != "silu" or c.output_gate_type not in ("sigmoid", "silu")):
+        raise ValueError("unsupported Qwen4 attention geometry")
+    if not (1 <= c.num_experts_per_tok <= min(c.num_experts, 32) and 1 <= c.num_experts <= 4096):
+        raise ValueError("unsupported expert counts")
+    for dim in (c.hidden_size, c.moe_intermediate_size):
+        if dim % 16 or not 16 <= dim <= 32768:
+            raise ValueError("invalid NVFP4 dimensions")
+    c.context = context
+    return c
+
+
+def native(lib):
+    api = C.CDLL(str(lib))
+    ptr, integer = C.c_void_p, C.c_int
+    api.oktin_q4_table.argtypes = [integer] * 3 + [ptr] * 3
+    api.oktin_q4_table.restype = ptr
+    api.oktin_q4_drop.argtypes = [ptr]
+    api.oktin_q4_drop.restype = None
+    api.oktin_q4_moe.argtypes = [ptr] * 6 + [integer, integer, ptr]
+    api.oktin_q4_moe.restype = integer
+    api.oktin_q4_gdn.argtypes = [ptr] * 5 + [integer] * 5 + [ptr]
+    api.oktin_q4_gdn.restype = integer
+    hc = [ptr] * 3 + [integer] * 3
+    api.oktin_q4_hc_norm.argtypes = hc + [C.c_float, ptr]
+    api.oktin_q4_hc_mix.argtypes = hc + [ptr]
+    api.oktin_q4_gemv.argtypes = [ptr] * 3 + [integer, integer, ptr]
+    api.thor = torch.cuda.get_device_capability() == (11, 0)
+    return api
+
+
+def project(api, x, weight):
+    """Single-row projections on Thor. Leave GEMM and other GPUs to PyTorch."""
+    rows, width = weight.shape
+    if (not api.thor or width not in (2048, 4096) or x.shape != (1, width)
+            or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16
+            or not x.is_cuda or weight.device != x.device
+            or not x.is_contiguous() or not weight.is_contiguous()
+            or (x.data_ptr() | weight.data_ptr()) % 32):
+        return torch.nn.functional.linear(x, weight)
+    out = x.new_empty((1, rows))
+    rc = api.oktin_q4_gemv(x.data_ptr(), weight.data_ptr(), out.data_ptr(), rows, width,
+                          torch.cuda.current_stream().cuda_stream)
+    if rc:
+        raise RuntimeError(f"CUDA BF16 projection failed ({rc})")
+    return out
+
+
+class Weights(ExitStack):
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self.shards = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
+        self.files = {}
+        self.prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in self.shards else "model."
+
+    def get(self, name):
+        key = self.prefix + name if name != "lm_head.weight" else name
+        shard = self.shards[key]
+        if "/" in shard or not shard.endswith(".safetensors"):
+            raise ValueError("expected a local safetensors shard")
+        if shard not in self.files:
+            self.files[shard] = self.enter_context(safe_open(self.path / shard, framework="pt", device="cpu"))
+        return self.files[shard].get_tensor(key)
+
+    def cuda(self, name):
+        return self.get(name).cuda()
+
+    def linear(self, prefix, *names):
+        parts = [self.get(prefix + n + ".weight") for n in names]
+        if any(t.dtype != torch.bfloat16 or t.ndim != 2 for t in parts):
+            raise ValueError(f"expected BF16 projection at {prefix}{names}")
+        return (torch.cat(parts) if len(parts) > 1 else parts[0]).cuda()
+
+
+class Experts:
+    """One packed table per layer. No BF16 expansion, even during cold load."""
+
+    def __init__(self, weights, prefix, cfg, api):
+        self.api = api
+        n, h, m = cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
+        self.h, self.m = h, m
+        packed = torch.empty((n, 3, h * m // 2), dtype=torch.uint8)
+        scales = torch.empty((n, 3, h * m // 16), dtype=torch.uint8)
+        gains = torch.empty((n, 3), dtype=torch.float32)
+        for i in range(n):
+            for j, projection in enumerate(("gate", "up", "down")):
+                name = f"{prefix}experts.{i}.{projection}_proj.weight"
+                rows, cols = (h, m) if j == 2 else (m, h)
+                w, s, g = (weights.get(name + ext) for ext in ("", "_scale", "_scale_2"))
+                if (w.dtype != torch.uint8 or w.shape != (rows, cols // 2)
+                        or s.dtype != torch.float8_e4m3fn or s.shape != (rows, cols // 16)
+                        or g.dtype != torch.float32 or g.numel() != 1):
+                    raise ValueError(f"invalid ModelOpt NVFP4 projection {name}")
+                packed[i, j].copy_(w.flatten())
+                scales[i, j].copy_(s.view(torch.uint8).flatten())
+                gains[i, j] = g.reshape(())
+        self.weights = packed.cuda()
+        self.scales = scales.cuda()
+        self.table = api.oktin_q4_table(h, m, n, self.weights.data_ptr(), self.scales.data_ptr(), gains.data_ptr())
+        if not self.table:
+            raise RuntimeError(f"failed to upload expert table {prefix}")
+        weakref.finalize(self, api.oktin_q4_drop, self.table)
+
+    def __call__(self, x, ids, probs):
+        n, k = ids.shape
+        if x.shape != (n, self.h) or probs.shape != ids.shape:
+            raise ValueError("expert input shape mismatch")
+        x = x.float().contiguous()
+        ids = ids.int().contiguous()
+        probs = probs.float().contiguous()
+        mid = x.new_empty((n, k, self.m))
+        out = torch.empty_like(x)
+        rc = self.api.oktin_q4_moe(self.table, x.data_ptr(), ids.data_ptr(), probs.data_ptr(),
+                                   mid.data_ptr(), out.data_ptr(), n, k, torch.cuda.current_stream().cuda_stream)
+        if rc:
+            raise RuntimeError(f"CUDA MoE launch failed ({rc})")
+        return out.bfloat16()
