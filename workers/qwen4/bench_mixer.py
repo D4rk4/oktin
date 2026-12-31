@@ -1,0 +1,78 @@
+"""Compare identical tokens in a 4096-row prefill and its 128-row suffix.
+
+Run as an isolated process with CK, Q4_ENCODER_SHA256 and OKTIN_NATIVE set.
+Only the embedding rows and the first attention mixer are needed. The control
+modes change the process-wide PyTorch GEMM settings for this diagnostic only.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from attention import stream_norm
+from bench_long import cases
+from codec import Codec
+from model import Mixer
+from numerics import configure_reductions
+from weights import Weights, config, native
+
+
+def stages(mixer, x):
+    normalized = stream_norm(mixer.api, x, mixer.gain, mixer.eps)
+    down = mixer._project(normalized.flatten(1), mixer.down) / mixer.n
+    low, _ = down.split([mixer.up.size(1), mixer.n], -1)
+    activation = F.silu(low)
+    mixed, _ = mixer(x)
+    return {"norm": normalized, "down": down, "silu": activation, "mix": mixed}
+
+
+def compare(a, b):
+    a = a[-len(b):]
+    return {"different": int((a != b).sum()), "elements": b.numel(),
+            "max_abs": float((a.float() - b.float()).abs().max())}
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("default", "full-reduction", "lt-full-reduction", "strict", "panel"),
+                        default="default")
+    args = parser.parse_args()
+    root = Path(os.environ["CK"])
+    api = native(os.environ["OKTIN_NATIVE"])
+    c = config(root, 262144)
+    codec = Codec(root, os.environ["Q4_ENCODER_SHA256"], c.vocab_size)
+    text = next(text for name, text, _, _ in cases() if name == "deps")
+    ids = codec.chat([{"role": "user", "content": text}], enable_thinking=False)
+    if len(ids) != 131167 or c.hidden_size != 2048 or c.hc_count != 4:
+        raise ValueError("expected the 35B-A3B checkpoint and the fixed long dependency prompt")
+    with Weights(root) as w:
+        mixer = Mixer(w, "layers.0.attn_hyper_connection.", c, api)
+        rows = torch.tensor(ids[126976:131072], dtype=torch.long)
+        x = w.get("embed_tokens.weight").index_select(0, rows).cuda()
+    x = x[:, None].expand(-1, c.hc_count, -1)
+    if args.mode == "lt-full-reduction":
+        torch.backends.cuda.preferred_blas_library("cublaslt")
+    if args.mode == "panel":
+        api.fixed_hc = True
+    elif args.mode == "strict":
+        configure_reductions(torch.backends.cuda, "1")
+    elif args.mode != "default":
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    full, tail = stages(mixer, x), stages(mixer, x[-128:])
+    changes = {key: compare(full[key], tail[key]) for key in full}
+    # Use identical inputs to isolate the up projection from earlier rounding.
+    y = full["silu"]
+    changes["up_same_input"] = compare(mixer._project(y, mixer.up), mixer._project(y[-128:], mixer.up))
+    changes["mix_first_3968"] = compare(full["mix"][:3968], mixer(x[:3968])[0])
+    if args.mode in ("strict", "panel") and any(v["different"] for v in changes.values()):
+        raise AssertionError(changes)
+    print(json.dumps({"mode": args.mode, "torch": torch.__version__,
+                      "gpu": torch.cuda.get_device_name(), "changes": changes}))
+
+
+if __name__ == "__main__":
+    main()

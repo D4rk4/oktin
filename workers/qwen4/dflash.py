@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from attention import norm, rotary
+from screened import int8_scores, pack_head, quantize_rows
 from weights import project
 
 
@@ -88,12 +89,6 @@ class DraftLayer:
         return x + DynamicConv.apply(y, after)
 
 
-def quantize_rows(x):
-    values = x.float()
-    scales = values.abs().amax(1).clamp_min(1e-8) / 127
-    return (values / scales[:, None]).round().clamp_(-127, 127).to(torch.int8).contiguous(), scales
-
-
 class DFlash:
     def __init__(self, path: Path, model):
         c = SimpleNamespace(**json.loads((path / "config.json").read_text()))
@@ -122,20 +117,15 @@ class DFlash:
                         and getattr(c, "use_sliding_window", True)
                         and getattr(c, "layer_types", None) == ["sliding_attention"] * c.num_hidden_layers)
         self.limit = min(model.c.context, maximum if self.indexed else model.c.indexer_budget)
-        # The target and BF16 reranker retain the original head. Quantize one
-        # chunk at a time to avoid materializing a second FP32 vocabulary.
         # On Thor an extra verification position costs about 2.1 ms. The
         # shortlist overestimates acceptance, so cut low-value suffixes early.
         self.cutoff = 0.25 if self.api.thor and h == 2048 and self.k == 16 else 0.15
         self.screen = None
         if (self.api.thor and h == 2048 and vocab >= 64 and vocab % 16 == 0
                 and self.k <= 64 and hasattr(self.api, "oktin_q4_draft_scores")):
-            packed = self.head.new_empty(self.head.shape, dtype=torch.int8)
-            scales = self.head.new_empty(vocab, dtype=torch.float32)
-            for start in range(0, vocab, 4096):
-                part = slice(start, start + 4096)
-                packed[part], scales[part] = quantize_rows(self.head[part])
-            self.screen = packed, scales
+            # Share the INT8 table when the target also screens its vocabulary.
+            target = getattr(model, "screened_head", None)
+            self.screen = target.table if target is not None else pack_head(self.head)
         # A verify block can reject any suffix. Reserve all speculative slots
         # beyond the anchor's visible past, so they cannot overwrite live KV.
         past = min(self.limit, self.window - 1)
@@ -181,13 +171,7 @@ class DFlash:
     def candidates(self, h):
         if self.screen is None:
             return project(self.api, h, self.head).topk(self.k)
-        x, sx = quantize_rows(h)
-        packed, scales = self.screen
-        scores = h.new_empty((len(h), len(packed)))
-        ptrs = (x.data_ptr(), sx.data_ptr(), packed.data_ptr(), scales.data_ptr(), scores.data_ptr())
-        rc = self.api.oktin_q4_draft_scores(*ptrs, len(h), len(packed), torch.cuda.current_stream().cuda_stream)
-        if rc:
-            raise RuntimeError(f"CUDA DFlash2 screening failed ({rc})")
+        scores = int8_scores(self.api, *quantize_rows(h), self.screen)
         # No vocabulary prefix is excluded. Recompute the best 64 scores in BF16.
         ids = scores.topk(64).indices
         rows = self.head.index_select(0, ids.flatten()).view(len(h), 64, -1)

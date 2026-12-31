@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import torch
 from safetensors import safe_open
 
+from numerics import enabled
+
 
 def config(root, context):
     meta = json.loads((root / "config.json").read_text())
@@ -37,6 +39,34 @@ def config(root, context):
             raise ValueError("invalid NVFP4 dimensions")
     c.context = context
     return c
+
+
+def _gather_order():
+    """PyTorch makes no public promise about the order of ties. Probe both CUDA paths."""
+    for n, m in ((33, 513), (128, 32768)):
+        ids = torch.arange(m, device="cuda")
+        high = (ids % (m // 64)) == 3
+        scores = high.float().expand(n, -1).clone()
+        # A stable descending sort also passes an all-equal winner probe.
+        # The gather path must leave this later, higher score in ID order.
+        scores[1:, 3 + m // 64] = 2
+        scores[0].fill_(-torch.inf)
+        scores[0, :7] = 0
+        expected = torch.cat((ids[high], ids[~high]))[:512].expand(n, -1).clone()
+        expected[0] = ids[:512]
+        if not torch.equal(scores.topk(512, sorted=False).indices, expected):
+            return False
+    return True
+
+
+def _optional_kernel(api, flag, symbol, pointers):
+    if not enabled(flag) or not api.bulk:
+        return None
+    fn = getattr(api, symbol, None)
+    if fn is not None:
+        fn.argtypes = [C.c_void_p] * pointers + [C.c_int, C.c_int, C.c_void_p]
+        fn.restype = C.c_int
+    return fn
 
 
 def native(lib):
@@ -73,15 +103,16 @@ def native(lib):
         api.oktin_q4_draft_scores.argtypes = [ptr] * 5 + [integer, integer, ptr]
         api.oktin_q4_draft_scores.restype = integer
     api.thor = torch.cuda.get_device_capability() == (11, 0)
-    mode = os.getenv("OKTIN_Q4_INDEXED_FP32_HEAD", "0")
-    if mode not in ("0", "1"):
-        raise ValueError("OKTIN_Q4_INDEXED_FP32_HEAD must be 0 or 1")
-    api.indexed_fp32_head = mode == "1"
+    api.fixed_hc = enabled("OKTIN_Q4_FIXED_HC") and api.thor
+    api.indexed_fp32_head = enabled("OKTIN_Q4_INDEXED_FP32_HEAD")
     if api.indexed_fp32_head:
         if not api.thor or not hasattr(api, "oktin_q4_logits"):
             raise RuntimeError("indexed FP32 logits require the Thor vocabulary kernel")
         api.oktin_q4_logits.argtypes = api.oktin_q4_gemm.argtypes
         api.oktin_q4_logits.restype = integer
+    if hasattr(api, "oktin_q4_screened"):
+        api.oktin_q4_screened.argtypes = [ptr] * 4 + [integer] * 3 + [ptr]
+        api.oktin_q4_screened.restype = integer
     api.bulk = api.thor and int(os.getenv("OKTIN_PREFILL_CHUNK", "128")) >= 512
     api.prefill = api.bulk and hasattr(api, "oktin_q4_has_prefill") and api.oktin_q4_has_prefill()
     if api.prefill:
@@ -96,9 +127,18 @@ def native(lib):
     if hasattr(api, "oktin_q4_qsa"):
         api.oktin_q4_qsa.argtypes = [ptr] * 8 + [integer, integer, ptr]
         api.oktin_q4_qsa.restype = integer
+    api.fused_qsa = _optional_kernel(api, "OKTIN_Q4_FUSED_QSA", "oktin_q4_qsa_fused", 6)
+    api.verify_qsa = _optional_kernel(api, "OKTIN_Q4_VERIFY_QSA", "oktin_q4_qsa_fused", 6)
+    api.fused_topk = _optional_kernel(api, "OKTIN_Q4_FUSED_TOPK", "oktin_q4_index_topk", 5)
+    if api.fused_topk is not None and not _gather_order():
+        api.fused_topk = None
     mode = os.getenv("OKTIN_CUDA_NVFP4_MOE", "w4a32")
-    if mode not in ("w4a32", "w4a16"):
-        raise ValueError("OKTIN_CUDA_NVFP4_MOE must be w4a32 or w4a16")
+    if mode not in ("w4a32", "w4a16", "w4a4"):
+        raise ValueError("OKTIN_CUDA_NVFP4_MOE must be w4a32, w4a16 or w4a4")
+    api.w4a4 = mode == "w4a4"
+    if api.w4a4 and not api.thor:
+        raise RuntimeError("W4A4 requires Thor and FlashInfer CuTe-DSL")
+    api.w4a4_runner = None
     api.tiled = mode == "w4a16"
     if api.tiled:
         if not (api.thor and hasattr(api, "oktin_q4_has_tcgen05") and api.oktin_q4_has_tcgen05()):
@@ -192,12 +232,18 @@ class Experts:
         n, h, m = cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
         if api.tiled and (h, m, cfg.num_experts_per_tok) != (2048, 512, 8):
             raise ValueError("Thor W4A16 requires hidden=2048, intermediate=512, topk=8")
+        if api.w4a4 and (n, h, m, cfg.num_experts_per_tok) != (256, 2048, 512, 8):
+            raise ValueError("Thor W4A4 requires experts=256, hidden=2048, intermediate=512, topk=8")
         self.h, self.m = h, m
-        self.prefill = (api.prefill and not api.tiled and (h, m) == (2048, 512) and n <= 256)
+        self.prefill = (api.prefill and not api.tiled and not api.w4a4 and (h, m) == (2048, 512) and n <= 256)
         self.extra = 64 * h if api.tiled else 0
-        packed = torch.empty((n, 3, h * m // 2), dtype=torch.uint8)
-        scales = torch.empty((n, 3, h * m // 16), dtype=torch.uint8)
-        gains = torch.empty((n, 3), dtype=torch.float32)
+        if api.w4a4:
+            from w4a4 import W4A4
+            self.w4a4 = W4A4(n, h, m, cfg.num_experts_per_tok)
+        else:
+            packed = torch.empty((n, 3, h * m // 2), dtype=torch.uint8)
+            scales = torch.empty((n, 3, h * m // 16), dtype=torch.uint8)
+            gains = torch.empty((n, 3), dtype=torch.float32)
         for i in range(n):
             for j, projection in enumerate(("gate", "up", "down")):
                 name = f"{prefix}experts.{i}.{projection}_proj.weight"
@@ -208,6 +254,10 @@ class Experts:
                         or g.dtype != torch.float32 or g.numel() != 1):
                     raise ValueError(f"invalid ModelOpt NVFP4 projection {name}")
                 s = s.view(torch.uint8)
+                if api.w4a4:
+                    activation = weights.get(f"{prefix}experts.{i}.{projection}_proj.input_scale")
+                    self.w4a4.load(i, j, w, s, g, activation)
+                    continue
                 if api.tiled:
                     # Write directly to the final packed CPU buffers, one matrix at a time.
                     shape = (rows // 64, cols // 16, 64)
@@ -217,6 +267,14 @@ class Experts:
                     packed[i, j].copy_(w.flatten())
                     scales[i, j].copy_(s.flatten())
                 gains[i, j] = g.reshape(())
+        if api.w4a4:
+            # The worker is single-stream. Share CuTe's graph resources and
+            # pass each layer's packed weights explicitly on every call.
+            self.w4a4.upload(api.w4a4_runner)
+            if api.w4a4_runner is None:
+                self.w4a4.warmup()
+                api.w4a4_runner = self.w4a4.runner
+            return
         self.weights = packed.cuda()
         self.scales = scales.cuda()
         upload = api.oktin_q4_table_tcgen05 if api.tiled else api.oktin_q4_table
@@ -231,6 +289,8 @@ class Experts:
             raise ValueError("expert input shape mismatch")
         ids = ids.int().contiguous()
         probs = probs.float().contiguous()
+        if self.api.w4a4:
+            return self.w4a4(x, ids, probs)
         grouped = self.prefill and k == 8 and 512 <= n <= 4096
         extra = n * k * self.h if grouped else self.extra
         launch = self.api.oktin_q4_prefill if grouped else self.api.oktin_q4_moe

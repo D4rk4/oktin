@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from attention import Attention, Conv, Delta, Positions, append_history, stream_norm
+from projections import fixed_panel
 from weights import Experts, Weights, project
 
 
@@ -30,16 +31,23 @@ class Mixer:
             raise ValueError("invalid hyper-connection output width")
         self.inject = inject
 
+    def _project(self, x, weight):
+        if self.api.fixed_hc and len(x) > 8:
+            return fixed_panel(x, weight)
+        if weight is self.up:
+            return F.linear(x, weight)
+        return project(self.api, x, weight)
+
     def __call__(self, x):
         if x.shape[1:] != (self.n, self.h) or x.dtype != torch.bfloat16:
             raise ValueError("expected BF16 hyper-connection streams")
         streams = stream_norm(self.api, x, self.gain, self.eps)
-        low = project(self.api, streams.flatten(1), self.down) / self.n
+        low = self._project(streams.flatten(1), self.down) / self.n
         scale = None
         if self.inject:
             low, scale = low.split([self.up.size(1), self.n], -1)
             scale = (2 * scale.sigmoid()).unsqueeze(-1)
-        gate = F.linear(F.silu(low), self.up).contiguous()
+        gate = self._project(F.silu(low), self.up).contiguous()
         mixed = x.new_empty((len(x), self.h))
         rc = self.api.oktin_q4_hc_mix(streams.data_ptr(), gate.data_ptr(), mixed.data_ptr(),
                                      len(x), self.n, self.h, torch.cuda.current_stream().cuda_stream)
@@ -163,12 +171,15 @@ class Layer:
 
 class Model:
     def __init__(self, root, c, api):
+        from screened import ScreenedHead
+
         self.api = api
         self.c = c
         self.positions = Positions(c)
         with Weights(root) as w:
             self.embed = w.cuda("embed_tokens.weight")
             self.head = self.embed if c.tie_word_embeddings else w.cuda("lm_head.weight")
+            self.screened_head = ScreenedHead.from_environment(api, self.head)
             self.mixer = Mixer(w, "hyper_connection_mixer.", c, api, inject=False)
             self.layers = []
             for i in range(c.num_hidden_layers):
@@ -203,7 +214,11 @@ class Model:
             capture = aux if layers and i in layers else None
             x = layer(x, ids, pos, angles, limit, indexed, capture, rewind)
         mixed, _ = self.mixer(x if verify else x[-1:])
-        logits = project(self.api, mixed, self.head, fp32=indexed and self.api.indexed_fp32_head)
+        fp32 = indexed and self.api.indexed_fp32_head
+        if layers is not None and self.screened_head is not None:
+            logits = self.screened_head.masked_logits(mixed, fp32=fp32)
+        else:
+            logits = project(self.api, mixed, self.head, fp32=fp32)
         if layers is None:
             return logits.float() if verify else logits.float()[0]
         return logits.argmax(-1), torch.cat(aux, -1) if layers else x

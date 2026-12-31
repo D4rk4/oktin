@@ -52,6 +52,33 @@ The same setting enables two GDN kernels on matching 512–4096 row batches. The
 
 The optional `OKTIN_Q4_INDEXED_FP32_HEAD=1` keeps the target vocabulary scores in FP32 through greedy selection on indexed requests. It requires the updated Thor bridge and a 2048- or 4096-wide projection with at least 65536 rows divisible by 16. Dense requests and the draft keep their existing projections. This is a precision experiment. The [long-code check](LONG_CONTEXT.md) requires 320/400 before rollout.
 
+### Optional sparse prefill fusion
+
+Both switches default to `0`. Enable them separately or together on Thor with the bulk settings above. The worker keeps the existing paths for missing symbols, unsupported PTX, insufficient per-block shared memory and other shapes.
+
+- `OKTIN_Q4_FUSED_QSA=1` keeps QK, softmax and PV in one CUDA block per query and KV head. This requires 32–4096 rows, 16 query heads, two KV heads, width 256 and 2051 selected positions.
+- `OKTIN_Q4_FUSED_TOPK=1` scores four index heads of width 128 and selects 512 complete groups of four tokens when available. It preserves the original padding mask and separate partial tail. The worker uses this path for 2048–4096 queries with 512–65536 candidate groups. It checks the installed CUDA PyTorch top-k tie order on two shapes at startup and disables the path if either probe disagrees.
+
+Check [synthetic results and limits](LONG_CONTEXT.md#fused-sparse-prefill-on-thor) before enabling these experiments. Test the installed PyTorch build because its public API does not guarantee tie ordering. Neither switch changes single-token decode or short speculative verification.
+
+### Thor experiments on the 35B-A3B checkpoint
+
+The controls below are independent. Each defaults to off. Use the SM_110a bridge and bulk settings above for the measured paths. See [measurements and limitations](LONG_CONTEXT.md#thor-experiments-with-4096-token-chunks) before choosing a configuration. The programming gate is 320 passing cases in a single 400-case run.
+
+| Setting | Scope | Arithmetic and requirements |
+| --- | --- | --- |
+| `OKTIN_Q4_FIXED_HC=1` | Hyper-Connection projections above eight rows | Pad the final panel to 128 rows and accumulate both matrix products into FP32. Keep BF16 rounding at the mixer boundaries. Short blocks still use their original reductions. |
+| `OKTIN_Q4_STRICT_GEMM=1` | Worker process | Prefer cuBLASLt. Disable both reduced-precision BF16 reductions and split-K before graph capture. This also changes GEMMs outside the mixer. Requires the tuple setter tested on PyTorch 2.14. |
+| `OKTIN_Q4_SCREENED_HEAD=1` | Speculative target argmax, 1–8 rows | Use the DFlash2 INT8 table to exclude 16-row tiles, then run the ordinary projection for all remaining rows. Full-logit requests bypass screening. |
+| `OKTIN_CUDA_NVFP4_MOE=w4a4` | Routed experts, all widths | Use FlashInfer 0.7.4 and NVIDIA CUTLASS DSL 4.8.0 with a writable JIT cache. Replaces W4A32. Changes activation precision. |
+| `OKTIN_Q4_CHUNK_GDN=1` | 512–4096 prefill rows | Use a Triton WY solve with 32-token chunks and FP32 state. Requires a writable Triton cache. Rewind and decode use the native recurrence. |
+| `OKTIN_Q4_FP8_OUT=1` | GDN and sparse-attention output projections | Quantize input and weight to E4M3 for aligned bulk calls outside graph capture. Fall back to BF16 if a sampled row exceeds 5% relative L2 error. |
+| `OKTIN_Q4_VERIFY_QSA=1` | Indexed attention, 1–8 rows | Fuse gather, QK, softmax and PV with BF16 QK rounding before scaling. The anchor uses the same kernel at every verification width. |
+
+The W4A4 implementation requires 256 experts, hidden width 2048, intermediate width 512 and eight selected experts. Each projection must supply positive finite FP32 scalar `input_scale` and `weight_scale_2`. Gate and up weights must share their second scale within each expert. The loader interleaves up/gate groups in 64-row tiles, swizzles the scale blocks and shares a single CuTe-DSL runner across the 40 layers. The first layer warms all eight capture widths. The two-stage final reduction avoids unordered floating-point atomics. An unavailable W4A4 backend or incompatible checkpoint fails startup.
+
+Screening keeps tiles whose conservative score estimate could win for any query in the block. Each tile stores maximum weight and residual norms. For a query norm X and an INT8 residual norm E, with analogous weight norms W and R, the dot-product error is bounded by E·W + (X + E)·R before rounding. Re-evaluating the INT8 winner in FP32 gives a lower bound with a numerical margin. The implementation uses additional rounding margins, retains ties and rechecks uncertain tiles. These margins require validation on new hardware. The 248320-row checkpoint needs 124160 bytes of bounds in addition to the shared packed table. Without a packed draft table the INT8 copy costs another 485 MiB plus row scales.
+
 ## Routed expert precision
 
 With the default 128-token chunks, `OKTIN_CUDA_NVFP4_MOE=w4a32` uses the FP32 arithmetic of the original packed kernel. With hidden size 2048, expert width 512 and top-k 8, verification blocks of 2–8 tokens now group routes on the GPU. Pairs of routes for the same expert share the packed gate and up loads. The down projection retains the original slot order and reduction tree. With 32 or more prefill tokens and at most 256 experts, the same geometry now pairs routes in chunks of up to 128 tokens. On an SM_110a build the row-major path can instead group 16 or 32 routes for 512–4096 prefill tokens. The gate and up projections read aligned contiguous BF16 inputs directly. FP32 inputs and the down projection still split each activation into a BF16 value and a BF16 residual. Products accumulate in FP32 and routed results reduce in slot order. The extra down-projection scratch costs 256 MiB at 4096 tokens. Other shapes retain the original path.
@@ -185,8 +212,19 @@ nvcc -O3 -std=c++17 --use_fast_math -gencode=arch=compute_110a,code=sm_110a \
 python3 tests/qwen4_gdn.py --lib ./libqwen4_gdn.so
 python3 tests/qwen4_hc.py --lib ./libqwen4_hc.so --bench
 python3 tests/qwen4_gemv.py --lib ./libqwen4_gemv.so --bench --checkpoint "$CK"
+nvcc -O3 -std=c++17 --use_fast_math -arch=sm_110a -Xcompiler -fPIC --shared \
+    kernels/qwen4_qsa.cu kernels/qwen4_index.cu -o libqwen4_qsa.so
+python3 tests/qwen4_qsa.py --lib ./libqwen4_qsa.so --bench --large
+python3 tests/qwen4_qsa.py --worker --lib ../../target/release/examples/libqwen4_native.so
 cd ../../workers/qwen4
 python3 -m unittest -q test_server test_speculative test_prefix test_bench_cases
+# For the additional Thor checks set CK, Q4_ENCODER_SHA256 and OKTIN_NATIVE.
+# Set OKTIN_DFLASH2_DIR to the draft checkpoint for the shared-head test.
+python3 -m unittest -v test_numerics test_projections test_w4a4 test_screened
+python3 bench_mixer.py --mode strict
+python3 bench_mixer.py --mode panel
+python3 test_chunk_delta.py --checkpoint --bench
+python3 test_w4a4.py --gpu --bench
 python3 test_layers.py  # add --bench for convolution and gate timings on Thor
 python3 test_drafts.py
 ```

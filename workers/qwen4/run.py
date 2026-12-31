@@ -9,6 +9,7 @@ from model import Model
 from server import serve
 from prefill import PrefixCache, prefill
 from speculative import Greedy, dense_limit, indexed_limit, load_draft
+from numerics import configure_reductions
 from weights import config, native
 
 
@@ -120,6 +121,7 @@ def main():
         raise ValueError("model names must be distinct and nonempty")
     c = config(root, int(os.getenv("OKTIN_CONTEXT", "32768")))
     codec = Codec(root, os.environ["Q4_ENCODER_SHA256"], c.vocab_size)
+    configure_reductions(torch.backends.cuda, os.getenv("OKTIN_Q4_STRICT_GEMM", "0"))
     api = native(os.getenv("OKTIN_NATIVE", "/opt/oktin/libqwen4_native.so"))
     torch.set_num_threads(2)
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):

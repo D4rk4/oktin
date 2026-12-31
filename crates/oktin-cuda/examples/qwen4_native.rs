@@ -193,6 +193,16 @@ unsafe extern "C" {
         hidden: i32,
         stream: *mut c_void,
     ) -> i32;
+    fn oktin_qwen4_screened(
+        x: *const c_void,
+        weights: *const c_void,
+        active: *const u8,
+        out: *mut c_void,
+        tokens: i32,
+        rows: i32,
+        fp32: i32,
+        stream: *mut c_void,
+    ) -> i32;
     fn oktin_qwen4_gemm_packed(
         x: *const c_void,
         weights: *const c_void,
@@ -251,6 +261,27 @@ unsafe extern "C" {
         scores: *mut f32,
         n: i32,
         m: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_qwen4_index_topk(
+        q: *const c_void,
+        pool: *const c_void,
+        complete: *const i64,
+        scratch: *mut c_void,
+        out: *mut i64,
+        n: i32,
+        m: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_qwen4_qsa_fused(
+        q: *const c_void,
+        keys: *const c_void,
+        values: *const c_void,
+        rows: *const i64,
+        valid: *const u8,
+        out: *mut c_void,
+        n: i32,
+        context: i32,
         stream: *mut c_void,
     ) -> i32;
     fn oktin_qwen4_qsa(
@@ -411,6 +442,27 @@ pub unsafe extern "C" fn oktin_q4_logits(
     unsafe { oktin_qwen4_logits(x, weights, out, tokens, rows, hidden, stream) }
 }
 
+/// Project the target rows selected for greedy decoding, filling others with -inf.
+///
+/// # Safety
+/// Supply BF16 x[tokens, 2048] and weights[rows, 2048], one device byte per
+/// 16-row tile and disjoint out[tokens, rows] (BF16 for fp32=0, FP32 for 1).
+/// Keep all buffers live until the stream completes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_screened(
+    x: *const c_void,
+    weights: *const c_void,
+    active: *const u8,
+    out: *mut c_void,
+    tokens: i32,
+    rows: i32,
+    fp32: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The FFI caller guarantees disjoint device buffers and stream lifetime.
+    unsafe { oktin_qwen4_screened(x, weights, active, out, tokens, rows, fp32, stream) }
+}
+
 /// Project a short block using interleaved BF16 attention weights.
 ///
 /// # Safety
@@ -430,7 +482,7 @@ pub unsafe extern "C" fn oktin_q4_gemm_packed(
     unsafe { oktin_qwen4_gemm_packed(x, weights, out, tokens, rows, hidden, stream) }
 }
 
-/// Score draft candidates using symmetric INT8 rows. The target stays BF16.
+/// Estimate vocabulary scores using symmetric INT8 rows.
 ///
 /// # Safety
 /// Supply separate contiguous device buffers for x [tokens, 2048], weights
@@ -622,6 +674,50 @@ pub unsafe extern "C" fn oktin_q4_index(
 ) -> i32 {
     // SAFETY: Device shapes, storage and stream lifetime are the caller's contract.
     unsafe { oktin_qwen4_index(q, pool, scores, n, m, stream) }
+}
+
+/// Select exactly 512 compressed groups per query, with the causal mask.
+///
+/// # Safety
+/// Supply contiguous BF16 q[n,4,128] and pool[m,128], i64 complete[n] and
+/// output[n,512]. Scratch may be null for m <= 4096. Otherwise supply
+/// n * ceil(m/4096) * 512 aligned 8-byte pairs. Keep disjoint device buffers
+/// live on the same device until stream completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_index_topk(
+    q: *const c_void,
+    pool: *const c_void,
+    complete: *const i64,
+    scratch: *mut c_void,
+    out: *mut i64,
+    n: i32,
+    m: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller owns all device spans through the final merge.
+    unsafe { oktin_qwen4_index_topk(q, pool, complete, scratch, out, n, m, stream) }
+}
+
+/// Compute QK, softmax and PV without global score or probability buffers.
+///
+/// # Safety
+/// Supply contiguous BF16 q/output[n,16,256], K/V[context,2,256],
+/// i64 rows[n,2051] and u8 valid[n,2051]. Keep disjoint device buffers
+/// live on the same device until stream completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_qsa_fused(
+    q: *const c_void,
+    keys: *const c_void,
+    values: *const c_void,
+    rows: *const i64,
+    valid: *const u8,
+    out: *mut c_void,
+    n: i32,
+    context: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller guarantees device storage, extents and stream lifetime.
+    unsafe { oktin_qwen4_qsa_fused(q, keys, values, rows, valid, out, n, context, stream) }
 }
 
 /// Compute indexed Qwen4 attention using the caller's selected rows.

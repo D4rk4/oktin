@@ -33,6 +33,45 @@ template <int Stride>
 __device__ __forceinline__ int slot(int row, int chunk) {
     return Stride * row + (chunk ^ (row & 7));
 }
+
+__device__ __forceinline__ void key_product(const uint4 *qbuf, const uint4 *kbuf,
+                                            float *scores, unsigned mask, int base, bool verify = false) {
+    const int lane = threadIdx.x % 32;
+    // K[16,256] @ Q[8,256]^T. Eight heads fill all eight MMA columns.
+    float4 c = {};
+#pragma unroll
+    for (int tile = 0; tile < chunks; tile += 2) {
+        const int col = tile + lane / 16;
+        const unsigned ka = __cvta_generic_to_shared(kbuf + slot<chunks>(lane % 16, col));
+        const unsigned qa = __cvta_generic_to_shared(qbuf + slot<chunks>(lane % 8, tile + (lane / 8) % 2));
+        uint4 a;
+        uint2 b;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w) : "r"(ka) : "memory");
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                     : "=r"(b.x), "=r"(b.y) : "r"(qa) : "memory");
+        accumulate(c, a, b);
+    }
+    // Short verification uses BF16 matmul output before FP32 scaling.
+    if (verify) {
+        c.x = __bfloat162float(__float2bfloat16_rn(c.x));
+        c.y = __bfloat162float(__float2bfloat16_rn(c.y));
+        c.z = __bfloat162float(__float2bfloat16_rn(c.z));
+        c.w = __bfloat162float(__float2bfloat16_rn(c.w));
+    }
+    const int head = 2 * (lane % 4), index = base + lane / 4;
+    scores += head * width;
+    if (index < width) {
+        const bool ok = mask & (1u << (lane / 4));
+        scores[index] = ok ? c.x * 0.0625f : -CUDART_INF_F;
+        scores[width + index] = ok ? c.y * 0.0625f : -CUDART_INF_F;
+    }
+    if (index + 8 < width) {
+        const bool ok = mask & (1u << (lane / 4 + 8));
+        scores[index + 8] = ok ? c.z * 0.0625f : -CUDART_INF_F;
+        scores[width + index + 8] = ok ? c.w * 0.0625f : -CUDART_INF_F;
+    }
+}
 #endif
 
 constexpr int qk_warps = 4;
@@ -72,33 +111,7 @@ __global__ void qk(const uint4 *__restrict__ q, const uint4 *__restrict__ keys,
     __syncthreads();
     if (base >= width) return;
 
-    // K[16,256] @ Q[8,256]^T. Eight heads fill all eight MMA columns.
-    float4 c = {};
-#pragma unroll
-    for (int tile = 0; tile < chunks; tile += 2) {
-        const int col = tile + lane / 16;
-        const unsigned ka = __cvta_generic_to_shared(kbuf[warp] + slot<chunks>(lane % 16, col));
-        const unsigned qa = __cvta_generic_to_shared(qbuf + slot<chunks>(lane % 8, tile + (lane / 8) % 2));
-        uint4 a;
-        uint2 b;
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w) : "r"(ka) : "memory");
-        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
-                     : "=r"(b.x), "=r"(b.y) : "r"(qa) : "memory");
-        accumulate(c, a, b);
-    }
-    const int head = 2 * (lane % 4), index = base + lane / 4;
-    scores += (batch * heads + head) * width;
-    if (index < width) {
-        const bool ok = mask & (1u << (lane / 4));
-        scores[index] = ok ? c.x * 0.0625f : -CUDART_INF_F;
-        scores[width + index] = ok ? c.y * 0.0625f : -CUDART_INF_F;
-    }
-    if (index + 8 < width) {
-        const bool ok = mask & (1u << (lane / 4 + 8));
-        scores[index + 8] = ok ? c.z * 0.0625f : -CUDART_INF_F;
-        scores[width + index + 8] = ok ? c.w * 0.0625f : -CUDART_INF_F;
-    }
+    key_product(qbuf, kbuf[warp], scores + batch * heads * width, mask, base);
 #endif
 }
 
@@ -126,16 +139,15 @@ __device__ __forceinline__ float reduce(float x, float *scratch) {
 
 // One block per query head. Keep 8 scores per lane and the three possible
 // tail scores in registers. Two scratch regions avoid a cross-warp race.
-__global__ void softmax(const float *__restrict__ scores, __nv_bfloat16 *__restrict__ prob) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ float scratch[2][softmax_warps];
+__device__ __forceinline__ void normalize(const float *scores, __nv_bfloat16 *prob,
+                                          float scratch[2][softmax_warps]) {
     constexpr int per_lane = (width + softmax_threads - 1) / softmax_threads;
-    const int start = blockIdx.x * width;
     float x[per_lane], maximum = -CUDART_INF_F;
 #pragma unroll
     for (int i = 0; i < per_lane; ++i) {
         const int col = i * softmax_threads + threadIdx.x;
-        x[i] = col < width ? scores[start + col] : -CUDART_INF_F;
+        x[i] = col < width ? scores[col] : -CUDART_INF_F;
         maximum = fmaxf(maximum, x[i]);
     }
     maximum = reduce<true>(maximum, scratch[0]);
@@ -151,8 +163,16 @@ __global__ void softmax(const float *__restrict__ scores, __nv_bfloat16 *__restr
 #pragma unroll
     for (int i = 0; i < per_lane; ++i) {
         const int col = i * softmax_threads + threadIdx.x;
-        if (col < width) prob[start + col] = __float2bfloat16_rn(x[i] * inv);
+        if (col < width) prob[col] = __float2bfloat16_rn(x[i] * inv);
     }
+}
+#endif
+
+__global__ void softmax(const float *__restrict__ scores, __nv_bfloat16 *__restrict__ prob) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ float scratch[2][softmax_warps];
+    const int start = blockIdx.x * width;
+    normalize(scores + start, prob + start, scratch);
 #endif
 }
 
@@ -162,6 +182,7 @@ constexpr int pv_stride = pv_cols / 8;
 constexpr int tiles = (width + 15) / 16;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <int Parts>
 __device__ __forceinline__ void value_tile(uint4 *smem, const uint4 *values,
                                            const int64_t *rows, const uint8_t *valid,
                                            int kv, int context, int tile) {
@@ -171,8 +192,12 @@ __device__ __forceinline__ void value_tile(uint4 *smem, const uint4 *values,
         const uint64_t index = i < width && valid[i] ? uint64_t(rows[i]) : uint64_t(context);
         const bool ok = index < uint64_t(context);
         const int token = ok ? int(index) : 0;
-        stage(smem + slot<pv_stride>(row, col), values + (2 * token + kv) * chunks + col,
-              ok ? 16 : 0);
+#pragma unroll
+        for (int part = 0; part < Parts; ++part) {
+            const int c = part * pv_stride + col;
+            stage(smem + slot<Parts * pv_stride>(row, c), values + (2 * token + kv) * chunks + c,
+                  ok ? 16 : 0);
+        }
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -183,6 +208,50 @@ __device__ __forceinline__ unsigned pair(const uint16_t *p, int i) {
     const unsigned hi = i + 1 < width ? p[i + 1] : 0;
     return lo | (hi << 16);
 }
+
+template <int Parts>
+__device__ __forceinline__ void value_product(
+        const uint16_t *prob, const uint4 *values, const int64_t *rows,
+        const uint8_t *valid, __nv_bfloat16 *output, int kv, int context,
+        uint4 vbuf[4][16 * pv_stride * Parts]) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int group = lane / 4, p = lane % 4;
+    const int row = (lane / 16) * 8 + lane % 8, col = 2 * warp + (lane / 8) % 2;
+    prob += group * width;
+    value_tile<Parts>(vbuf[0], values, rows, valid, kv, context, 0);
+    value_tile<Parts>(vbuf[1], values, rows, valid, kv, context, 1);
+
+    // V^T[128*Parts,16] @ P^T[16,8]. Eight warps cover disjoint dimensions.
+    // The fourth slot keeps a tile live until every warp has passed the
+    // *next* rendezvous, avoiding a second barrier after each ldmatrix.
+    float4 c[Parts] = {};
+#pragma unroll 4
+    for (int t = 0; t < tiles; ++t) {
+        value_tile<Parts>(vbuf[(t + 2) % 4], values, rows, valid, kv, context, t + 2);
+        const int i = 16 * t + 2 * p;
+        const uint2 b = make_uint2(pair(prob, i), pair(prob, i + 8));
+        asm volatile("cp.async.wait_group 2;" ::: "memory");
+        __syncthreads();
+#pragma unroll
+        for (int part = 0; part < Parts; ++part) {
+            const int index = slot<Parts * pv_stride>(row, col + part * pv_stride);
+            const unsigned va = __cvta_generic_to_shared(vbuf[t % 4] + index);
+            uint4 a;
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w) : "r"(va) : "memory");
+            accumulate(c[part], a, b);
+        }
+    }
+#pragma unroll
+    for (int part = 0; part < Parts; ++part) {
+        const int dim = part * pv_cols + warp * 16 + group;
+        auto *dst = output + 2 * p * 256 + dim;
+        dst[0] = __float2bfloat16_rn(c[part].x);
+        dst[256] = __float2bfloat16_rn(c[part].y);
+        dst[8] = __float2bfloat16_rn(c[part].z);
+        dst[264] = __float2bfloat16_rn(c[part].w);
+    }
+}
 #endif
 
 __global__ void pv(const uint16_t *__restrict__ prob, const uint4 *__restrict__ values,
@@ -191,39 +260,72 @@ __global__ void pv(const uint16_t *__restrict__ prob, const uint4 *__restrict__ 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ uint4 vbuf[4][16 * pv_stride];
     const int batch = blockIdx.y, kv = batch % 2;
+    const int offset = (batch / 2) * width;
+    value_product<1>(prob + batch * heads * width, values + blockIdx.x * pv_stride,
+                     rows + offset, valid + offset,
+                     output + batch * heads * 256 + blockIdx.x * pv_cols, kv, context, vbuf);
+#endif
+}
+
+// Tri Dao et al., FlashAttention (https://arxiv.org/abs/2205.14135).
+// A full sparse row fits on Thor. As in FlashAttention, no QK or P matrix
+// leaves the CTA. Using the complete row instead of online rescaling preserves
+// both the reference softmax reduction tree and BF16 rounding before PV.
+// Four QK warps keep two CTAs resident on Thor. All eight participate in
+// normalization and PV, where concurrent blocks help hide gather latency.
+constexpr int k_vectors = qk_warps * 16 * chunks;
+constexpr int qk_vectors = k_vectors + heads * chunks;
+constexpr int fused_bytes = qk_vectors * sizeof(uint4) + heads * width * sizeof(float);
+static_assert(softmax_warps == heads && softmax_warps == pv_warps);
+static_assert(qk_vectors * sizeof(uint4) >= heads * width * sizeof(__nv_bfloat16));
+static_assert(heads * width * sizeof(float) >= 4 * 16 * chunks * sizeof(uint4));
+
+__global__ void fused(const uint4 *__restrict__ q, const uint4 *__restrict__ keys,
+                      const uint4 *__restrict__ values, const int64_t *__restrict__ rows,
+                      const uint8_t *__restrict__ valid, __nv_bfloat16 *__restrict__ output,
+                      int context) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ uint4 arena[];
+    __shared__ float scratch[2][softmax_warps];
+    const int batch = blockIdx.x, kv = batch % 2;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int group = lane / 4, p = lane % 4;
-    const int row = (lane / 16) * 8 + lane % 8, col = 2 * warp + (lane / 8) % 2;
     rows += (batch / 2) * width;
     valid += (batch / 2) * width;
-    prob += (batch * heads + group) * width;
-    values += blockIdx.x * pv_stride;
-    value_tile(vbuf[0], values, rows, valid, kv, context, 0);
-    value_tile(vbuf[1], values, rows, valid, kv, context, 1);
+    uint4 *kbuf = arena + (warp % qk_warps) * 16 * chunks;
+    uint4 *qbuf = arena + k_vectors;
+    float *scores = reinterpret_cast<float *>(arena + qk_vectors);
+    stage(qbuf + slot<chunks>(warp, lane), q + (batch * heads + warp) * chunks + lane);
+    asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
 
-    // V^T[128,16] @ P^T[16,8]. Eight warps cover disjoint dimensions.
-    // The fourth slot keeps a tile live until every warp has passed the
-    // *next* rendezvous, avoiding a second barrier after each ldmatrix.
-    float4 c = {};
-#pragma unroll 4
-    for (int t = 0; t < tiles; ++t) {
-        value_tile(vbuf[(t + 2) % 4], values, rows, valid, kv, context, t + 2);
-        const int i = 16 * t + 2 * p;
-        const uint2 b = make_uint2(pair(prob, i), pair(prob, i + 8));
-        asm volatile("cp.async.wait_group 2;" ::: "memory");
-        __syncthreads();
-        const unsigned va = __cvta_generic_to_shared(vbuf[t % 4] + slot<pv_stride>(row, col));
-        uint4 a;
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w) : "r"(va) : "memory");
-        accumulate(c, a, b);
+    // Each warp streams its own K tiles, sharing Q with all other warps.
+    for (int base = warp * 16; warp < qk_warps && base < width; base += qk_warps * 16) {
+        const int i = base + lane;
+        const bool present = lane < 16 && i < width && valid[i];
+        const uint64_t selected = present ? uint64_t(rows[i]) : uint64_t(context);
+        const bool active = selected < uint64_t(context);
+        const unsigned mask = __ballot_sync(0xffffffff, active);
+        const int row = active ? int(selected) : 0;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int token = __shfl_sync(0xffffffff, row, r);
+            stage(kbuf + slot<chunks>(r, lane), keys + (2 * token + kv) * chunks + lane);
+        }
+        asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
+        __syncwarp();
+        key_product(qbuf, kbuf, scores, mask, base, gridDim.x <= 16);
+        __syncwarp();
     }
-    const int dim = blockIdx.x * pv_cols + warp * 16 + group;
-    output += (batch * heads + 2 * p) * 256 + dim;
-    output[0] = __float2bfloat16_rn(c.x);
-    output[256] = __float2bfloat16_rn(c.y);
-    output[8] = __float2bfloat16_rn(c.z);
-    output[264] = __float2bfloat16_rn(c.w);
+    // Reuse the K/Q tiles for probabilities, then the score area for V.
+    __syncthreads();
+    auto *prob = reinterpret_cast<__nv_bfloat16 *>(arena);
+#pragma unroll 1
+    for (int h = 0; h < heads; ++h)
+        normalize(scores + h * width, prob + h * width, scratch);
+    __syncthreads();
+    auto *vbuf = reinterpret_cast<uint4 (*)[16 * chunks]>(arena + qk_vectors);
+    value_product<2>(reinterpret_cast<const uint16_t *>(prob), values, rows, valid,
+                     output + batch * heads * 256, kv, context, vbuf);
 #endif
 }
 }  // namespace oktin_qsa
@@ -261,5 +363,37 @@ extern "C" int oktin_qwen4_qsa(const void *q, const void *keys, const void *valu
     oktin_qsa::pv<<<pv_grid, 32 * oktin_qsa::pv_warps, 0, stream>>>(
         static_cast<const uint16_t *>(prob), static_cast<const uint4 *>(values), rows, valid,
         static_cast<__nv_bfloat16 *>(out), context);
+    return cudaGetLastError();
+}
+
+// Same layout as oktin_qwen4_qsa, without either global scratch tensor.
+extern "C" int oktin_qwen4_qsa_fused(const void *q, const void *keys, const void *values,
+                                     const int64_t *rows, const uint8_t *valid, void *out,
+                                     int n, int context, cudaStream_t stream) {
+    if (!q || !keys || !values || !rows || !valid || !out ||
+        n < 1 || (n > 8 && n < 32) || n > 4096 ||
+        context < 1 || context > 1048576 ||
+        ((uintptr_t(q) | uintptr_t(keys) | uintptr_t(values)) & 15) ||
+        (uintptr_t(rows) & 7) || (uintptr_t(out) & 1))
+        return cudaErrorInvalidValue;
+
+    using namespace oktin_qsa;
+    cudaFuncAttributes attr{};
+    cudaError_t rc = cudaFuncGetAttributes(&attr, fused);
+    if (rc != cudaSuccess) return rc;
+    if (attr.ptxVersion < 80) return cudaErrorNotSupported;
+    if (attr.maxDynamicSharedSizeBytes < fused_bytes) {
+        int device, limit;
+        if ((rc = cudaGetDevice(&device)) != cudaSuccess) return rc;
+        rc = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+        if (rc != cudaSuccess) return rc;
+        if (limit < fused_bytes + int(attr.sharedSizeBytes)) return cudaErrorNotSupported;
+        rc = cudaFuncSetAttribute(fused, cudaFuncAttributeMaxDynamicSharedMemorySize, fused_bytes);
+        if (rc != cudaSuccess) return rc;
+    }
+    fused<<<2 * n, softmax_threads, fused_bytes, stream>>>(
+        static_cast<const uint4 *>(q), static_cast<const uint4 *>(keys),
+        static_cast<const uint4 *>(values), rows, valid, static_cast<__nv_bfloat16 *>(out),
+        context);
     return cudaGetLastError();
 }

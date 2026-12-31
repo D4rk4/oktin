@@ -1,6 +1,7 @@
 // BF16 projections for single-token decode and short speculative blocks.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <stdint.h>
 
 namespace {
@@ -108,11 +109,21 @@ __global__ void hc_down(const uint32_t *__restrict__ x, const uint32_t *__restri
 
 // Compute W @ X.T in tiles of 16 rows and up to 8 tokens. Warps split K.
 // Unused MMA columns read token zero and are discarded at the store.
-template <int Warps, bool Packed = false, typename Output = __nv_bfloat16>
+template <int Warps, bool Packed = false, typename Output = __nv_bfloat16, bool Screened = false>
 __global__ void gemm(const uint4 *__restrict__ x, const uint4 *__restrict__ w,
-                     Output *__restrict__ out, int tokens, int rows, int hidden) {
+                     Output *__restrict__ out, int tokens, int rows, int hidden,
+                     const uint8_t *__restrict__ active) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int lane = threadIdx.x, warp = threadIdx.y;
+    if constexpr (Screened) {
+        // Uniform decision before any vocabulary weights are read. A retained
+        // tile uses the very same MMA layout and reduction order as the full head.
+        if (!active[blockIdx.x]) {
+            if (warp < tokens && lane < 16)
+                out[size_t(warp) * rows + blockIdx.x * 16 + lane] = Output(-CUDART_INF_F);
+            return;
+        }
+    }
     const int group = lane / 4, row = blockIdx.x * 16 + group;
     const int stride = hidden / 8;  // uint4 units
     const uint4 *weights = w + size_t(row) * stride;
@@ -161,7 +172,8 @@ __global__ void gemm(const uint4 *__restrict__ x, const uint4 *__restrict__ w,
 #endif
 }
 
-// Screen the full vocabulary for DFlash2 only. Each 16-byte load supplies
+// Screen the full vocabulary for DFlash2 and the optional target argmax.
+// Each 16-byte load supplies
 // two m16n8k32 tiles. INT32 is exact for 2048 signed INT8 products. The
 // shortlist is rescored with the original BF16 head before selection.
 constexpr int draft_warps = 8;
@@ -213,17 +225,17 @@ __global__ void draft_scores(const uint4 *__restrict__ x, const float *__restric
 #endif
 }
 
-template <int Warps, bool Packed = false, typename Output = __nv_bfloat16>
+template <int Warps, bool Packed = false, typename Output = __nv_bfloat16, bool Screened = false>
 int launch_gemm(const void *x, const void *w, void *out, int tokens,
-                int rows, int hidden, cudaStream_t stream) {
+                int rows, int hidden, cudaStream_t stream, const uint8_t *active = nullptr) {
     // Check the compiled target too: old PTX can be JIT-compiled on a newer GPU.
     cudaFuncAttributes attr{};
-    cudaError_t err = cudaFuncGetAttributes(&attr, gemm<Warps, Packed, Output>);
+    cudaError_t err = cudaFuncGetAttributes(&attr, gemm<Warps, Packed, Output, Screened>);
     if (err != cudaSuccess) return int(err);
     if (attr.binaryVersion < 80 || attr.ptxVersion < 80) return int(cudaErrorNotSupported);
-    gemm<Warps, Packed, Output><<<rows / 16, dim3(32, Warps), 0, stream>>>(
+    gemm<Warps, Packed, Output, Screened><<<rows / 16, dim3(32, Warps), 0, stream>>>(
         static_cast<const uint4 *>(x), static_cast<const uint4 *>(w),
-        static_cast<Output *>(out), tokens, rows, hidden);
+        static_cast<Output *>(out), tokens, rows, hidden, active);
     return int(cudaGetLastError());
 }
 } // namespace
@@ -276,6 +288,17 @@ extern "C" int oktin_qwen4_logits(const void *x, const void *w, float *out, int 
         return int(cudaErrorInvalidValue);
     return launch_gemm<16, false, float>(x, w, out, tokens, rows, hidden,
                                         static_cast<cudaStream_t>(stream));
+}
+
+extern "C" int oktin_qwen4_screened(const void *x, const void *w, const uint8_t *active,
+                                    void *out, int tokens, int rows, int fp32, void *stream) {
+    if (!x || !w || !active || !out || (uintptr_t(x) | uintptr_t(w)) % alignof(uint4) ||
+        (fp32 != 0 && fp32 != 1) || uintptr_t(out) % (fp32 ? alignof(float) : 2) ||
+        tokens < 1 || tokens > 8 || rows < 65536 || rows % 16)
+        return int(cudaErrorInvalidValue);
+    auto s = static_cast<cudaStream_t>(stream);
+    if (fp32) return launch_gemm<16, false, float, true>(x, w, out, tokens, rows, 2048, s, active);
+    return launch_gemm<16, false, __nv_bfloat16, true>(x, w, out, tokens, rows, 2048, s, active);
 }
 
 extern "C" int oktin_qwen4_gemm_packed(const void *x, const void *w, void *out, int tokens,

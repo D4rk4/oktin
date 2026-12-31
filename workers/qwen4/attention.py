@@ -2,6 +2,8 @@
 import torch
 import torch.nn.functional as F
 
+from numerics import enabled
+from projections import CheckedFP8, output_projection
 from weights import attention_tiles, project
 
 
@@ -75,11 +77,17 @@ class Delta:
         self.api = api
         self.hk, self.hv = c.linear_num_key_heads, c.linear_num_value_heads
         self.dk, self.dv = c.linear_key_head_dim, c.linear_value_head_dim
+        self.chunk_gdn = None
+        if (enabled("OKTIN_Q4_CHUNK_GDN") and api.bulk
+                and (self.hk, self.hv, self.dk, self.dv) == (16, 32, 128, 128)):
+            from chunk_delta import chunk_gdn
+            self.chunk_gdn = chunk_gdn
         self.eps = c.rms_norm_eps
         self.state = torch.zeros(self.hv, self.dv, self.dk, device="cuda", dtype=torch.float32)
         self.inp = weights.linear(prefix, "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
         self.tiles = attention_tiles(api, self.inp)
         self.proj = weights.linear(prefix, "out_proj")
+        self.fp8_out = CheckedFP8.prepare(api, self.proj)
         self.conv = Conv(weights.cuda(prefix + "conv1d.weight"), api=api)
         self.rate = -weights.cuda(prefix + "A_log").float().exp()
         self.bias = weights.cuda(prefix + "dt_bias").float()
@@ -114,7 +122,9 @@ class Delta:
                 raise RuntimeError(f"CUDA GDN launch failed ({rc})")
 
         replay = getattr(rewind, "replay", None)
-        if replay is not None:
+        if self.chunk_gdn is not None and rewind is None and 512 <= n <= 4096:
+            self.chunk_gdn(qkv, decay, beta, self.state, out)
+        elif replay is not None:
             records = replay.records[self.state.data_ptr()]
             rc = self.api.oktin_q4_gdn_replay(
                 qkv.data_ptr(), decay.data_ptr(), beta.data_ptr(), self.state.data_ptr(),
@@ -126,7 +136,7 @@ class Delta:
             advance(n)
             if rewind is not None:
                 rewind.append(advance)
-        return project(self.api, self._gated(out, z), self.proj)
+        return output_projection(self.api, self._gated(out, z), self.proj, self.fp8_out)
 
     def _gated(self, out, z):
         if (self.norm_gate and 512 <= len(out) <= 4096 and out.dtype == z.dtype == torch.bfloat16
@@ -172,6 +182,7 @@ class Attention:
         self.inp = weights.linear(prefix, "q_proj", "k_proj", "v_proj", "indexer.index_qk_proj")
         self.tiles = attention_tiles(api, self.inp)
         self.proj = weights.linear(prefix, "o_proj")
+        self.fp8_out = CheckedFP8.prepare(api, self.proj)
         self.parts = (2 * self.h * self.d, self.k * self.d, self.k * self.d, self.i * self.j, self.j)
         self.gains = [1 + weights.cuda(prefix + key + ".weight").float()
                       for key in ("q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm")]
@@ -208,15 +219,35 @@ class Attention:
         if limit <= self.budget:
             return None
         q = rotary(self._head_norm(iq.view(-1, self.i, self.j), self.gains[2]), angles)
-        scores = self._scores(q, limit // r)
-        scores.masked_fill_(self.positions.ids[:limit // r] >= complete[:, None], -torch.inf)
-        chosen = scores.topk(self.budget // r, sorted=False).indices
+        chosen = self._select(q, complete, limit // r)
         rows = (chosen[..., None] * r + offsets).flatten(1)
         # Unfilled top-k slots and the trailing partial block are disjoint.
         tail = complete[:, None] * r + offsets[:-1]
         valid = torch.cat((rows < complete[:, None] * r, tail <= pos[:, None]), 1)
         rows = torch.cat((rows, tail), 1).masked_fill_(~valid, 0)
         return rows, valid
+
+    def _select(self, q, complete, count):
+        n = len(q)
+        fn = getattr(self.api, "fused_topk", None)
+        if (fn is not None and 2048 <= n <= 4096 and 512 <= count <= 65536
+                and (self.r, self.budget, self.i, self.j) == (4, 2048, 4, 128)
+                and q.dtype == torch.bfloat16 and q.is_contiguous()
+                and complete.dtype == torch.long and complete.is_contiguous()):
+            keys = self.pool[:count].bfloat16()
+            chosen = complete.new_empty((n, 512))
+            parts = (count + 4095) // 4096
+            scratch = complete.new_empty((n, parts, 512)) if parts > 1 else None
+            rc = fn(q.data_ptr(), keys.data_ptr(), complete.data_ptr(),
+                    scratch.data_ptr() if scratch is not None else None, chosen.data_ptr(),
+                    n, count, torch.cuda.current_stream().cuda_stream)
+            if rc == 0:
+                return chosen
+            if rc != 801:
+                raise RuntimeError(f"CUDA fused QSA index failed ({rc})")
+        scores = self._scores(q, count)
+        scores.masked_fill_(self.positions.ids[:count] >= complete[:, None], -torch.inf)
+        return scores.topk(self.budget // self.r, sorted=False).indices
 
     def _scores(self, q, count):
         pool = self.pool[:count]
@@ -250,22 +281,31 @@ class Attention:
         # selection a second time. Small batches can change the BF16 QK
         # reduction when the strides change, so keep their original layout.
         direct = self.api.thor and n >= 32 and (self.h, self.k, self.d, width) == (16, 2, 256, 2051)
-        if (direct and self.api.bulk and n <= 4096 and len(self.keys) <= 1048576 and hasattr(self.api, "oktin_q4_qsa")
+        verify = getattr(self.api, "verify_qsa", None) if 1 <= n <= 8 else None
+        short = verify is not None and (self.h, self.k, self.d, width) == (16, 2, 256, 2051)
+        if ((short or direct) and self.api.bulk and n <= 4096 and len(self.keys) <= 1048576
+                and hasattr(self.api, "oktin_q4_qsa")
                 and q.dtype == torch.bfloat16 and rows.dtype == torch.long and valid.dtype == torch.bool
                 and q.is_contiguous() and rows.is_contiguous() and valid.is_contiguous()):
-            # Read selected K/V tiles into shared memory. Only the FP32 scores
-            # and BF16 probabilities are materialized for this chunk.
-            scores = q.new_empty((n, self.h, width), dtype=torch.float32)
-            prob = q.new_empty(scores.shape)
             out = torch.empty_like(q)
-            rc = self.api.oktin_q4_qsa(
-                q.data_ptr(), self.keys.data_ptr(), self.values.data_ptr(), rows.data_ptr(),
-                valid.data_ptr(), scores.data_ptr(), prob.data_ptr(), out.data_ptr(),
-                n, len(self.keys), torch.cuda.current_stream().cuda_stream)
-            if rc == 0:
-                return out.view(n, -1)
-            if rc != 801:  # cudaErrorNotSupported on older PTX.
-                raise RuntimeError(f"CUDA QSA prefill failed ({rc})")
+            inputs = (q.data_ptr(), self.keys.data_ptr(), self.values.data_ptr(),
+                      rows.data_ptr(), valid.data_ptr())
+            outputs = (out.data_ptr(), n, len(self.keys), torch.cuda.current_stream().cuda_stream)
+            fused = verify if short else getattr(self.api, "fused_qsa", None)
+            if fused is not None:
+                rc = fused(*inputs, *outputs)
+                if rc == 0:
+                    return out.view(n, -1)
+                if rc != 801:
+                    raise RuntimeError(f"CUDA fused QSA failed ({rc})")
+            if direct:
+                scores = q.new_empty((n, self.h, width), dtype=torch.float32)
+                prob = q.new_empty(scores.shape)
+                rc = self.api.oktin_q4_qsa(*inputs, scores.data_ptr(), prob.data_ptr(), *outputs)
+                if rc == 0:
+                    return out.view(n, -1)
+                if rc != 801:  # cudaErrorNotSupported on older PTX.
+                    raise RuntimeError(f"CUDA QSA prefill failed ({rc})")
         if direct:
             heads = self.positions.ids[:self.k, None]
             indices = (rows[:, None] * self.k + heads).flatten()
@@ -312,4 +352,4 @@ class Attention:
             y = y[0].transpose(0, 1).reshape(n, -1)
         else:
             y = self._sparse(q, *selection)
-        return project(self.api, y * gate.reshape(n, -1).sigmoid(), self.proj)
+        return output_projection(self.api, y * gate.reshape(n, -1).sigmoid(), self.proj, self.fp8_out)
