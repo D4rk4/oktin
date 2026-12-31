@@ -50,6 +50,9 @@ def native(lib):
     api.oktin_q4_moe.restype = integer
     api.oktin_q4_gdn.argtypes = [ptr] * 5 + [integer] * 5 + [ptr]
     api.oktin_q4_gdn.restype = integer
+    if hasattr(api, "oktin_q4_gdn_replay"):
+        api.oktin_q4_gdn_replay.argtypes = [ptr] * 5 + [integer] * 5 + [ptr] * 3
+        api.oktin_q4_gdn_replay.restype = integer
     hc = [ptr] * 3 + [integer] * 3
     api.oktin_q4_hc_norm.argtypes = hc + [C.c_float, ptr]
     api.oktin_q4_hc_mix.argtypes = hc + [ptr]

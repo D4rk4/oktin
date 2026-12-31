@@ -23,8 +23,8 @@ __device__ __forceinline__ float warp_sum(float x) {
 
 // Each warp reuses one normalized Q/K pair across four value rows and keeps
 // its slice of the recurrent state in registers for the entire sequence.
-template <int DK>
-__global__ void recurrent(Gdn p) {
+template <int DK, bool Replay>
+__global__ void recurrent(Gdn p, float *records, const int *control) {
     constexpr int n = DK / 32;
     const int lane = threadIdx.x, head = blockIdx.y;
     const int key_head = head / (p.heads_v / p.heads_k);
@@ -38,6 +38,36 @@ __global__ void recurrent(Gdn p) {
 #pragma unroll
         for (int i = 0; i < n; ++i)
             s[r][i] = state[r * DK + i * 32];
+
+    // CompactGDN (Clark, Wan and Lu, arXiv:2612.43779, §3.1).
+    // We write the always-accepted anchor and defer only the suffix.
+    float *next = nullptr;
+    const size_t stride = p.heads_v + width_k + width_v;
+    if constexpr (Replay) {
+        // A previous verification saved only its anchor state. Finish its
+        // accepted prefix now, using exactly the FP32 operands of the original
+        // FMAs, before consuming this block. Distinct slots avoid inter-CTA
+        // read/write races on keys shared by several value heads.
+        const int slot = control[0] & 1;
+        const int accepted = min(control[1], 8);
+        const float *prev = records + (1 - slot) * 7 * stride;
+        next = records + slot * 7 * stride;
+        for (int t = 1; t < accepted; ++t) {
+            const float *rec = prev + (t - 1) * stride;
+            const float g = rec[head];
+            float key[n];
+#pragma unroll
+            for (int i = 0; i < n; ++i)
+                key[i] = rec[p.heads_v + key_head * DK + i * 32 + lane];
+#pragma unroll
+            for (int r = 0; r < rows; ++r) {
+                const float delta = rec[p.heads_v + width_k + row + r];
+#pragma unroll
+                for (int i = 0; i < n; ++i)
+                    s[r][i] = fmaf(delta, key[i], s[r][i] * g);
+            }
+        }
+    }
 
     for (int t = 0; t < p.tokens; ++t) {
         const auto *x = p.qkv + t * (2 * width_k + width_v);
@@ -60,6 +90,15 @@ __global__ void recurrent(Gdn p) {
             k[i] *= k_scale;
         }
 
+        // One writer per normalized key and value-head decay.
+        if (Replay && t && !blockIdx.x && !threadIdx.y) {
+            if (!lane) next[head] = decay;
+            if (head == key_head * (p.heads_v / p.heads_k)) {
+#pragma unroll
+                for (int i = 0; i < n; ++i)
+                    next[p.heads_v + key_head * DK + i * 32 + lane] = k[i];
+            }
+        }
 #pragma unroll
         for (int r = 0; r < rows; ++r) {
             const float v = __bfloat162float(x[2 * width_k + row + r]);
@@ -77,22 +116,44 @@ __global__ void recurrent(Gdn p) {
                 y = fmaf(s[r][i], q[i], y);
             }
             y = warp_sum(y);
-            if (lane == 0) p.out[t * width_v + row + r] = __float2bfloat16_rn(y);
+            if (lane == 0) {
+                p.out[t * width_v + row + r] = __float2bfloat16_rn(y);
+                if (Replay && t) next[p.heads_v + width_k + row + r] = delta;
+            }
+        }
+        if constexpr (Replay) {
+            if (t == 0) {
+#pragma unroll
+                for (int r = 0; r < rows; ++r)
+#pragma unroll
+                    for (int i = 0; i < n; ++i)
+                        state[r * DK + i * 32] = s[r][i];
+            } else {
+                next += stride;
+            }
         }
     }
 
+    // A zero-length replay materializes the pending prefix for comparison.
+    if (!Replay || !p.tokens) {
 #pragma unroll
-    for (int r = 0; r < rows; ++r)
+        for (int r = 0; r < rows; ++r)
 #pragma unroll
-        for (int i = 0; i < n; ++i)
-            state[r * DK + i * 32] = s[r][i];
+            for (int i = 0; i < n; ++i)
+                state[r * DK + i * 32] = s[r][i];
+    }
 }
-} // namespace
 
-extern "C" int oktin_qwen4_gdn(const void *qkv, const float *decay, const float *beta,
-                               float *state, void *out, int tokens, int heads_k,
-                               int heads_v, int dim_k, int dim_v, void *stream) {
-    if (!qkv || !decay || !beta || !state || !out || tokens < 1 ||
+template <bool Replay>
+int launch(const void *qkv, const float *decay, const float *beta, float *state, void *out,
+           int tokens, int heads_k, int heads_v, int dim_k, int dim_v, float *records,
+           const int *control, void *stream) {
+    if constexpr (Replay) {
+        if (!records || !control || tokens < 0 || tokens > 8) return int(cudaErrorInvalidValue);
+    } else if (tokens < 1) {
+        return int(cudaErrorInvalidValue);
+    }
+    if (!qkv || !decay || !beta || !state || !out ||
         heads_k < 1 || heads_v < 1 || heads_v > 65535 || heads_v % heads_k ||
         dim_v < 1 || dim_v % (warps * rows))
         return int(cudaErrorInvalidValue);
@@ -102,10 +163,28 @@ extern "C" int oktin_qwen4_gdn(const void *qkv, const float *decay, const float 
     const dim3 grid(dim_v / (warps * rows), heads_v), block(32, warps);
     auto s = static_cast<cudaStream_t>(stream);
     switch (dim_k) {
-    case 64:  recurrent<64><<<grid, block, 0, s>>>(p); break;
-    case 128: recurrent<128><<<grid, block, 0, s>>>(p); break;
-    case 256: recurrent<256><<<grid, block, 0, s>>>(p); break;
+    case 64:  recurrent<64, Replay><<<grid, block, 0, s>>>(p, records, control); break;
+    case 128: recurrent<128, Replay><<<grid, block, 0, s>>>(p, records, control); break;
+    case 256: recurrent<256, Replay><<<grid, block, 0, s>>>(p, records, control); break;
     default: return int(cudaErrorInvalidValue);
     }
     return int(cudaGetLastError());
+}
+} // namespace
+
+extern "C" int oktin_qwen4_gdn(const void *qkv, const float *decay, const float *beta,
+                               float *state, void *out, int tokens, int heads_k,
+                               int heads_v, int dim_k, int dim_v, void *stream) {
+    return launch<false>(qkv, decay, beta, state, out, tokens, heads_k, heads_v,
+                         dim_k, dim_v, nullptr, nullptr, stream);
+}
+
+// One [2, 7, HV + HK*DK + HV*DV] FP32 workspace per layer. Share the
+// [write slot, previously accepted inputs] control pair across all layers.
+extern "C" int oktin_qwen4_gdn_replay(const void *qkv, const float *decay, const float *beta,
+                                      float *state, void *out, int tokens, int heads_k,
+                                      int heads_v, int dim_k, int dim_v, float *records,
+                                      const int *control, void *stream) {
+    return launch<true>(qkv, decay, beta, state, out, tokens, heads_k, heads_v,
+                        dim_k, dim_v, records, control, stream);
 }

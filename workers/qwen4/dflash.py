@@ -11,14 +11,14 @@ from attention import norm, rotary
 from weights import project
 
 
-def confident_prefix(tokens, probabilities):
+def confident_prefix(tokens, probabilities, *, cutoff=0.15):
     """Stop when the greedy path through the selector becomes unlikely."""
     # The selector normalizes over its shortlist. This is a cost heuristic only.
     # The target still verifies every token. Always try at least one successor.
     confidence = 1.0
     for i, probability in enumerate(probabilities.tolist()):
         confidence *= probability
-        if confidence < 0.15:
+        if confidence < cutoff:
             return tokens[:max(1, i)]
     return tokens
 
@@ -117,6 +117,9 @@ class DFlash:
         self.window, self.k = c.sliding_window, d["selector_top_k"]
         # The target and BF16 reranker retain the original head. Quantize one
         # chunk at a time to avoid materializing a second FP32 vocabulary.
+        # On Thor an extra verification position costs about 2.1 ms. The
+        # shortlist overestimates acceptance, so cut low-value suffixes early.
+        self.cutoff = 0.25 if self.api.thor and h == 2048 and self.k == 16 else 0.15
         self.screen = None
         if (self.api.thor and h == 2048 and vocab >= 64 and vocab % 16 == 0
                 and self.k <= 64 and hasattr(self.api, "oktin_q4_draft_scores")):
@@ -246,4 +249,4 @@ class DFlash:
             view = slice(max(0, end - self.window + 1), stop)
             result = self._block(hidden, ids[-1:], rows, view)
         self.filled = end
-        return confident_prefix(*result)
+        return confident_prefix(*result, cutoff=self.cutoff)

@@ -29,6 +29,28 @@ def dense_limit(end, capacity):
     return min(capacity, max(512, 1 << (end - 1).bit_length()))
 
 
+class _Replay:
+    """Two per-layer buffers. One control pair is shared by all graph widths."""
+    def __init__(self, model):
+        c = model.c
+        width = (c.linear_num_value_heads * (1 + c.linear_value_head_dim)
+                 + c.linear_num_key_heads * c.linear_key_head_dim)
+        self.control = model.positions.ids.new_zeros(2, dtype=torch.int32)
+        self.records = {s.data_ptr(): s.new_empty((2, 7, width)) for s in model.delta_states()}
+
+    def accept(self, n):
+        # The anchor is already in state. Only the next verifier reads the suffix.
+        self.control[0].bitwise_xor_(1)
+        self.control[1].fill_(n)
+
+
+class _Rewind(list):
+    """History callbacks for convolution and lexical state, plus optional GDN replay."""
+    def __init__(self, replay):
+        super().__init__()
+        self.replay = replay
+
+
 class Greedy:
     """Verify one anchor and its proposed successors in a causal target pass."""
     def __init__(self, model, draft, graph):
@@ -38,12 +60,16 @@ class Greedy:
         self.ids = model.positions.ids.new_empty(draft.width + 1)
         self.pos = torch.empty_like(self.ids)
         self.graphs = {} if graph else None
-        # Only one block is in flight, so all graph widths share one FP32 snapshot.
-        self.states = [(t, torch.empty_like(t)) for t in model.delta_states()]
+        api = getattr(model, "api", None)
+        compact = (getattr(api, "thor", False) and draft.width <= 7
+                   and hasattr(api, "oktin_q4_gdn_replay"))
+        self.replay = _Replay(model) if compact else None
+        self.states = [] if compact else [(t, torch.empty_like(t)) for t in model.delta_states()]
 
     def _record(self, args):
         # Returned callbacks own this graph's history and GDN tensors across replays.
-        rewind = [] if len(args[0]) > 1 else None
+        # A single-token tail may need to consume the previous block's updates.
+        rewind = _Rewind(self.replay) if self.replay is not None or len(args[0]) > 1 else None
         if rewind is not None:
             for state, saved in self.states:
                 saved.copy_(state)
@@ -68,6 +94,10 @@ class Greedy:
         return result
 
     def _verify(self, block, start):
+        # A wider KV bucket may use a different reduction. End this block
+        # at the same bucket as its first token, then propose again.
+        room = dense_limit(start + 1, self.limit) - start
+        block = block[:room]
         (predicted, hidden), rewind = self._step(block, start)
         accepted = 1  # The first input is always the previous target decision.
         # Copy decisions only once. The stream can restore state while the host
@@ -75,6 +105,8 @@ class Greedy:
         chosen, proposed = torch.stack((predicted, block)).tolist()
         while accepted < len(block) and chosen[accepted - 1] == proposed[accepted]:
             accepted += 1
+        if self.replay is not None:
+            self.replay.accept(accepted)
         if accepted < len(block):
             # Dense causal KV through the accepted prefix is already valid.
             # Later slots are masked until overwritten by the next block.
@@ -86,6 +118,8 @@ class Greedy:
 
     def generate(self, prompt, limit, chunk):
         self.target.reset()
+        if self.replay is not None:
+            self.replay.control.zero_()
         ids = self.ids.new_tensor(prompt)
         parts = []
         for start in range(0, len(ids), chunk):

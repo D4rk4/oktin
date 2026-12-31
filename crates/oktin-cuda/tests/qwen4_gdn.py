@@ -67,10 +67,63 @@ def check(gdn, tokens, hk, hv, dk, dv):
     torch.testing.assert_close(state, ref_state, rtol=3e-5, atol=2e-6)
 
 
+def check_replay(gdn, replay, hk, hv, dk, dv):
+    x = torch.randn(16, 2 * hk * dk + hv * dv, device="cuda", dtype=torch.bfloat16)
+    g = torch.rand(16, hv, device="cuda")
+    b = torch.rand_like(g)
+    seed = torch.randn(hv, dv, dk, device="cuda")
+    ctl = seed.new_zeros(2, dtype=torch.int32)
+    records = seed.new_empty(2, 7, hv + hk * dk + hv * dv)
+    y = x.new_empty(8, hv, dv)
+    stream = torch.cuda.current_stream().cuda_stream
+
+    def launch(state, start, n):
+        return replay(x[start].data_ptr(), g[start].data_ptr(), b[start].data_ptr(),
+                      state.data_ptr(), y.data_ptr(), n, hk, hv, dk, dv,
+                      records.data_ptr(), ctl.data_ptr(), stream)
+
+    def equal(u, v):
+        dtype = torch.int32 if u.element_size() == 4 else torch.int16
+        assert torch.equal(u.view(dtype), v.view(dtype)), (u - v).abs().max()
+
+    for n in (-1, 9):
+        assert launch(seed, 0, n) == 1
+    ref, _ = run(gdn, x[:8], g[:8], b[:8], seed, hk, 1)
+    for n in range(1, 9):
+        ctl.zero_()
+        records.fill_(torch.nan)
+        y.fill_(torch.nan)
+        anchor = seed.clone()
+        assert launch(anchor, 0, n) == 0
+        equal(y[:n], ref[:n])
+        assert y[n:].isnan().all()
+        for accepted in range(1, n + 1):
+            # Reject the rest, switch slots and consume a fresh suffix.
+            ctl[0].fill_(1)
+            ctl[1].fill_(accepted)
+            _, gold = run(gdn, x[:accepted], g[:accepted], b[:accepted], seed, hk, 1)
+            flushed = anchor.clone()
+            assert launch(flushed, 0, 0) == 0
+            equal(flushed, gold)
+            nxt, gold = run(gdn, x[8:], g[8:], b[8:], gold, hk, 1)
+            state = anchor.clone()
+            assert launch(state, 8, 8) == 0
+            equal(y, nxt)
+            ctl[0].zero_()
+            ctl[1].fill_(8)
+            assert launch(state, 0, 0) == 0
+            equal(state, gold)
+    print(f"DK={dk} all 36 prefixes match bitwise, including next block and committed state")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lib", default="./libnvfp4.so")
-    gdn = ctypes.CDLL(parser.parse_args().lib).oktin_qwen4_gdn
+    lib = ctypes.CDLL(parser.parse_args().lib)
+    gdn = lib.oktin_qwen4_gdn
+    replay = lib.oktin_qwen4_gdn_replay
+    replay.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p] * 3
+    replay.restype = ctypes.c_int
     gdn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
     gdn.restype = ctypes.c_int
     torch.manual_seed(42)
@@ -79,6 +132,8 @@ def main():
         check(gdn, 37, 16, 32, 128, 128)
         check(gdn, 5, 3, 3, 64, 48)
         check(gdn, 9, 2, 6, 256, 16)
+        for dims in ((16, 32, 128, 128), (3, 3, 64, 48), (2, 6, 256, 16)):
+            check_replay(gdn, replay, *dims)
 
 
 if __name__ == "__main__":

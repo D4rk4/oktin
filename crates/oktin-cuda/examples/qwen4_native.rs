@@ -254,6 +254,21 @@ unsafe extern "C" {
         dim_v: i32,
         stream: *mut c_void,
     ) -> i32;
+    fn oktin_qwen4_gdn_replay(
+        qkv: *const c_void,
+        decay: *const f32,
+        beta: *const f32,
+        state: *mut f32,
+        out: *mut c_void,
+        tokens: i32,
+        heads_k: i32,
+        heads_v: i32,
+        dim_k: i32,
+        dim_v: i32,
+        records: *mut f32,
+        control: *const i32,
+        stream: *mut c_void,
+    ) -> i32;
 }
 
 /// Project one BF16 token on the caller's CUDA stream.
@@ -408,6 +423,39 @@ pub unsafe extern "C" fn oktin_q4_gdn(
     unsafe {
         oktin_qwen4_gdn(
             qkv, decay, beta, state, out, tokens, heads_k, heads_v, dim_k, dim_v, stream,
+        )
+    }
+}
+
+/// Verify one to eight inputs with deferred updates of the accepted suffix.
+///
+/// # Safety
+/// Same device buffers as `oktin_q4_gdn`, with disjoint FP32 records
+/// [2, 7, heads_v + heads_k * dim_k + heads_v * dim_v] owned by this layer.
+/// Keep the two device control integers [write slot, prior accepted count]
+/// and records live across replays. Start with count zero. Alternate slots
+/// after all layers, with count no larger than the previous block length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_gdn_replay(
+    qkv: *const c_void,
+    decay: *const f32,
+    beta: *const f32,
+    state: *mut f32,
+    out: *mut c_void,
+    tokens: i32,
+    heads_k: i32,
+    heads_v: i32,
+    dim_k: i32,
+    dim_v: i32,
+    records: *mut f32,
+    control: *const i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: Arguments and stream are forwarded without conversion.
+    unsafe {
+        oktin_qwen4_gdn_replay(
+            qkv, decay, beta, state, out, tokens, heads_k, heads_v, dim_k, dim_v, records, control,
+            stream,
         )
     }
 }

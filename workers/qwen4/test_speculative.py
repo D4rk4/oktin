@@ -98,10 +98,56 @@ class GreedyTest(unittest.TestCase):
             kept = confident_prefix(tokens, torch.tensor(probabilities))
             self.assertEqual(kept.tolist(), tokens[:count].tolist())
 
+        # Include the boundary itself and drop only strictly less likely suffixes.
+        kept = confident_prefix(tokens, torch.tensor([.5, .5, .8, 1., 1., 1., 1.]), cutoff=.25)
+        self.assertEqual(kept.tolist(), [0, 1])
+
     def test_dense_graph_capacity_matches_decode_and_handles_crossings(self):
         for end, expected in ((7, 512), (512, 512), (513, 1024), (1025, 2048)):
             self.assertEqual(dense_limit(end, 2048), expected)
         self.assertEqual(dense_limit(31, 32), 32)
+
+    def test_replay_advances_once_per_block_and_resets_after_cancellation(self):
+        class CompactTarget(Target):
+            def __init__(self):
+                super().__init__()
+                self.api = SimpleNamespace(thor=True, oktin_q4_gdn_replay=True)
+                self.c.linear_num_value_heads = self.c.linear_num_key_heads = 1
+                self.c.linear_key_head_dim = self.c.linear_value_head_dim = 1
+                self.controls = []
+
+            def __call__(self, *args, rewind=None):
+                if rewind is not None:
+                    self.controls.append(rewind.replay.control.tolist())
+                return super().__call__(*args, rewind=rewind)
+
+        target, draft = CompactTarget(), Draft(1)
+        engine = Greedy(target, draft, graph=False)
+        self.assertFalse(engine.states)
+        self.assertEqual(engine.replay.records[target.state.data_ptr()].shape, (2, 7, 3))
+        # Two accepted inputs, followed by cancellation before the next proposal.
+        partial = engine.generate([1, 2], 9, 8)
+        next(partial)
+        next(partial)
+        partial.close()
+        self.assertEqual(engine.replay.control.tolist(), [1, 2])
+        draft.seen = 0
+        target.controls.clear()
+        list(engine.generate([1, 2], 4, 8))
+        self.assertEqual(target.controls, [[0, 0], [1, 2]])
+        self.assertEqual(engine.replay.control.tolist(), [0, 1])
+
+    def test_proposal_stays_in_the_anchors_dense_bucket(self):
+        for boundary in (512, 1024):
+            target = Target()
+            target.c.context = target.c.indexer_budget = 2048
+            target.positions.ids = torch.arange(2048)
+            engine = Greedy(target, Draft(3), graph=False)
+            for before in (1, 2, 3, 4):
+                target.reset()
+                _, _, ids = engine._verify(torch.tensor([1, 1, 2, 4]), boundary - before)
+                self.assertEqual(ids, [1, 2, 4, 8][:before])
+                self.assertEqual(target.state.item(), ids[-1])
 
     def test_one_remaining_token_skips_draft(self):
         target, draft = Target(), Draft(0)

@@ -86,9 +86,19 @@ class Delta:
             if rc:
                 raise RuntimeError(f"CUDA GDN launch failed ({rc})")
 
-        advance(n)
-        if rewind is not None:
-            rewind.append(advance)
+        replay = getattr(rewind, "replay", None)
+        if replay is not None:
+            records = replay.records[self.state.data_ptr()]
+            rc = self.api.oktin_q4_gdn_replay(
+                qkv.data_ptr(), decay.data_ptr(), beta.data_ptr(), self.state.data_ptr(),
+                out.data_ptr(), n, self.hk, self.hv, self.dk, self.dv, records.data_ptr(),
+                replay.control.data_ptr(), torch.cuda.current_stream().cuda_stream)
+            if rc:
+                raise RuntimeError(f"CUDA GDN replay failed ({rc})")
+        else:
+            advance(n)
+            if rewind is not None:
+                rewind.append(advance)
         y = norm(out, 1.0, self.eps) * self.gain
         return project(self.api, (y.flatten(1) * self.gate(z.float())).to(x.dtype), self.proj)
 

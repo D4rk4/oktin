@@ -42,7 +42,7 @@ def check_replay(model, draft, prompt):
         actual = draft.propose_graph(h, tokens, start)
         if start:
             rows = draft.pos[start:end + draft.width + 1]
-            expected = confident_prefix(*draft._block(h, tokens[-1:], rows))
+            expected = confident_prefix(*draft._block(h, tokens[-1:], rows), cutoff=draft.cutoff)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         start = end
     assert set(draft.graphs) == set(widths)
