@@ -58,17 +58,41 @@ class GreedyTest(unittest.TestCase):
             load_draft("other", None, None, None)
 
     def test_greedy_target_wins_and_recurrent_state_discards_rejected_suffix(self):
+        limits = (1, 2, 15, 23)
         for reject in range(4):
             model, draft = Target(), Draft(reject)
             engine = Greedy(model, draft, graph=False)
-            for limit in (1, 2, 15, 23):
+            for limit in limits:
                 draft.seen = 0
                 expected = [10 * (2**i) % 17 for i in range(limit)]
                 actual = list(engine.generate([1, 2, 3, 4], limit, chunk=3))
                 self.assertEqual(expected, actual, (limit, reject))
                 self.assertEqual(model.state.item(), actual[-1])
             # Two prompt chunks per request and exactly one target pass per block.
-            self.assertEqual(model.calls, 8 + draft.blocks)
+            # A final lone anchor needs target logits but no draft.
+            width = reject + 1
+            targets = sum((limit - 1 + width - 1) // width for limit in limits)
+            proposals = sum((max(0, limit - 2) + width - 1) // width for limit in limits)
+            self.assertEqual(2 * len(limits) + targets, model.calls)
+            self.assertEqual(proposals, draft.blocks)
+
+    def test_one_remaining_token_skips_draft(self):
+        target, draft = Target(), Draft(0)
+        actual = list(Greedy(target, draft, graph=False).generate([3, 5], 2, chunk=3))
+        self.assertEqual([8, 16], actual)
+        self.assertEqual(0, draft.blocks)
+        self.assertEqual(2, target.calls)
+
+    def test_repeated_drafts_reject_at_every_offset(self):
+        for reject in range(8):
+            model, draft = Target(), Draft(reject)
+            draft.width = 7
+            engine = Greedy(model, draft, graph=False)
+            for limit in range(2, 20):
+                draft.seen = 0
+                expected = [10 * (2**i) % 17 for i in range(limit)]
+                self.assertEqual(expected, list(engine.generate([1, 2, 3, 4], limit, chunk=4)))
+                self.assertEqual(model.state.item(), expected[-1])
 
     def test_partial_history_handles_short_and_long_prefixes(self):
         rows = torch.arange(8) + 10

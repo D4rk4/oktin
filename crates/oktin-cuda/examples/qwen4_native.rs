@@ -122,6 +122,15 @@ unsafe extern "C" {
         hidden: i32,
         stream: *mut c_void,
     ) -> i32;
+    fn oktin_qwen4_gemm(
+        x: *const c_void,
+        weights: *const c_void,
+        out: *mut c_void,
+        tokens: i32,
+        rows: i32,
+        hidden: i32,
+        stream: *mut c_void,
+    ) -> i32;
     fn oktin_nvfp4_moe_decode(
         table: *const c_void,
         count: i32,
@@ -186,6 +195,25 @@ pub unsafe extern "C" fn oktin_q4_gemv(
 ) -> i32 {
     // SAFETY: The caller guarantees device storage, shapes and stream lifetime.
     unsafe { oktin_qwen4_gemv(x, weights, out, rows, hidden, stream) }
+}
+
+/// Project a short block of BF16 verification or draft tokens on Thor.
+///
+/// # Safety
+/// Supply contiguous device buffers for x[tokens, hidden], weights[rows, hidden]
+/// and a disjoint out[tokens, rows]. Keep them live until the stream completes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_gemm(
+    x: *const c_void,
+    weights: *const c_void,
+    out: *mut c_void,
+    tokens: i32,
+    rows: i32,
+    hidden: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: The caller guarantees device storage, shapes and stream lifetime.
+    unsafe { oktin_qwen4_gemm(x, weights, out, tokens, rows, hidden, stream) }
 }
 
 /// Enqueue routed experts on the caller's CUDA stream and return the CUDA status.

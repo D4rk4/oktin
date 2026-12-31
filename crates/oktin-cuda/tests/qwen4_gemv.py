@@ -1,4 +1,4 @@
-r"""Compare single-token BF16 projections with an FP32 reference.
+r"""Compare single-token and verification BF16 projections with an FP32 reference.
 
 nvcc -O3 -std=c++17 --use_fast_math -arch=sm_110 -Xcompiler -fPIC --shared \
     kernels/qwen4_gemv.cu -o libgemv.so
@@ -58,34 +58,71 @@ def time_us(fn, sweep):
     return times
 
 
-def check(gemv, w, bench):
+def check(lib, w, tokens, bench=False):
     n, h = w.shape
-    x = torch.randn(1, h, device=w.device, dtype=w.dtype)
-    y = x.new_full((1, n), torch.nan)
+    x = torch.randn(tokens, h, device=w.device, dtype=w.dtype)
+    y = x.new_full((tokens, n), torch.nan)
     ptrs = x.data_ptr(), w.data_ptr(), y.data_ptr()
     stream = torch.cuda.current_stream().cuda_stream
-    for i, offset in enumerate((16, 16, 1)):
+    if tokens == 1:
+        run, shape, shift = lib.oktin_qwen4_gemv, (n, h), 16
+        assert run(*ptrs, 0, h, stream) == 1 and run(*ptrs, n, 1024, stream) == 1
+    else:
+        run, shape, shift = lib.oktin_qwen4_gemm, (tokens, n, h), 8
+        for bad in ((1, n, h), (9, n, h), (tokens, 0, h), (tokens, n-1, h), (tokens, n, 1024)):
+            assert run(*ptrs, *bad, stream) == 1
+        if torch.cuda.get_device_capability()[0] < 8:
+            assert run(*ptrs, *shape, stream) == 801  # cudaErrorNotSupported
+            return
+    for i, offset in enumerate((shift, shift, 1)):
         shifted = list(ptrs)
         shifted[i] += offset
-        assert gemv(*shifted, n, h, stream) == 1
-    assert gemv(*ptrs, 0, h, stream) == 1 and gemv(*ptrs, n, 1024, stream) == 1
+        assert run(*shifted, *shape, stream) == 1
 
     def native():
-        rc = gemv(*ptrs, n, h, stream)
+        rc = run(*ptrs, *shape, stream)
         if rc:
-            raise RuntimeError(f"CUDA GEMV error {rc}")
+            raise RuntimeError(f"{run.__name__} returned CUDA error {rc}")
         return y
 
     native()
     # Limit temporary FP32 storage for the vocabulary projection.
     ref = torch.cat([linear(x.float(), part.float()) for part in w.split(4096)], dim=1)
     diff = y.float() - ref
-    print(f"N={n} H={h} max_abs={diff.abs().max().item():.5g} rel_l2={(diff.norm()/ref.norm()).item():.5g}")
-    torch.testing.assert_close(y.float(), ref, rtol=.004, atol=1e-5)
-    if bench and n >= 2048:
+    print(f"T={tokens} N={n} H={h} max_abs={diff.abs().max().item():.5g} "
+          f"rel_l2={(diff.norm()/ref.norm()).item():.5g}")
+    torch.testing.assert_close(y.float(), ref, rtol=.004, atol=1e-5 if tokens == 1 else 2e-5)
+    if bench:
         sweep = torch.zeros(128 << 20, dtype=torch.uint8, device=w.device)
-        for label, fn in (("torch", lambda: linear(x, w)), ("gemv", native)):
+        for label, fn in (("torch", lambda: linear(x, w)), (run.__name__, native)):
             fn()
+            cold, hot = time_us(fn, sweep)
+            print(f"{label} graph p50 cold={cold:.2f} us hot={hot:.2f} us")
+
+
+def check_hc(lib, rows, bench):
+    # The 260-row case has four injection outputs in a partial MMA tile.
+    w = weights(None, rows, 8192)
+    x = torch.randn(8, 8192, dtype=w.dtype, device=w.device)
+    stream = torch.cuda.current_stream().cuda_stream
+
+    def native(values):
+        out = x.new_full((len(values), rows), torch.nan)
+        rc = lib.oktin_qwen4_gemm(values.data_ptr(), w.data_ptr(), out.data_ptr(),
+                                  len(values), rows, 8192, stream)
+        if rc:
+            raise RuntimeError(f"CUDA hyper-connection projection returned {rc}")
+        return out
+
+    exact = torch.cat([native(t) for t in x.split(1)])
+    ref = linear(x.float(), w.float())
+    torch.testing.assert_close(exact.float(), ref, rtol=.004, atol=3e-5)
+    for count in range(2, 9):
+        assert torch.equal(native(x[:count]), exact[:count])
+    print(f"HC {rows}x8192 matches single-token projections for all blocks 1..8")
+    if bench:
+        sweep = torch.zeros(128 << 20, dtype=torch.uint8, device=w.device)
+        for label, fn in (("torch", lambda: linear(x, w)), ("hc_down", lambda: native(x))):
             cold, hot = time_us(fn, sweep)
             print(f"{label} graph p50 cold={cold:.2f} us hot={hot:.2f} us")
 
@@ -96,14 +133,25 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--bench", action="store_true")
     args = parser.parse_args()
-    gemv = ctypes.CDLL(args.lib).oktin_qwen4_gemv
-    gemv.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 2 + [ctypes.c_void_p]
-    gemv.restype = ctypes.c_int
+    lib = ctypes.CDLL(args.lib)
+    for run, dims in ((lib.oktin_qwen4_gemv, 2), (lib.oktin_qwen4_gemm, 3)):
+        run.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * dims + [ctypes.c_void_p]
+        run.restype = ctypes.c_int
     torch.manual_seed(101)
     torch.set_float32_matmul_precision("highest")
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
-        for n, h in ((1, 2048), (257, 4096), (2048, 4096), (8192, 2048), (12352, 2048), (248320, 2048)):
-            check(gemv, weights(args.checkpoint, n, h), args.bench)
+        if torch.cuda.get_device_capability()[0] >= 8:
+            for rows in (256, 260):
+                check_hc(lib, rows, args.bench)
+        check(lib, weights(None, 1, 2048), 1)
+        check(lib, weights(None, 257, 4096), 1)
+        for t in range(2, 9):
+            check(lib, weights(None, 16, 2048), t)
+        check(lib, weights(None, 65536, 4096), 3)
+        for n, h in ((2048, 4096), (8192, 2048), (12352, 2048), (248320, 2048)):
+            w = weights(args.checkpoint, n, h)
+            for t in ((1, 7, 8) if n == 248320 else (1, 8)):
+                check(lib, w, t, args.bench)
 
 
 if __name__ == "__main__":

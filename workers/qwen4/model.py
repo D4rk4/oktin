@@ -32,7 +32,7 @@ class Mixer:
                                       len(x), self.n, self.h, self.eps, stream)
         if rc:
             raise RuntimeError(f"CUDA stream normalization failed ({rc})")
-        low = F.linear(streams.flatten(1), self.down) / self.n
+        low = project(self.api, streams.flatten(1), self.down) / self.n
         scale = None
         if self.inject:
             low, scale = low.split([self.up.size(1), self.n], -1)

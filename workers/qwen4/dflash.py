@@ -1,4 +1,4 @@
-"""Eager DFlash2 proposals for Qwen4. Only the target may commit generated tokens."""
+"""DFlash2 proposals for Qwen4. Only the target may commit generated tokens."""
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from attention import norm, rotary
+from weights import project
 
 
 class DynamicConv:
@@ -50,24 +51,23 @@ class DraftLayer:
         self.up = torch.cat([read(mlp + name + "_proj.weight", m, h) for name in ("gate", "up")])
         self.down = read(mlp + "down_proj.weight", h, m)
 
-    def attention(self, x, context, start, first, angles, mask):
+    def attention(self, x, context, rows, view, angles, mask):
         # The next proposal replaces speculative slots with accepted target features.
-        stop = start + len(context) + len(x)
         kv = F.linear(torch.cat((context, x)), self.kv).view(-1, 2, self.nk, self.d)
         k, v = kv.unbind(1)
-        self.keys[start:stop] = rotary(norm(k, self.k_norm, self.eps), angles)
-        self.values[start:stop] = v
+        self.keys.index_copy_(0, rows, rotary(norm(k, self.k_norm, self.eps), angles))
+        self.values.index_copy_(0, rows, v)
         q = F.linear(x, self.q).view(-1, self.nq, self.d)
         q = rotary(norm(q, self.q_norm, self.eps), (angles[0][-len(x):], angles[1][-len(x):]))
         y = F.scaled_dot_product_attention(
-            q.transpose(0, 1)[None], self.keys[first:stop].transpose(0, 1)[None],
-            self.values[first:stop].transpose(0, 1)[None], attn_mask=mask, enable_gqa=True)
+            q.transpose(0, 1)[None], self.keys[view].transpose(0, 1)[None],
+            self.values[view].transpose(0, 1)[None], attn_mask=mask, enable_gqa=True)
         return F.linear(y[0].transpose(0, 1).reshape(len(x), -1), self.o)
 
-    def __call__(self, x, context, start, first, angles, mask):
+    def __call__(self, x, context, rows, view, angles, mask):
         u = norm(x, self.input_norm, self.eps)
         before, after = self.attn_conv.kernels(u)
-        y = self.attention(DynamicConv.apply(u, before), context, start, first, angles, mask)
+        y = self.attention(DynamicConv.apply(u, before), context, rows, view, angles, mask)
         x = x + DynamicConv.apply(y, after)
         u = norm(x, self.post_norm, self.eps)
         before, after = self.mlp_conv.kernels(u)
@@ -95,6 +95,7 @@ class DFlash:
                 or c.num_attention_heads % c.num_key_value_heads or c.head_dim % 2):
             raise ValueError("incompatible DFlash2 target or draft dimensions")
         self.embed, self.head, self.eps = model.embed, model.head, c.rms_norm_eps
+        self.api = model.api
         self.window, self.k = c.sliding_window, d["selector_top_k"]
         self.limit = min(model.c.indexer_budget, model.c.context)
         self.filled = 0
@@ -121,8 +122,15 @@ class DFlash:
         phase = self.pos.float()[:, None, None] * (c.rope_theta ** -exponents)
         self.cos, self.sin = phase.cos().bfloat16(), phase.sin().bfloat16()
 
+        # A graph covers exactly one accepted length, irrespective of absolute position.
+        self.graphs = {}
+        past = min(self.limit, self.window - 1)
+        self.offsets = self.pos[:past + self.width + 1] - past
+        distance = self.pos[:self.width + 1, None] - self.offsets
+        self.causal = (distance >= 0) & (distance < self.window)
+
     def select(self, h, anchor):
-        unary, ids = F.linear(h, self.head).topk(self.k)
+        unary, ids = project(self.api, h, self.head).topk(self.k)
         # Score all adjacent candidate pairs at once. Follow the greedy path on-device.
         parents = torch.cat((anchor.expand(1, self.k), ids[:-1]))
         pred = self.pred.index_select(0, parents.flatten()).view(self.width, self.k, -1)
@@ -136,22 +144,56 @@ class DFlash:
             path.append(index)
         return ids.gather(1, torch.stack(path)).flatten()
 
+    def _block(self, hidden, anchor, rows, view=None):
+        context = norm(F.linear(hidden, self.fc), self.hidden_norm, self.eps)
+        x = self.embed.index_select(0, torch.cat((anchor, self.masks)))
+        if view is None:
+            # Graph replay changes the anchor position. Pad only on the left,
+            # gathering a valid slot for masked rows, never uninitialized KV.
+            absolute = rows[-len(x)] + self.offsets
+            mask = self.causal & (absolute >= 0)
+            view = absolute.clamp_min(0)
+        else:
+            distance = rows[-len(x):, None] - self.pos[view]
+            mask = (distance >= 0) & (distance < self.window)
+        angles = self.cos.index_select(0, rows), self.sin.index_select(0, rows)
+        for layer in self.blocks:
+            x = layer(x, context, rows, view, angles, mask)
+        return self.select(norm(x[1:], self.final_norm, self.eps), anchor)
+
+    def _replay(self, hidden, anchor, rows):
+        n = len(hidden)
+        if n not in self.graphs:
+            # Keep stable graph inputs independent of the verifier's output storage.
+            args = (hidden.contiguous().clone(), anchor.clone(), rows.clone())
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                result = self._block(*args)
+            self.graphs[n] = graph, args, result
+        else:
+            graph, args, result = self.graphs[n]
+            for dst, src in zip(args, (hidden, anchor, rows)):
+                dst.copy_(src)
+        graph.replay()
+        return result
+
+    def propose_graph(self, hidden, ids, start):
+        return self.propose(hidden, ids, start, graph=True)
+
     @torch.inference_mode()
-    def propose(self, hidden, ids, start):
+    def propose(self, hidden, ids, start, graph=False):
         end = start + len(ids)
         if (not 0 <= start <= self.filled or end > self.limit or ids.ndim != 1 or not len(ids)
                 or ids.dtype != torch.long or hidden.shape != (len(ids), self.fc.size(1))
                 or hidden.dtype != torch.bfloat16 or hidden.device != self.embed.device
                 or ids.device != self.embed.device):
             raise ValueError("invalid DFlash2 accepted prefix")
-        context = norm(F.linear(hidden, self.fc), self.hidden_norm, self.eps)
-        anchor = ids[-1:]
-        x = self.embed.index_select(0, torch.cat((anchor, self.masks)))
-        first, stop = max(0, end - self.window + 1), end + len(x)
-        distance = self.pos[end:stop, None] - self.pos[first:stop]
-        mask = (distance >= 0) & (distance < self.window)
-        angles = self.cos[start:stop], self.sin[start:stop]
-        for layer in self.blocks:
-            x = layer(x, context, start, first, angles, mask)
+        stop = end + self.width + 1
+        rows = self.pos[start:stop]
+        if graph and start and len(ids) <= self.width + 1:
+            result = self._replay(hidden, ids[-1:], rows)
+        else:
+            view = slice(max(0, end - self.window + 1), stop)
+            result = self._block(hidden, ids[-1:], rows, view)
         self.filled = end
-        return self.select(norm(x[1:], self.final_norm, self.eps), anchor)
+        return result

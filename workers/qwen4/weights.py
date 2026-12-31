@@ -53,22 +53,30 @@ def native(lib):
     api.oktin_q4_hc_norm.argtypes = hc + [C.c_float, ptr]
     api.oktin_q4_hc_mix.argtypes = hc + [ptr]
     api.oktin_q4_gemv.argtypes = [ptr] * 3 + [integer, integer, ptr]
+    api.oktin_q4_gemm.argtypes = [ptr] * 3 + [integer] * 3 + [ptr]
+    api.oktin_q4_gemm.restype = integer
     api.thor = torch.cuda.get_device_capability() == (11, 0)
     return api
 
 
 def project(api, x, weight):
-    """Single-row projections on Thor. Leave GEMM and other GPUs to PyTorch."""
+    """Use Thor kernels for a single token and aligned short verification blocks."""
     rows, width = weight.shape
-    if (not api.thor or width not in (2048, 4096) or x.shape != (1, width)
+    hc = width == 8192 and rows in (256, 260)
+    if (not api.thor or x.ndim != 2 or x.size(1) != width or not 1 <= len(x) <= 8
+            or not hc and (width not in (2048, 4096) or len(x) > 1 and (rows < 2048 or rows % 16))
             or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16
             or not x.is_cuda or weight.device != x.device
             or not x.is_contiguous() or not weight.is_contiguous()
             or (x.data_ptr() | weight.data_ptr()) % 32):
         return torch.nn.functional.linear(x, weight)
-    out = x.new_empty((1, rows))
-    rc = api.oktin_q4_gemv(x.data_ptr(), weight.data_ptr(), out.data_ptr(), rows, width,
-                          torch.cuda.current_stream().cuda_stream)
+    out = x.new_empty((len(x), rows))
+    stream = torch.cuda.current_stream().cuda_stream
+    ptrs = x.data_ptr(), weight.data_ptr(), out.data_ptr()
+    if len(x) == 1 and not hc:
+        rc = api.oktin_q4_gemv(*ptrs, rows, width, stream)
+    else:
+        rc = api.oktin_q4_gemm(*ptrs, len(x), rows, width, stream)
     if rc:
         raise RuntimeError(f"CUDA BF16 projection failed ({rc})")
     return out

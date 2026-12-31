@@ -27,6 +27,7 @@ class Greedy:
     """Verify one anchor and its proposed successors in a causal target pass."""
     def __init__(self, model, draft, graph):
         self.target, self.draft = model, draft
+        self.propose = getattr(draft, "propose_graph", draft.propose) if graph else draft.propose
         self.limit = min(model.c.indexer_budget, model.c.context)
         self.ids = model.positions.ids.new_empty(draft.width + 1)
         self.pos = torch.empty_like(self.ids)
@@ -46,24 +47,30 @@ class Greedy:
         n = len(ids)
         self.ids[:n].copy_(ids)
         self.pos[:n].copy_(self.target.positions.ids[start:start+n])
-        args = self.ids[:n], self.pos[:n], self.limit, False, self.draft.layers, True
+        # Limit the steady-state attention scan without multiplying tail graphs.
+        limit = self.limit
+        if n == len(self.ids) and start + n <= 512:
+            limit = min(limit, 512)
+        args = self.ids[:n], self.pos[:n], limit, False, self.draft.layers, True
         if self.graphs is None:
             return self._record(args)
-        if n not in self.graphs:
+        key = (n, limit)
+        if key not in self.graphs:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
                 result = self._record(args)
-            self.graphs[n] = graph, result
-        graph, result = self.graphs[n]
+            self.graphs[key] = graph, result
+        graph, result = self.graphs[key]
         graph.replay()
         return result
 
     def _verify(self, block, start):
         (predicted, hidden), rewind = self._step(block, start)
         accepted = 1  # The first input is always the previous target decision.
-        for matches in (predicted[:-1] == block[1:]).tolist():
-            if not matches:
-                break
+        # Copy decisions only once. The stream can restore state while the host
+        # delivers already committed tokens to Edge.
+        chosen, proposed = torch.stack((predicted, block)).tolist()
+        while accepted < len(block) and chosen[accepted - 1] == proposed[accepted]:
             accepted += 1
         if accepted < len(block):
             # Dense causal KV through the accepted prefix is already valid.
@@ -72,7 +79,7 @@ class Greedy:
                 state.copy_(saved)
             for restore in rewind:
                 restore(accepted)
-        return predicted[:accepted], hidden[:accepted]
+        return predicted[:accepted], hidden[:accepted], chosen[:accepted]
 
     def generate(self, prompt, limit, chunk):
         self.target.reset()
@@ -90,9 +97,11 @@ class Greedy:
         shifted = torch.cat((ids[1:], first))
         remain, start = limit - 1, 0
         while remain:
-            proposal = self.draft.propose(hidden, shifted, start)
+            block = shifted[-1:]
+            if remain > 1:
+                proposal = self.propose(hidden, shifted, start)
+                block = torch.cat((block, proposal))[:remain]
             start += len(shifted)
-            block = torch.cat((shifted[-1:], proposal))[:remain]
-            shifted, hidden = self._verify(block, start)
-            remain -= len(shifted)
-            yield from shifted.tolist()
+            shifted, hidden, committed = self._verify(block, start)
+            remain -= len(committed)
+            yield from committed
