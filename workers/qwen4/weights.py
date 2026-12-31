@@ -1,6 +1,7 @@
 """Direct loading of sharded ModelOpt Qwen4-MoE checkpoints for oktin-cuda."""
 import ctypes as C
 import json
+import os
 import weakref
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -55,7 +56,19 @@ def native(lib):
     api.oktin_q4_gemv.argtypes = [ptr] * 3 + [integer, integer, ptr]
     api.oktin_q4_gemm.argtypes = [ptr] * 3 + [integer] * 3 + [ptr]
     api.oktin_q4_gemm.restype = integer
+    if hasattr(api, "oktin_q4_draft_scores"):
+        api.oktin_q4_draft_scores.argtypes = [ptr] * 5 + [integer, integer, ptr]
+        api.oktin_q4_draft_scores.restype = integer
     api.thor = torch.cuda.get_device_capability() == (11, 0)
+    mode = os.getenv("OKTIN_CUDA_NVFP4_MOE", "w4a32")
+    if mode not in ("w4a32", "w4a16"):
+        raise ValueError("OKTIN_CUDA_NVFP4_MOE must be w4a32 or w4a16")
+    api.tiled = mode == "w4a16"
+    if api.tiled:
+        if not (api.thor and hasattr(api, "oktin_q4_has_tcgen05") and api.oktin_q4_has_tcgen05()):
+            raise RuntimeError("W4A16 requires Thor and OKTIN_CUDA_ARCH=sm_110a with CUDA 13.2+")
+        api.oktin_q4_table_tcgen05.argtypes = api.oktin_q4_table.argtypes
+        api.oktin_q4_table_tcgen05.restype = ptr
     return api
 
 
@@ -118,7 +131,10 @@ class Experts:
     def __init__(self, weights, prefix, cfg, api):
         self.api = api
         n, h, m = cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
+        if api.tiled and (h, m, cfg.num_experts_per_tok) != (2048, 512, 8):
+            raise ValueError("Thor W4A16 requires hidden=2048, intermediate=512, topk=8")
         self.h, self.m = h, m
+        self.extra = 64 * h if api.tiled else 0
         packed = torch.empty((n, 3, h * m // 2), dtype=torch.uint8)
         scales = torch.empty((n, 3, h * m // 16), dtype=torch.uint8)
         gains = torch.empty((n, 3), dtype=torch.float32)
@@ -131,12 +147,20 @@ class Experts:
                         or s.dtype != torch.float8_e4m3fn or s.shape != (rows, cols // 16)
                         or g.dtype != torch.float32 or g.numel() != 1):
                     raise ValueError(f"invalid ModelOpt NVFP4 projection {name}")
-                packed[i, j].copy_(w.flatten())
-                scales[i, j].copy_(s.view(torch.uint8).flatten())
+                s = s.view(torch.uint8)
+                if api.tiled:
+                    # Write directly to the final packed CPU buffers, one matrix at a time.
+                    shape = (rows // 64, cols // 16, 64)
+                    packed[i, j].view(*shape, 8).copy_(w.view(rows // 64, 64, cols // 16, 8).transpose(1, 2))
+                    scales[i, j].view(shape).copy_(s.view(rows // 64, 64, cols // 16).transpose(1, 2))
+                else:
+                    packed[i, j].copy_(w.flatten())
+                    scales[i, j].copy_(s.flatten())
                 gains[i, j] = g.reshape(())
         self.weights = packed.cuda()
         self.scales = scales.cuda()
-        self.table = api.oktin_q4_table(h, m, n, self.weights.data_ptr(), self.scales.data_ptr(), gains.data_ptr())
+        upload = api.oktin_q4_table_tcgen05 if api.tiled else api.oktin_q4_table
+        self.table = upload(h, m, n, self.weights.data_ptr(), self.scales.data_ptr(), gains.data_ptr())
         if not self.table:
             raise RuntimeError(f"failed to upload expert table {prefix}")
         weakref.finalize(self, api.oktin_q4_drop, self.table)
@@ -148,7 +172,7 @@ class Experts:
         x = x.float().contiguous()
         ids = ids.int().contiguous()
         probs = probs.float().contiguous()
-        mid = x.new_empty((n, k, self.m))
+        mid = x.new_empty(n * k * self.m + self.extra)
         out = torch.empty_like(x)
         rc = self.api.oktin_q4_moe(self.table, x.data_ptr(), ids.data_ptr(), probs.data_ptr(),
                                    mid.data_ptr(), out.data_ptr(), n, k, torch.cuda.current_stream().cuda_stream)

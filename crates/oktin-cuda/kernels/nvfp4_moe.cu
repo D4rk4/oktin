@@ -97,6 +97,109 @@ struct Tile {
     }
 };
 
+// At most 64 routes. The output buffer is free until the final reduction.
+struct Plan {
+    int n;
+    int expert[64];
+    int count[64];
+    int routes[64][8];
+};
+static_assert(sizeof(Plan) <= 2048 * sizeof(float));
+
+// One CTA of 64 threads. Rank by (expert, route), placing masked entries
+// last. Equal experts form contiguous groups, split every eight occurrences
+// even if a token contains duplicate picks. No atomics or host readback.
+__global__ void plan_routes(Batch p, int tokens, Plan *plan) {
+    __shared__ int ids[64], heads[64];
+    const int route = threadIdx.x, lane = route & 31;
+    const int pick = route < tokens * 8 ? p.ids[route] : -1;
+    const bool valid = unsigned(pick) < unsigned(p.count);
+    const int id = valid ? pick : p.count;
+    ids[route] = id;
+    __syncthreads();
+
+    int smaller = 0, prior = 0, total = 0;
+#pragma unroll
+    for (int i = 0; i < 64; ++i) {
+        const int other = ids[i];
+        smaller += other < id;
+        prior += other == id && i < route;
+        total += other == id;
+    }
+    const int rank = smaller + prior, slot = prior & 7;
+    heads[rank] = valid && slot == 0;
+    __syncthreads();
+
+    const unsigned lo = __ballot_sync(0xffffffff, heads[lane]);
+    const unsigned hi = __ballot_sync(0xffffffff, heads[lane + 32]);
+    const uint64_t starts = (uint64_t(hi) << 32) | lo;
+    if (route == 0) plan->n = __popcll(starts);
+    if (!valid) return;
+    const int group = __popcll(starts << (63 - rank)) - 1;
+    if (slot == 0) {
+        plan->expert[group] = id;
+        plan->count[group] = min(total - prior, 8);
+    }
+    plan->routes[group][slot] = route;
+}
+
+// Two rows of inputs share the same packed weights. Keeping the calls for
+// each matrix adjacent lets the compiler reuse the load and nibble decode.
+// Each route still uses the original lane assignment and FP32 reductions.
+template <int Rows>
+__device__ __forceinline__ void grouped_rows(Batch p, const Expert &e,
+                                             const int *routes, Tile tile[][4]) {
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    const int row = blockIdx.x * staged_warps + warp;
+    int route[Rows];
+#pragma unroll
+    for (int j = 0; j < Rows; ++j) {
+        route[j] = routes[j];
+        const float *input = p.x + (route[j] / 8) * 2048;
+#pragma unroll
+        for (int i = 32 * warp + lane; i < 512; i += 32 * staged_warps)
+            tile[j][i / 128].load(input + (i / 128) * 512, i % 128);
+    }
+    __syncthreads();
+    float gate[Rows] = {}, up[Rows] = {};
+#pragma unroll 4
+    for (int t = 0; t < 4; ++t) {
+        const int group = row * 128 + t * 32 + lane;
+#pragma unroll
+        for (int j = 0; j < Rows; ++j)
+            gate[j] += group_dot<pitch>(e.gate, group, tile[j][t].v + lane);
+#pragma unroll
+        for (int j = 0; j < Rows; ++j)
+            up[j] += group_dot<pitch>(e.up, group, tile[j][t].v + lane);
+    }
+#pragma unroll
+    for (int j = 0; j < Rows; ++j) {
+        const float g = warp_sum(gate[j]) * e.gate.scale2;
+        const float u = warp_sum(up[j]) * e.up.scale2;
+        if (lane == 0) p.scratch[route[j] * 512 + row] = (g / (1.f + expf(-g))) * u;
+    }
+}
+
+__global__ void grouped_gate(Batch p, const Plan *plan) {
+    const int i = blockIdx.y;
+    if (i >= plan->n) return;
+    const Expert &e = p.experts[plan->expert[i]];
+    const int n = plan->count[i];
+    __shared__ Tile tile[2][4];
+    for (int j = 0; j < n; j += 2) {
+        if (j) __syncthreads();  // All warps finished reading the previous tile.
+        const int *routes = plan->routes[i] + j;
+        if (j + 1 < n)
+            grouped_rows<2>(p, e, routes, tile);
+        else
+            grouped_rows<1>(p, e, routes, tile);
+    }
+}
+
+#ifdef OKTIN_TCGEN05
+#include "nvfp4_tcgen05.cuh"
+#endif
+
 // Specialize hot shapes, but keep the same math for other ModelOpt widths.
 // Every warp covers one row. A short last group of lanes contributes zero.
 template <int H, int M, bool Stage = false>
@@ -198,7 +301,14 @@ template <int H, int M, bool Stage = false>
 int launch(Batch p, int tokens, cudaStream_t s) {
     constexpr int rows = Stage ? staged_warps : warps;
     const dim3 block(32, rows);
-    gate_up<H, M, Stage><<<dim3(p.middle / rows, tokens, p.topk), block, 0, s>>>(p);
+    if (Stage && tokens > 1 && tokens <= 8 && p.x != p.out) {
+        auto *plan = reinterpret_cast<Plan *>(p.out);
+        plan_routes<<<1, 64, 0, s>>>(p, tokens, plan);
+        if (auto err = cudaGetLastError(); err != cudaSuccess) return int(err);
+        grouped_gate<<<dim3(64, tokens * 8), block, 0, s>>>(p, plan);
+    } else {
+        gate_up<H, M, Stage><<<dim3(p.middle / rows, tokens, p.topk), block, 0, s>>>(p);
+    }
     auto err = cudaGetLastError();
     if (err != cudaSuccess) return int(err);
     if constexpr (Stage)
@@ -230,4 +340,48 @@ extern "C" int oktin_nvfp4_moe_decode(const void *table, int count, const float 
     if (hidden == 2048 && middle == 512)
         return launch<2048, 512>(p, tokens, s);
     return launch<0, 0>(p, tokens, s);
+}
+
+extern "C" int oktin_nvfp4_has_tcgen05() {
+#ifdef OKTIN_TCGEN05
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+// TC tables are tiled at load time. Never feed their weights to the row-major path.
+// Reserve 64 x 2048 floats after the normal intermediate for per-route outputs.
+extern "C" int oktin_nvfp4_moe_tcgen05(const void *table, int count, const float *x,
+                                      const int *ids, const float *weights, float *scratch,
+                                      float *out, int tokens, int topk, int hidden,
+                                      int middle, void *stream) {
+#ifndef OKTIN_TCGEN05
+    return int(cudaErrorNotSupported);
+#else
+    if (!table || !x || !ids || !weights || !scratch || !out ||
+        (uintptr_t(x) | uintptr_t(scratch)) % alignof(float4) ||
+        (uintptr_t(out) | uintptr_t(weights) | uintptr_t(ids)) % 4 ||
+        uintptr_t(table) % alignof(Expert) ||
+        count < 1 || count > 4096 || tokens < 1 || tokens > 65535 ||
+        x == out || topk != 8 || hidden != 2048 || middle != 512)
+        return int(cudaErrorInvalidValue);
+    Batch p{static_cast<const Expert *>(table), x, ids, weights, scratch, out,
+            count, topk, hidden, middle};
+    auto s = static_cast<cudaStream_t>(stream);
+    float *down = scratch + size_t(tokens) * 8 * 512;
+    for (int start = 0; start < tokens; start += 8) {
+        const int n = tokens - start < 8 ? tokens - start : 8;
+        auto *plan = reinterpret_cast<Plan *>(p.out);
+        plan_routes<<<1, 64, 0, s>>>(p, n, plan);
+        if (auto err = cudaGetLastError(); err != cudaSuccess) return int(err);
+        if (int err = tc_moe(p, n, s, plan, down)) return err;
+        p.x += n * 2048;
+        p.ids += n * 8;
+        p.weights += n * 8;
+        p.scratch += n * 8 * 512;
+        p.out += n * 2048;
+    }
+    return int(cudaSuccess);
+#endif
 }

@@ -11,6 +11,7 @@ struct Table {
     middle: i32,
     count: i32,
     device: DeviceBuf,
+    tiled: bool,
 }
 
 fn valid_span<T>(base: *const T, count: usize, stride_bytes: usize) -> bool {
@@ -83,6 +84,47 @@ pub unsafe extern "C" fn oktin_q4_table(
     scales: *const u8,
     scale2: *const f32,
 ) -> *mut c_void {
+    // SAFETY: The caller guarantees the spans documented above.
+    unsafe { new_table(hidden, middle, count, weights, scales, scale2, false) }
+}
+
+/// Whether this library includes the architecture-specific Thor kernels.
+#[unsafe(no_mangle)]
+pub extern "C" fn oktin_q4_has_tcgen05() -> i32 {
+    // SAFETY: Reads only a compile-time constant.
+    unsafe { oktin_nvfp4_has_tcgen05() }
+}
+
+/// Upload a tiled table for W4A16. Returns null for unsupported builds and shapes.
+///
+/// # Safety
+/// Same storage and lifetimes as `oktin_q4_table`. Both weights and scales
+/// must be packed as [row / 64, column / 16, row % 64, bytes per group].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_table_tcgen05(
+    hidden: i32,
+    middle: i32,
+    count: i32,
+    weights: *const u8,
+    scales: *const u8,
+    scale2: *const f32,
+) -> *mut c_void {
+    if (hidden, middle) != (2048, 512) || oktin_q4_has_tcgen05() == 0 {
+        return ptr::null_mut();
+    }
+    // SAFETY: Tiling changes the layout, not the storage size or lifetimes.
+    unsafe { new_table(hidden, middle, count, weights, scales, scale2, true) }
+}
+
+unsafe fn new_table(
+    hidden: i32,
+    middle: i32,
+    count: i32,
+    weights: *const u8,
+    scales: *const u8,
+    scale2: *const f32,
+    tiled: bool,
+) -> *mut c_void {
     // SAFETY: The FFI caller supplies the host scale array as documented.
     let Some(experts) = (unsafe { descriptors(hidden, middle, count, weights, scales, scale2) })
     else {
@@ -96,6 +138,7 @@ pub unsafe extern "C" fn oktin_q4_table(
         middle,
         count,
         device,
+        tiled,
     }))
     .cast()
 }
@@ -114,6 +157,16 @@ pub unsafe extern "C" fn oktin_q4_drop(table: *mut c_void) {
 }
 
 unsafe extern "C" {
+    fn oktin_qwen4_draft_scores(
+        x: *const c_void,
+        sx: *const f32,
+        weights: *const c_void,
+        sw: *const f32,
+        out: *mut c_void,
+        tokens: i32,
+        rows: i32,
+        stream: *mut c_void,
+    ) -> i32;
     fn oktin_qwen4_gemv(
         x: *const c_void,
         weights: *const c_void,
@@ -145,6 +198,21 @@ unsafe extern "C" {
         middle: i32,
         stream: *mut c_void,
     ) -> i32;
+    fn oktin_nvfp4_moe_tcgen05(
+        table: *const c_void,
+        count: i32,
+        x: *const f32,
+        ids: *const i32,
+        weights: *const f32,
+        scratch: *mut f32,
+        out: *mut f32,
+        tokens: i32,
+        topk: i32,
+        hidden: i32,
+        middle: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    fn oktin_nvfp4_has_tcgen05() -> i32;
     fn oktin_qwen4_hc_norm(
         x: *const c_void,
         gain: *const f32,
@@ -216,12 +284,35 @@ pub unsafe extern "C" fn oktin_q4_gemm(
     unsafe { oktin_qwen4_gemm(x, weights, out, tokens, rows, hidden, stream) }
 }
 
+/// Score draft candidates using symmetric INT8 rows. The target stays BF16.
+///
+/// # Safety
+/// Supply separate contiguous device buffers for x [tokens, 2048], weights
+/// [rows, 2048] (both 16-byte aligned INT8), their FP32 per-row scales and
+/// BF16 output [tokens, rows]. Keep them live until the stream completes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oktin_q4_draft_scores(
+    x: *const c_void,
+    sx: *const f32,
+    weights: *const c_void,
+    sw: *const f32,
+    out: *mut c_void,
+    tokens: i32,
+    rows: i32,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: Device shapes, storage and stream lifetime are the caller's contract.
+    unsafe { oktin_qwen4_draft_scores(x, sx, weights, sw, out, tokens, rows, stream) }
+}
+
 /// Enqueue routed experts on the caller's CUDA stream and return the CUDA status.
 ///
 /// # Safety
 /// Use a live table and contiguous device arrays on the same device.
 /// x/out are [tokens, hidden], ids/weights [tokens, topk], and scratch
-/// [tokens, topk, middle]. Keep them live without conflicting accesses until
+/// [tokens, topk, middle]. For a tiled table use topk=8, distinct x and out,
+/// and append 64 * 2048 floats to scratch for the per-route down projection.
+/// Keep all buffers live without conflicting accesses until
 /// the stream finishes, even if a later kernel fails to launch.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oktin_q4_moe(
@@ -239,10 +330,15 @@ pub unsafe extern "C" fn oktin_q4_moe(
     let Some(t) = (unsafe { table.cast::<Table>().as_ref() }) else {
         return 1; // cudaErrorInvalidValue
     };
+    let launch = if t.tiled {
+        oktin_nvfp4_moe_tcgen05
+    } else {
+        oktin_nvfp4_moe_decode
+    };
     // SAFETY: The kernel checks launch bounds and pointer alignment. Device
     // storage and the stream are supplied under the FFI contract above.
     unsafe {
-        oktin_nvfp4_moe_decode(
+        launch(
             t.device.as_ptr(),
             t.count,
             x,

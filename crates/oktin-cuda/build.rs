@@ -199,6 +199,7 @@ fn main() {
         "nvfp4_moe",
     ];
     println!("cargo:rerun-if-changed=kernels/fused_ffn.cuh");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_tcgen05.cuh");
     for name in kernels {
         println!("cargo:rerun-if-changed=kernels/{name}.cu");
     }
@@ -245,9 +246,12 @@ fn main() {
         }
     };
 
+    // nvcc --list-gpu-arch lists the generic target only. Thor instructions
+    // require a separate, explicit architecture-specific compilation.
+    let thor = raw_archs.len() == 1 && raw_archs[0] == "sm_110a";
     let mut arch_list: Vec<String> = Vec::new();
     for arch in raw_archs {
-        if supported.is_empty() || supported.iter().any(|s| s == &arch) {
+        if thor || supported.is_empty() || supported.iter().any(|s| s == &arch) {
             if !arch_list.contains(&arch) {
                 arch_list.push(arch);
             }
@@ -301,6 +305,9 @@ fn main() {
         ]);
         if supports_compress_mode {
             cmd.args(["--compress-mode", "size"]);
+        }
+        if thor && name == "nvfp4_moe" {
+            cmd.arg("-DOKTIN_TCGEN05");
         }
         if has_sm61_code {
             cmd.arg("-DOKTIN_HAS_SM61_CODE");

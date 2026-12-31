@@ -42,6 +42,14 @@ The example binds to container loopback. For network access configure Edge authe
 
 `OKTIN_CONTEXT` controls allocated KV capacity. Start small and measure memory on your hardware. `OKTIN_PREFILL_CHUNK` defaults to 128, must align to the compression ratio and cannot exceed 1024. Set `OKTIN_GRAPHS=0` for eager execution.
 
+## Routed expert precision
+
+The default `OKTIN_CUDA_NVFP4_MOE=w4a32` keeps the FP32 arithmetic of the original packed kernel. With hidden size 2048, expert width 512 and top-k 8, verification blocks of 2–8 tokens now group routes on the GPU. Pairs of routes for the same expert share the packed gate and up loads. The down projection retains the original slot order and reduction tree. Other shapes and long prefills continue to use the original path.
+
+For the experimental Thor W4A16 path, build with `--build-arg OKTIN_CUDA_ARCH=sm_110a` (CUDA 13.2 or newer) and run with `-e OKTIN_CUDA_NVFP4_MOE=w4a16`. These choices are independent of `OKTIN_SPECULATIVE`. The loader rejects an unsupported build, device or shape. Tiling the weights and scales at load time preserves the on-disk checkpoint and packed size. A tiled table always uses the matching kernels, including for single-token decode and prefill tails.
+
+On SM_110a the W4A16 kernel groups up to eight routes for each expert. Producer warps unpack weights and block scales into BF16 in Tensor Memory. A separate warp issues `tcgen05.mma` with FP32 accumulators. The projection scale stays in FP32. The intermediate is rounded to BF16 for the down projection, which uses 512 KiB of temporary output storage per launch. This rounding can change greedy decisions. Use W4A32 for the measured accuracy baseline.
+
 ## Generation
 
 The worker consumes the global `OKTIN_SPECULATIVE` selection. Omission or `off` runs only the target. No draft weights or recurrent snapshots are allocated in this mode.
@@ -49,6 +57,8 @@ The worker consumes the global `OKTIN_SPECULATIVE` selection. Omission or `off` 
 - `ngram` reuses the bounded suffix proposer from Oktin's protocol crate.
 - `mtp` needs the checkpoint's single BF16 prediction layer with shared target embeddings and head.
 - `dflash2` needs a separately mounted `OKTIN_DFLASH2_DIR` containing a compatible causal, eight-position DFlash2 SafeTensors snapshot. It proposes up to seven tokens along the greedy path through the candidate scores and truncates low-confidence suffixes before verification.
+
+On Thor with 2048 hidden channels the DFlash2 proposer screens the full vocabulary using signed INT8 dot products with per-row scales. It recomputes 64 candidates per position with the original BF16 head before passing the best 16 to the checkpoint selector. For 248,320 vocabulary entries the extra INT8 table takes 485 MiB plus about 1 MiB for scales. It is allocated only with DFlash2. The target still projects the entire vocabulary with its original weights. This optimization can change proposed tokens. Only target decisions are committed.
 
 Only greedy requests whose full prompt and output budget fit within the dense attention budget use drafts. Other requests use the ordinary target path. The target verifies every proposed block. A mismatch restores the accepted recurrent and convolution state. Future KV slots stay masked until overwritten. Batch-dependent numerical rounding may change greedy ties.
 
@@ -66,8 +76,10 @@ These are single-client HTTP measurements on one SM_110 GPU with RadixArk/Qwen4-
 | Oktin + Edge, DFlash2 K=7, BF16 MMA and proposal graphs | 53.33 | 236 | 261/400 |
 | Oktin + Edge, DFlash2 up to K=7, shared activation tiles and adaptive verification | 67.36 | 203 | 266/400 |
 | Oktin + Edge, same with packed E2M1 byte permutations | 69.72 | 185 | 266/400 |
+| Oktin + Edge, grouped W4A32 experts, adaptive DFlash2 K≤7 | 72.71 | 185 | 266/400 |
+| Oktin + Edge, grouped W4A32 and DFlash2 with INT8 screening and BF16 reranking | 76.31 | 181 | 266/400 |
 
-Run `smoke.py --bench-code` to exercise the same prompts. The last build measured 54.32, 69.72 and 69.88 tokens/s, including first-use CUDA graph capture. The previous build measured 52.70, 67.36 and 68.17. Short graphs cover accepted prefix lengths 1 through 8. The verifier reads its decisions in one host transfer, then on a mismatch restores the pre-block recurrent state and reapplies only the accepted prefix. The vocabulary projection at eight rows measured 4.17 ms with BF16 MMA and 6.94 ms with PyTorch in the cold-weight CUDA microbenchmark. Routed projections still use W4A32 math. The vLLM baseline uses W4A4 experts, several FP8 projections and adaptive verification.
+Run `smoke.py --bench-code` to exercise the same prompts. Grouped W4A32 measured 56.08, 73.32 and 72.71 tokens/s, including first-use CUDA graph capture. A second run measured 63.13, 72.82 and 72.71. The previous build measured 54.32, 69.72 and 69.88 on first use. With DFlash2 screening, first use measured 59.02, 76.80 and 76.31 tokens/s. The repeat measured 65.44, 75.92 and 75.99 tokens/s. All four generated code answers matched the 69.72 build byte for byte with both optimizations. This is a 9.5% increase over that build and 18.75% below the earlier vLLM median. Short graphs cover accepted prefix lengths 1 through 8. The verifier reads its decisions in one host transfer, then on a mismatch restores the pre-block recurrent state and reapplies only the accepted prefix. The vocabulary projection at eight rows measured 4.17 ms with BF16 MMA and 6.94 ms with PyTorch in the cold-weight CUDA microbenchmark. Routed projections still use W4A32 math. The vLLM baseline uses W4A4 experts, several FP8 projections and adaptive verification.
 
 The four code prompts each exercise 100 cases against a single generated function. The harness extracts the first Python block. Interval painting, dependency scheduling, escaped log parsing and rate limiting respectively scored 39/49/78/100 on the last build, 39/49/73/100 with the first MMA build, 7/100/78/40 initially and 22/100/23/100 with vLLM. The initial Oktin paint answer contained four blocks. Its last block scored 100 when examined separately. The later dependency scheduler ignored some prerequisites and counted unrelated nodes. The rate limiter now caches earlier decisions correctly. These scores are sensitive to formatting, the generated algorithm and small logit changes. They cannot establish a general quality ranking.
 
@@ -85,6 +97,14 @@ A shape-dependent change in a single normalized KV element changed a later greed
 
 A separate profiling process with the experimental FP32 router timed the same three short requests with active lexical rows staged from host memory outside the timed regions. With all seven proposals the verifier took about 55 ms per round. Cutting the verification prefix when the product of selector probabilities drops below 0.15 reduced this to about 49 ms. The drafter used about 10 ms and state restoration about 1.5 ms. The three 384-token sequences matched the full-width run. The cutoff is a heuristic calibrated on Thor. It uses probabilities normalized over shortlisted candidates and never overrides a target decision.
 
+In an isolated proposer experiment, screening and BF16 reranking reduced draft time from about 9.9 to 8.1 ms per round. Each of the three 384-token continuations matched its BF16-only counterpart. The target still took about 44 ms per verification step on the two faster requests, emitting about four tokens per step. Matching 93.92 tokens/s with four emitted tokens would require the entire step, including drafting and state updates, to take at most 42.6 ms.
+
+### Grouped expert experiments
+
+A separate eight-row trace averaged 30.51 distinct experts among 64 routes. Replaying all 40 routed layers took 18.99 ms before grouping and 15.69 ms after. At the same 216 teacher-forced positions, all vocabulary logits matched the previous W4A32 build. In a separate interleaved benchmark, W4A16 took 336 µs versus 466 µs for the ungrouped W4A32 kernel on mixed routes. With one expert per route it was slower (664 versus 520 µs). These are kernel timings, independent of the HTTP results above.
+
+With W4A16 throughout prefill and verification, the top token changed at 9 of 216 positions relative to W4A32. Code scores fell to 16/42/8/100 (166/400). Adding a second down projection for the BF16 rounding residual reduced the per-layer error but changed 12 of 216 decisions and scored 247/400. The residual experiment is excluded. On real checkpoint weights the shipped W4A16 kernel's relative output error was 1.46e-5 against its BF16 activation reference. The W4A32 kernel's error was 2.83e-7 against FP32. The two references measure different operations.
+
 The experiments drew on the [Transformers router](https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py), [Strata's Qwen4 drafting and tap notes](https://github.com/SafeGuardian/strata/blob/main/docs/QWEN4_35B.md), [TensorFold's same-precision Thor results](https://github.com/ashhart/TensorFold/issues/6281) and [TandemEngine's teacher-forced evaluation](https://github.com/TandemLLM/TandemEngine/blob/main/docs/qwen4-35b-a3b.md). Their workloads and precision choices differ.
 
 ## Check
@@ -100,6 +120,11 @@ do
 done
 python3 tests/nvfp4_moe.py --lib ./libnvfp4_moe.so --suite
 python3 tests/nvfp4_moe.py --lib ./libnvfp4_moe.so "$CK" --bench --prefill 32
+# Optional SM_110a path on Thor with CUDA 13.2+
+nvcc -O3 -std=c++17 --use_fast_math -gencode=arch=compute_110a,code=sm_110a \
+  -DOKTIN_TCGEN05 -Xcompiler -fPIC --shared kernels/nvfp4_moe.cu -o libthor.so
+python3 tests/nvfp4_moe.py --lib ./libthor.so --tcgen05 --suite --prefill 8
+python3 tests/nvfp4_moe.py --lib ./libthor.so --tcgen05 "$CK" --bench --prefill 8
 python3 tests/qwen4_gdn.py --lib ./libqwen4_gdn.so
 python3 tests/qwen4_hc.py --lib ./libqwen4_hc.so --bench
 python3 tests/qwen4_gemv.py --lib ./libqwen4_gemv.so --bench --checkpoint "$CK"

@@ -4,6 +4,7 @@ nvcc -O3 -std=c++17 --use_fast_math -arch=sm_110 -Xcompiler -fPIC --shared \
     kernels/nvfp4_moe.cu -o libnvfp4.so
 python3 tests/nvfp4_moe.py --suite
 python3 tests/nvfp4_moe.py [checkpoint_dir] [--lib ./libnvfp4.so] [--bench --prefill 32]
+python3 tests/nvfp4_moe.py [checkpoint_dir] --tcgen05 --prefill 8  # -gencode=arch=compute_110a,code=sm_110a -DOKTIN_TCGEN05
 """
 
 import argparse
@@ -81,23 +82,38 @@ def check_packed_words(decode):
     assert torch.equal(mid.T, 128 * e2m1_table()[codes]), "wrong E2M1 sign, magnitude or nibble order"
 
 
-def reference(experts, x, ids, weights, intermediate):
+def tile_matrix(w, s, g):
+    rows, groups = s.shape
+
+    def tile(t, size):
+        return t.view(torch.uint8).view(rows // 64, 64, groups, size).transpose(1, 2).contiguous()
+
+    return tile(w, 8), tile(s, 1), g
+
+
+def reference(experts, x, ids, weights, intermediate, w4a16=False):
     lut = e2m1_table()
 
-    def unpack(w, s, g):
+    def project(inputs, matrix):
+        w, s, g = matrix
         codes = torch.stack((w & 15, w >> 4), dim=-1).flatten(1)
-        return lut[codes.long()] * s.float().repeat_interleave(16, dim=1) * g
+        decoded = lut[codes.long()] * s.float().repeat_interleave(16, dim=1)
+        if w4a16:
+            # E2M1 * E4M3FN is exact in BF16. The global FP32 scale follows the dot.
+            return (inputs @ decoded.bfloat16().float().T) * g
+        return inputs @ (decoded * g).T
 
     out = torch.zeros_like(x)
     mid = x.new_full((*weights.shape, intermediate), torch.nan)
-    for i, expert in enumerate(experts):
-        gate, up, down = (unpack(*m) for m in expert)
-        # Each token routes to a given expert at most once.
+    for i, (gate, up, down) in enumerate(experts):
         t, k = torch.where(ids == i)
         inputs = x[t]
-        act = silu(inputs @ gate.T) * (inputs @ up.T)
+        act = silu(project(inputs, gate)) * project(inputs, up)
         mid[t, k] = act
-        out[t] += weights[t, k, None] * (act @ down.T)
+        if w4a16:
+            act = act.bfloat16().float()
+        # A token may have duplicate picks. Each slot has its own coefficient.
+        out.index_add_(0, t, weights[t, k, None] * project(act, down))
     return mid, out
 
 
@@ -140,51 +156,88 @@ def expert_count(prefill, hidden, intermediate, topk, available):
     return count
 
 
-def check(decode, args, hidden, intermediate, topk, available=128):
+def check(decode, args, hidden, intermediate, topk, available=128, *, tcgen05=False):
     count = expert_count(args.prefill, hidden, intermediate, topk, available)
     experts = load_experts(args.checkpoint, hidden, intermediate, count)
     # Keep packed tensors alive while CUDA uses their addresses in the descriptor table.
+    packed = [[tile_matrix(*m) for m in expert] for expert in experts] if tcgen05 else experts
     table = b"".join(struct.pack("=QQf4x", w.data_ptr(), s.data_ptr(), g)
-                     for expert in experts for w, s, g in expert)
+                     for expert in packed for w, s, g in expert)
     desc = torch.tensor(list(table), dtype=torch.uint8, device="cuda")
     # Keep all benchmark routes active. Only the two extra rows have masked routes.
-    tokens = args.prefill + 2
+    grouped = (hidden, intermediate, topk) == (2048, 512, 8)
+    tokens = max(16 if grouped else 1, args.prefill) + 2
     ids = torch.arange(tokens * topk, dtype=torch.int32).reshape(tokens, topk) % count
+    if grouped:
+        # Keep the first block spread. In the next, nine picks for expert zero
+        # span two groups, including a duplicate in the last row.
+        ids[8:16] = torch.arange(topk)
+        ids[15, 1] = 0
     ids = ids.gather(1, torch.rand(ids.shape).argsort(1)).cuda()
     ids[-2, 0] = -1
     ids[-2, 2:3] = count
     ids[-1, ::2] = count
     ids[-1, 1::2] = -1
     x = torch.randn(tokens, hidden, device="cuda")
+    if tcgen05:
+        x = x.bfloat16().float()
     weights = torch.randn(ids.shape, device="cuda").softmax(-1)
     valid = (ids >= 0) & (ids < count)
     weights[~valid] = torch.nan
-    mid = x.new_full((*ids.shape, intermediate), torch.nan)
+    elements = ids.numel() * intermediate
+    scratch = x.new_full((elements + (8 * topk * hidden if tcgen05 else 0),), torch.nan)
+    mid = scratch[:elements].view(*ids.shape, intermediate)
     out = torch.full_like(x, torch.nan)
     buffers = (desc.data_ptr(), len(experts), x.data_ptr(), ids.data_ptr(), weights.data_ptr(),
                mid.data_ptr(), out.data_ptr())
     stream = torch.cuda.current_stream().cuda_stream
     check_guards(decode, buffers, topk, hidden, intermediate, stream)
 
-    def run(n):
-        rc = decode(*buffers, n, topk, hidden, intermediate, stream)
+    def run(n, ptrs=buffers):
+        rc = decode(*ptrs, n, topk, hidden, intermediate, stream)
         if rc:
-            raise RuntimeError(f"oktin_nvfp4_moe_decode returned CUDA error {rc}")
+            raise RuntimeError(f"{decode.__name__} returned CUDA error {rc}")
 
     run(tokens)
     torch.cuda.synchronize()
-    ref_mid, ref_out = reference(experts, x, ids, weights, intermediate)
+    ref_mid, ref_out = reference(experts, x, ids, weights, intermediate, tcgen05)
     assert mid[~valid].isnan().all(), "masked scratch overwritten"
     assert (out[-1] == 0).all(), "fully masked token must produce zeros"
-    print(f"{args.checkpoint or 'synthetic'} {hidden}x{intermediate} tokens={tokens} topk={topk} experts={count}")
+    print(f"{decode.__name__} {args.checkpoint or 'synthetic'} {hidden}x{intermediate} "
+          f"tokens={tokens} topk={topk} experts={count}")
     for name, actual, expected in (("gate_up", mid[valid], ref_mid[valid]), ("out", out, ref_out)):
         diff = actual - expected
         rel = diff.norm() / expected.norm()
         print(f"{name} max_abs={diff.abs().max().item():.6g} rel_l2={rel.item():.6g}")
-        assert rel < 2e-5, name
-        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=2e-5)
+        if tcgen05 and name == "out":
+            # FP32 reduction order can cross a BF16 rounding boundary before down.
+            assert rel < 1e-3, name
+        else:
+            assert rel < 2e-5, name
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=2e-5)
 
     batch_out = out.clone()
+    if grouped:
+        # Reuse the first scratch row. On Thor the short call puts down
+        # workspace directly after this row, overwriting later scratch slots.
+        rows = [*range(8, 16), tokens - 2, tokens - 1]
+        batch_mid = mid[rows]
+        # Force the short planner on duplicates and masks, even when the
+        # multi-block reference uses a different fallback for large batches.
+        for start, width in ((8, 8), (9, 3), (tokens - 2, 2)):
+            out[:width].fill_(torch.nan)
+            mid[:width].fill_(torch.nan)
+            run(width, (desc.data_ptr(), count, x[start].data_ptr(), ids[start].data_ptr(),
+                        weights[start].data_ptr(), mid.data_ptr(), out.data_ptr()))
+            expected = batch_out[start:start + width]
+            assert torch.equal(out[:width].view(torch.int32), expected.view(torch.int32))
+        for i, expected in zip(rows, batch_mid):
+            mid[0].fill_(torch.nan)
+            out[0].fill_(torch.nan)
+            run(1, (desc.data_ptr(), count, x[i].data_ptr(), ids[i].data_ptr(),
+                    weights[i].data_ptr(), mid.data_ptr(), out.data_ptr()))
+            for single, batch in ((mid[0], expected), (out[0], batch_out[i])):
+                assert torch.equal(single.view(torch.int32), batch.view(torch.int32)), f"row {i} changed"
     for n in sorted({1, args.prefill}):
         out[:n].fill_(torch.nan)
         mid[:n].fill_(torch.nan)
@@ -193,7 +246,8 @@ def check(decode, args, hidden, intermediate, topk, available=128):
         else:
             run(n)
         assert torch.equal(out[:n], batch_out[:n]), "expert output changed with token count"
-        torch.testing.assert_close(out[:n], ref_out[:n], rtol=1e-4, atol=2e-5)
+        if not tcgen05:
+            torch.testing.assert_close(out[:n], ref_out[:n], rtol=1e-4, atol=2e-5)
 
 
 def cases(args):
@@ -215,6 +269,7 @@ def main():
     parser.add_argument("--intermediate", type=int, default=512)
     parser.add_argument("--topk", type=int, default=8)
     parser.add_argument("--suite", action="store_true", help="run synthetic shapes and route counts")
+    parser.add_argument("--tcgen05", action="store_true", help="also check grouped Thor W4A16")
     parser.add_argument("--bench", action="store_true", help="time hot routes with CUDA events")
     parser.add_argument("--prefill", type=int, default=1, help="also test N fully routed tokens")
     args = parser.parse_args()
@@ -222,7 +277,8 @@ def main():
         parser.error("--suite uses synthetic weights only")
     if not 1 <= args.prefill <= 65533:
         parser.error("--prefill must be between 1 and 65533")
-    decode = ctypes.CDLL(args.lib).oktin_nvfp4_moe_decode
+    lib = ctypes.CDLL(args.lib)
+    decode = lib.oktin_nvfp4_moe_decode
     ptr, integer = ctypes.c_void_p, ctypes.c_int
     decode.argtypes = [ptr, integer, ptr, ptr, ptr, ptr, ptr, integer, integer, integer, integer, ptr]
     decode.restype = integer
@@ -230,8 +286,17 @@ def main():
     torch.set_float32_matmul_precision("highest")
     if args.suite:
         check_packed_words(decode)
-    for shape in cases(args):
+    shapes = cases(args)
+    if args.tcgen05 and not any(shape[:3] == (2048, 512, 8) for shape in shapes):
+        parser.error("--tcgen05 requires hidden=2048, intermediate=512, topk=8")
+    for shape in shapes:
+        torch.manual_seed(42)
         check(decode, args, *shape)
+        if args.tcgen05 and shape[:3] == (2048, 512, 8):
+            torch.manual_seed(42)
+            tc = lib.oktin_nvfp4_moe_tcgen05
+            tc.argtypes, tc.restype = decode.argtypes, decode.restype
+            check(tc, args, *shape, tcgen05=True)
 
 
 if __name__ == "__main__":

@@ -105,6 +105,35 @@ def check(lib, w, tokens, bench=False):
             print(f"{label} graph p50 cold={cold:.2f} us hot={hot:.2f} us")
 
 
+def check_draft(lib):
+    # A full signed INT8 dot product fits exactly in FP64. Use INT32 logic
+    # for the oracle by converting the resulting exact sum back to FP32.
+    run = lib.oktin_qwen4_draft_scores
+    run.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 2 + [ctypes.c_void_p]
+    run.restype = ctypes.c_int
+    rows = 272
+    x, w = [torch.randint(-127, 128, (n, 2048), device="cuda", dtype=torch.int8) for n in (8, rows)]
+    sx, sw = [torch.rand(n, device="cuda") for n in (8, rows)]
+    x[0].zero_()
+    x[1].fill_(-127)
+    w[1].fill_(127)
+    expected = ((x.double() @ w.double().T).float() * (sx[:, None] * sw)).bfloat16()
+    out = torch.empty_like(expected)
+    ptrs = [v.data_ptr() for v in (x, sx, w, sw, out)]
+    stream = torch.cuda.current_stream().cuda_stream
+    for n, r in ((0, rows), (9, rows), (7, rows - 1)):
+        assert run(*ptrs, n, r, stream) == 1
+    for i in range(len(ptrs)):
+        invalid = ptrs.copy()
+        invalid[i] += 1
+        assert run(*invalid, 7, rows, stream) == 1
+    for n in range(1, 9):
+        out.fill_(torch.nan)
+        assert run(*ptrs, n, rows, stream) == 0
+        assert torch.equal(out[:n], expected[:n]) and out[n:].isnan().all()
+    print("INT8 draft projection matches scaled integer sums for all blocks 1..8")
+
+
 def check_hc(lib, rows, bench):
     # The 260-row case has four injection outputs in a partial MMA tile.
     w = weights(None, rows, 8192)
@@ -146,6 +175,7 @@ def main():
     torch.set_float32_matmul_precision("highest")
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
         if torch.cuda.get_device_capability()[0] >= 8:
+            check_draft(lib)
             for rows in (256, 260):
                 check_hc(lib, rows, args.bench)
         check(lib, weights(None, 1, 2048), 1)

@@ -88,6 +88,12 @@ class DraftLayer:
         return x + DynamicConv.apply(y, after)
 
 
+def quantize_rows(x):
+    values = x.float()
+    scales = values.abs().amax(1).clamp_min(1e-8) / 127
+    return (values / scales[:, None]).round().clamp_(-127, 127).to(torch.int8).contiguous(), scales
+
+
 class DFlash:
     def __init__(self, path: Path, model):
         c = SimpleNamespace(**json.loads((path / "config.json").read_text()))
@@ -109,6 +115,17 @@ class DFlash:
         self.embed, self.head, self.eps = model.embed, model.head, c.rms_norm_eps
         self.api = model.api
         self.window, self.k = c.sliding_window, d["selector_top_k"]
+        # The target and BF16 reranker retain the original head. Quantize one
+        # chunk at a time to avoid materializing a second FP32 vocabulary.
+        self.screen = None
+        if (self.api.thor and h == 2048 and vocab >= 64 and vocab % 16 == 0
+                and self.k <= 64 and hasattr(self.api, "oktin_q4_draft_scores")):
+            packed = self.head.new_empty(self.head.shape, dtype=torch.int8)
+            scales = self.head.new_empty(vocab, dtype=torch.float32)
+            for start in range(0, vocab, 4096):
+                part = slice(start, start + 4096)
+                packed[part], scales[part] = quantize_rows(self.head[part])
+            self.screen = packed, scales
         self.limit = min(model.c.indexer_budget, model.c.context)
         self.filled = 0
         capacity = self.limit + self.width + 1
@@ -141,8 +158,25 @@ class DFlash:
         distance = self.pos[:self.width + 1, None] - self.offsets
         self.causal = (distance >= 0) & (distance < self.window)
 
+    def candidates(self, h):
+        if self.screen is None:
+            return project(self.api, h, self.head).topk(self.k)
+        x, sx = quantize_rows(h)
+        packed, scales = self.screen
+        scores = h.new_empty((len(h), len(packed)))
+        ptrs = (x.data_ptr(), sx.data_ptr(), packed.data_ptr(), scales.data_ptr(), scores.data_ptr())
+        rc = self.api.oktin_q4_draft_scores(*ptrs, len(h), len(packed), torch.cuda.current_stream().cuda_stream)
+        if rc:
+            raise RuntimeError(f"CUDA DFlash2 screening failed ({rc})")
+        # No vocabulary prefix is excluded. Recompute the best 64 scores in BF16.
+        ids = scores.topk(64).indices
+        rows = self.head.index_select(0, ids.flatten()).view(len(h), 64, -1)
+        logits = torch.bmm(h[:, None], rows.transpose(1, 2)).squeeze(1)
+        unary, keep = logits.topk(self.k)
+        return unary, ids.gather(1, keep)
+
     def select(self, h, anchor):
-        unary, ids = project(self.api, h, self.head).topk(self.k)
+        unary, ids = self.candidates(h)
         # Score all adjacent candidate pairs at once. Follow the greedy path on-device.
         parents = torch.cat((anchor.expand(1, self.k), ids[:-1]))
         pred = self.pred.index_select(0, parents.flatten()).view(self.width, self.k, -1)

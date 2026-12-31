@@ -150,6 +150,58 @@ __global__ void gemm(const uint4 *__restrict__ x, const uint4 *__restrict__ w,
 #endif
 }
 
+// Screen the full vocabulary for DFlash2 only. Each 16-byte load supplies
+// two m16n8k32 tiles. INT32 is exact for 2048 signed INT8 products. The
+// shortlist is rescored with the original BF16 head before selection.
+constexpr int draft_warps = 8;
+__global__ void draft_scores(const uint4 *__restrict__ x, const float *__restrict__ sx,
+                             const uint4 *__restrict__ w, const float *__restrict__ sw,
+                             __nv_bfloat16 *__restrict__ out, int tokens, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int stride = 2048 / 16;
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    const int row = blockIdx.x * 16 + lane / 4;
+    const int token = lane / 4 < tokens ? lane / 4 : 0;
+    int4 sum = {};
+#pragma unroll
+    for (int col = warp * 4 + lane % 4; col < stride; col += 4 * draft_warps) {
+        const uint4 a = w[size_t(row) * stride + col], b = w[size_t(row + 8) * stride + col];
+        const uint4 v = x[token * stride + col];
+        auto dot = [&](unsigned a0, unsigned b0, unsigned a1, unsigned b1, unsigned x0, unsigned x1) {
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                         : "+r"(sum.x), "+r"(sum.y), "+r"(sum.z), "+r"(sum.w)
+                         : "r"(a0), "r"(b0), "r"(a1), "r"(b1), "r"(x0), "r"(x1));
+        };
+        dot(a.x, b.x, a.y, b.y, v.x, v.y);
+        dot(a.z, b.z, a.w, b.w, v.z, v.w);
+    }
+    __shared__ int4 partial[draft_warps][32];
+    partial[warp][lane] = sum;
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int i = 1; i < draft_warps; ++i) {
+        const int4 v = partial[i][lane];
+        sum.x += v.x;
+        sum.y += v.y;
+        sum.z += v.z;
+        sum.w += v.w;
+    }
+
+    const int t = 2 * (lane % 4);
+    if (t >= tokens) return;
+    const float s = sw[row], h = sw[row + 8];
+    out += size_t(t) * rows + row;
+    out[0] = __float2bfloat16_rn(float(sum.x) * (s * sx[t]));
+    out[8] = __float2bfloat16_rn(float(sum.z) * (h * sx[t]));
+    if (t + 1 < tokens) {
+        out[rows] = __float2bfloat16_rn(float(sum.y) * (s * sx[t+1]));
+        out[rows + 8] = __float2bfloat16_rn(float(sum.w) * (h * sx[t+1]));
+    }
+#endif
+}
+
 template <int Warps>
 int launch_gemm(const void *x, const void *w, void *out, int tokens,
                 int rows, int hidden, cudaStream_t stream) {
@@ -201,4 +253,21 @@ extern "C" int oktin_qwen4_gemm(const void *x, const void *w, void *out, int tok
     auto s = static_cast<cudaStream_t>(stream);
     if (rows >= 65536) return launch_gemm<16>(x, w, out, tokens, rows, hidden, s);
     return launch_gemm<4>(x, w, out, tokens, rows, hidden, s);
+}
+
+extern "C" int oktin_qwen4_draft_scores(const void *x, const float *sx, const void *w,
+                                        const float *sw, void *out, int tokens, int rows,
+                                        void *stream) {
+    if (!x || !w || !sx || !sw || !out || (uintptr_t(x) | uintptr_t(w)) % alignof(uint4) ||
+        (uintptr_t(sx) | uintptr_t(sw)) % alignof(float) || uintptr_t(out) % 2 ||
+        tokens < 1 || tokens > 8 || rows < 16 || rows % 16)
+        return int(cudaErrorInvalidValue);
+    cudaFuncAttributes attr{};
+    cudaError_t err = cudaFuncGetAttributes(&attr, draft_scores);
+    if (err != cudaSuccess) return int(err);
+    if (attr.binaryVersion < 80 || attr.ptxVersion < 80) return int(cudaErrorNotSupported);
+    draft_scores<<<rows / 16, dim3(32, draft_warps), 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint4 *>(x), sx, static_cast<const uint4 *>(w), sw,
+        static_cast<__nv_bfloat16 *>(out), tokens, rows);
+    return int(cudaGetLastError());
 }
