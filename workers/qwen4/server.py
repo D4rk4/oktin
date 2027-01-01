@@ -243,6 +243,10 @@ def _chat(reply, engine, tokenizer, model, data, prompt, remaining):
         reply.sse(dict(meta, object="chat.completion.chunk", choices=[choice]))
 
     msg, count, stopped = _generate(engine, tokenizer, prompt, params, chunk if stream else None)
+    # Publish only a successfully evaluated prompt. Streaming clients have
+    # already seen content; completion acknowledges the finished disk write.
+    if getattr(engine, "cache", None) is not None:
+        engine.cache.flush(engine.model)
     cached = getattr(engine, "cached_tokens", 0)
     calls = msg.get("tool_calls")
     reason = "tool_calls" if calls else "stop" if stopped else "length"

@@ -16,7 +16,9 @@ class _Point:
 class PrefixCache:
     """Keep the last prompt endpoint and up to two aligned restart points."""
 
-    def __init__(self, single_tenant=False):
+    def __init__(self, single_tenant=False, disk=None):
+        self.disk = disk
+        self.pending = False
         self.single_tenant = single_tenant
         self.hit = 0
         self.key = None
@@ -26,11 +28,14 @@ class PrefixCache:
     @classmethod
     def from_environment(cls):
         if os.getenv("OKTIN_ZDR_MODE") == "standard" and os.getenv("OKTIN_ALLOW_PREFIX_CACHE") == "1":
-            return cls(single_tenant=os.getenv("OKTIN_PREFIX_CACHE_SINGLE_TENANT") == "1")
+            from ssd_prefix import DiskPrefixes
+            return cls(single_tenant=os.getenv("OKTIN_PREFIX_CACHE_SINGLE_TENANT") == "1",
+                       disk=DiskPrefixes.from_environment())
         return None
 
     def begin(self, model, prompt, key, chunk):
         self.hit = 0
+        self.pending = False
         tokens = tuple(prompt)
         match = None
         if key == self.key:
@@ -44,6 +49,10 @@ class PrefixCache:
         # Generation only writes later KV, raw index and pooled index slots.
         # Discard stale checkpoints before any suffix can overwrite those slots.
         self.points = [p for p in self.points if match and p.end <= match.end]
+        if match is None and self.disk is not None:
+            match = self.disk.load(model, key, tokens, chunk)
+            if match is not None:
+                self.points = [match]
         self.key, self.tokens = key, tokens
         if match:
             for dest, saved in zip(model.prefix_states(), match.states, strict=True):
@@ -55,6 +64,12 @@ class PrefixCache:
         del self.points[:-2]
         states = tuple(x.clone() for x in model.prefix_states())
         self.points.append(_Point(end, states, hidden, result))
+        self.pending = end == len(self.tokens)
+
+    def flush(self, model):
+        if self.disk is not None and self.pending:
+            self.pending = False
+            self.disk.save(model, self.key, self.tokens, self.points[-1])
 
 
 def prefill(model, prompt, chunk, indexed, draft=None, cache=None, tenant=None):
@@ -66,6 +81,7 @@ def prefill(model, prompt, chunk, indexed, draft=None, cache=None, tenant=None):
     if cache is not None:
         if tenant is None and not cache.single_tenant:
             # Anonymous requests can overwrite every physical slot.
+            cache.pending = False
             cache.points.clear()
             cache.key, cache.tokens, cache.hit = None, (), 0
             cache = None
