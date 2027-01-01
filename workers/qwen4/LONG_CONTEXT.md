@@ -1,5 +1,25 @@
 # Qwen4 MoE at 128K
 
+## SSD restart at 128K
+
+One fixed [orbit HTTP request](bench_ssd.py), 131072 input tokens and 128 generated tokens, Qwen4-35B-A3B-NVFP4, greedy decoding, thinking off, no speculative draft, one client. Each restart recreated both the worker and Edge. The client timed the POST through the first nonempty SSE content after the new endpoint was ready. The initial request had no prefix hit. Each repeat restored all 131072 tokens.
+
+| GPU | Cold TTFT | RAM repeat | Restart TTFT, three runs | Median | Speedup over cold |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Thor SM110 | 23.541 s | 35.7 ms | 4.767 / 4.764 / 5.325 s | 4.767 s | 4.94× |
+| GB10 SM121 | 55.623 s | 22.4 ms | 25.168 / 22.252 / 25.345 s | 25.168 s | 2.21× |
+
+| GPU | Process start to ready | Of which fingerprint | SSD restore in worker | Start + first content, estimate | First save |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Thor SM110 | 123.517 s | 42.839 s | 4.544 s | 128.281 s | 9.925 s |
+| GB10 SM121 | 175.177 s | 21.287 s | 24.771 s | 200.522 s | 22.144 s |
+
+The startup columns use medians over the three restarts. Two brief synthetic copy probes ran during the second GB10 model load and finished before that worker became ready. Startup costs may include contention. The estimate adds each observed readiness interval to its corresponding HTTP TTFT before taking the median. It excludes request construction and process teardown. Readiness includes loading weights, fingerprinting all shards and warming kernels. The first save runs after streamed content and before the final usage frame. This version reads the model files again to fingerprint them. That cost alone exceeded the TTFT saving on Thor. The speedups above apply only to requests submitted after readiness. A separate control with persistence disabled would be needed to compare total startup times.
+
+Each SafeTensors snapshot was 2,833,779,520 bytes. The old process exited before file-specific eviction. Linux mincore reported 0 of 691841 pages resident before each restart. Other files, model weights, compiler caches and device-internal caches were not flushed. The worker logged a verified SSD restore for every new process. HTTP response text hashes were identical to the cold run on the same GPU. The two GPUs produced different continuations, both with the correct retrieval code on the first line.
+
+See [measurements and execution flags](ssd_128k.json) and [SSD configuration and methodology](SSD_PREFIX.md). The measured source revision is [19b7c68](https://github.com/D4rk4/oktin/commit/19b7c68f8ace4f831709748207eaa24dc667a646). The cache format is specific to this experimental worker.
+
 ## Cross-platform quality and timing
 
 Each row uses one unbatched worker, one GPU, greedy decoding, no draft, no thinking, a 133120-ID context limit, 4096-ID chunks and prefix reuse within a single client. The inputs come from [bench_long.py](bench_long.py). Each engine received identical prompt IDs within a checkpoint. Six retrieval answers are graded. The question beyond the document cutoff does not count.

@@ -168,7 +168,7 @@ The worker provides health checks, model list and detail, tokenization, detokeni
 
 Set `OKTIN_ZDR_MODE=standard` and `OKTIN_ALLOW_PREFIX_CACHE=1` on the worker to retain a prompt in memory across requests. The default, strict and ephemeral modes disable reuse. The worker takes the tenant from Edge's private IPC envelope. Requests without a tenant invalidate the cache unless `OKTIN_PREFIX_CACHE_SINGLE_TENANT=1` is set. Use that override only on a dedicated endpoint where all anonymous requests belong to one trust domain. A client-supplied user name or system message cannot select the cache.
 
-One worker keeps at most three checkpoints for one token sequence. An exact repeat can reuse the final prediction. A changed question can resume at a retained chunk boundary if every token through that point matches. Switching tenants, draft features, attention modes or chunk sizes forces a miss. There is no disk persistence. Restarting the worker drops the entries.
+One worker keeps at most three checkpoints for one token sequence. An exact repeat can reuse the final prediction. A changed question can resume at a retained chunk boundary if every token through that point matches. Switching tenants, draft features, attention modes or chunk sizes forces a miss. The RAM cache is lost on restart. The opt-in [SSD endpoint cache](SSD_PREFIX.md) can restore compatible prefixes into a new process.
 
 Inspect `usage.prompt_tokens_details.cached_tokens` in JSON or the final SSE usage chunk (`stream_options.include_usage=true`). The worker also reports hits to Edge. For speculative requests the completion details count accepted and rejected candidates presented to the target.
 
