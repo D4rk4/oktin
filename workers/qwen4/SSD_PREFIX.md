@@ -55,6 +55,16 @@ Look for `ssd_prefix weights reused=11 hashed=0` on an unchanged 11-shard
 model. The existing `ssd_prefix fingerprint` timer covers the whole profile,
 including non-weight files. See [isolated measurements](LONG_CONTEXT.md#weight-digest-reuse).
 
+## Device transfers
+
+After verifying the file, the loader reads the newly mapped tensor pages
+on the CPU before copying to CUDA. The save path initializes large CPU
+destination buffers before the device writes to them. See the [transfer
+measurements](LONG_CONTEXT.md#cold-safetensors-mappings-on-cuda). To test
+page boundaries and exact byte transfers, run
+`python3 -m unittest -v test_snapshot_transfer test_qwen_snapshot test_ssd_prefix`
+in the worker directory. The non-default stream test needs a CUDA GPU.
+
 ## Measuring a restart
 
 Use one client with a context of at least 131200 tokens. The fixed `orbit` fixture requests 128 output tokens after 131072 input tokens. Run each command against the same model, flags, scope and mount. Wait for the worker to answer `GET /v1/models` before starting each request.

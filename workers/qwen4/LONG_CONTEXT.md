@@ -1,5 +1,72 @@
 # Qwen4 MoE at 128K
 
+## Cold SafeTensors mappings on CUDA
+
+The original [128K HTTP measurements](#ssd-restart-at-128k) include 24.771 s
+inside the GB10 snapshot loader and 4.544 s on Thor. The following controlled
+tests isolate the data transfers. Both hosts used PyTorch 2.14.0+cu130 and
+SafeTensors 0.8.0 with 4096-byte host pages.
+
+### First access
+
+The checksum pass reads the file into the OS page cache. SafeTensors then
+creates a fresh mapping. A CUDA copy can still pay for first access to the
+virtual pages of that mapping. On GB10, a 128 MiB BF16 copy from a new
+mapping took 709 ms. Copying the **same view** again took 2.4 ms. Closing
+and reopening the mapping reproduced the long transfer.
+
+For a separate control, reopen the same warm file before every timed row.
+The table reports two trials per path. The destination was already allocated.
+The CPU step reads one byte per page before the synchronized CUDA copy.
+
+| GPU | Direct copy, ms | CPU first touch, ms | Copy after touch, ms |
+| --- | ---: | ---: | ---: |
+| Thor | 137.15 / 90.52 | 21.81 / 12.33 | 1.73 / 1.66 |
+| GB10 | 738.66 / 715.20 | 7.71 / 1.74 | 2.85 / 2.92 |
+
+The worker now touches the pages including the unaligned tail before each
+large host-to-CUDA transfer. For the reverse direction it backs the host
+output pages before copying the snapshot out of the device. Both paths use
+the current stream and synchronous copies. No extra full-size pinned pool
+is needed. File format, digest verification and model buffer addresses stay
+unchanged. The updated worker source changes the cache fingerprint, so the
+first request on the new build must create its own snapshot.
+
+### Full-size restore probe
+
+A synthetic state matching the 35B layout occupied exactly 2,833,779,520
+bytes. Each process called the production loader with 131072 input IDs, ten
+full-attention layers, 30 recurrent layers, PLE history and a final prediction.
+The probe reset the buffers, evicted the test file and required zero resident
+pages with mincore. It checked the restored tensor contents after timing.
+
+| GPU | Path | Read + SHA-256, s | State validation and copy, s | Whole load, s |
+| --- | --- | ---: | ---: | ---: |
+| Thor | Original | 3.410 | 7.060 | 10.932 |
+| Thor | CPU first touch | 3.393 / 3.020 | 1.610 / 0.602 | 5.335 / 3.943 |
+| GB10 | Original | 3.429 / 3.301 | 26.544 / 29.377 | 30.619 / 33.659 |
+| GB10 | CPU first touch | 3.566 / 3.717 | 0.846 / 1.491 | 4.501 / 5.345 |
+
+After separating shape validation from the transfer helpers, the following
+runs repeated the same probe in the order optimized, original, optimized.
+The [original revision](https://github.com/D4rk4/oktin/commit/dcd4dd07c3f0796f49cfd08df5e86e26f2321a90)
+and [optimized revision](https://github.com/D4rk4/oktin/commit/036d80421af7f1a7c8757207e35bbfa5bd3283f0)
+use the same 2,833,779,520-byte file on each machine.
+
+| GPU | Path | Read + SHA-256, s | State validation and copy, s | Whole load, s |
+| --- | --- | ---: | ---: | ---: |
+| Thor | CPU first touch | 2.916 / 2.715 | 0.238 / 0.264 | 3.406 / 3.213 |
+| Thor | Original | 40.331 | 24.695 | 66.732 |
+| GB10 | CPU first touch | 4.313 / 3.821 | 0.082 / 0.083 | 4.411 / 3.921 |
+| GB10 | Original | 4.000 | 19.742 | 24.147 |
+
+The [instrumented runs](ssd_transfer.json) shared the machines with other
+GPU tests. The memory headroom check skipped a second Thor control in the
+first set. The 40.331 s checksum on Thor in the second set is an outlier.
+Do not infer a device speed ratio from these runs. They isolate the restore
+path and exclude model loading, tokenization and HTTP. SHA-256 still covers
+every byte before any model buffer is modified.
+
 ## Weight digest reuse
 
 The follow-up to the [128K restart test](#ssd-restart-at-128k) measured the
