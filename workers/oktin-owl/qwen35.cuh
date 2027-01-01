@@ -64,31 +64,52 @@ __global__ void norm(float *x, const float *residual, const BF *weight, float *o
         out[start + i] = x[start + i] * gain * (1.f + float(weight[i]));
 }
 
-__global__ void gates(float *a, float *b, const BF *log_a, const BF *bias, int size) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= size) return;
-    float x = a[i] + float(bias[i % Heads]);
-    float softplus = fmaxf(x, 0.f) + log1pf(expf(-fabsf(x)));
-    a[i] = expf(-expf(float(log_a[i % Heads])) * softplus);
-    b[i] = sigmoid(b[i]);
+// One warp per head and token. Keep raw input and the preceding three
+// samples immutable until every convolution window has been consumed.
+__global__ void prepare_gdn(const float *raw, const BF *weight, const float *history,
+                           float *prepared, bool reset) {
+    const int t = blockIdx.x, head = blockIdx.y;
+    float value[4], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int j = head * V + threadIdx.x + 32*i;
+        const BF *w = weight + j*4;
+        auto sample = [&](int row) {
+            return row >= 0 ? raw[row*QKV+j] :
+                   reset ? 0.f : history[(row+3)*QKV+j];
+        };
+        float y = float(w[0])*sample(t-3) + float(w[1])*sample(t-2)
+                + float(w[2])*sample(t-1) + float(w[3])*sample(t);
+        value[i] = y * sigmoid(y);
+        ss += value[i] * value[i];
+    }
+    float scale = 1.f;
+    if (head < 2*K/V) {
+        scale = rsqrtf(sum(ss) + 1e-6f);
+        if (head < K/V) scale *= rsqrtf(float(V));
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        prepared[t*QKV+head*V+threadIdx.x+32*i] = value[i] * scale;
 }
 
-// Each channel owns its three most recent raw inputs across chunk boundaries.
-__global__ void conv(float *x, const BF *weight, float *history, int n, bool reset) {
-    int j = blockIdx.x * blockDim.x + threadIdx.x;
-    float a = reset ? 0.f : history[j];
-    float b = reset ? 0.f : history[QKV + j];
-    float c = reset ? 0.f : history[2 * QKV + j];
-    const BF *w = weight + 4 * j;
-    for (int i = j; i < n * QKV; i += QKV) {
-        float d = x[i];
-        float y = float(w[0])*a + float(w[1])*b + float(w[2])*c + float(w[3])*d;
-        x[i] = y * sigmoid(y);
-        a = b; b = c; c = d;
+__global__ void history_and_gates(const float *raw, float *history, float *a, float *b,
+                                  const BF *log_a, const BF *bias, int n, bool reset) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    // Copy oldest first. For a one- or two-token suffix, earlier values
+    // come from later history rows owned by this same thread.
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        int row = n + i - 3;
+        history[i*QKV+j] = row >= 0 ? raw[row*QKV+j] :
+                           reset ? 0.f : history[(row+3)*QKV+j];
     }
-    history[j] = a;
-    history[QKV + j] = b;
-    history[2 * QKV + j] = c;
+    for (int i = j; i < n*Heads; i += QKV) {
+        float x = a[i] + float(bias[i % Heads]);
+        float softplus = fmaxf(x, 0.f) + log1pf(expf(-fabsf(x)));
+        a[i] = expf(-expf(float(log_a[i % Heads])) * softplus);
+        b[i] = sigmoid(b[i]);
+    }
 }
 
 // As in Oktin's Qwen4 GDN, one warp retains four rows of FP32 state.
@@ -106,15 +127,12 @@ __global__ void recurrent(const float *qkv, const float *decay, const float *bet
             s[r][i] = reset ? 0.f : state[(row + r) * V + lane + 32*i];
     for (int t = 0; t < n; ++t) {
         const float *x = qkv + t * QKV;
-        float q[4], k[4], qq = 0.f, kk = 0.f;
+        float q[4], k[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             q[i] = x[key + i*32];
             k[i] = x[K + key + i*32];
-            qq += q[i]*q[i]; kk += k[i]*k[i];
         }
-        float qs = rsqrtf(sum(qq) + 1e-6f) * rsqrtf(float(V));
-        float ks = rsqrtf(sum(kk) + 1e-6f);
         float g = decay[t * Heads + head], b = beta[t * Heads + head];
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -122,13 +140,13 @@ __global__ void recurrent(const float *qkv, const float *decay, const float *bet
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 s[r][i] *= g;
-                pred += s[r][i] * (k[i] * ks);
+                pred += s[r][i] * k[i];
             }
             float delta = b * (x[2 * K + row + r] - sum(pred)), y = 0.f;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                s[r][i] += delta * (k[i] * ks);
-                y += s[r][i] * (q[i] * qs);
+                s[r][i] += delta * k[i];
+                y += s[r][i] * q[i];
             }
             y = sum(y);
             if (!lane) out[t * H + row + r] = y;
@@ -143,10 +161,19 @@ __global__ void recurrent(const float *qkv, const float *decay, const float *bet
 
 // The gated GDN norm, unlike the text RMSNorm, has no unit offset.
 __global__ void gated_norm(float *x, const float *z, const BF *weight) {
-    int d = threadIdx.x, i = blockIdx.x * V + d;
-    float y = d < V ? x[i] : 0.f;
-    float gain = rsqrtf(reduce_block(d < V ? y*y : 0.f) / V + 1e-6f);
-    if (d < V) x[i] = y * gain * float(weight[d]) * z[i] * sigmoid(z[i]);
+    int start = blockIdx.x * V;
+    float y[4], ss = 0.f;
+#pragma unroll
+    for (int i=0;i<4;++i) {
+        y[i]=x[start+threadIdx.x+i*32];
+        ss += sum(y[i]*y[i]);
+    }
+    float gain = rsqrtf(ss / V + 1e-6f);
+#pragma unroll
+    for (int i=0;i<4;++i) {
+        int d = threadIdx.x+i*32, j = start+d;
+        x[j] = y[i] * gain * float(weight[d]) * z[j] * sigmoid(z[j]);
+    }
 }
 
 // Q is interleaved with its output gate per head. The first 64 dimensions
@@ -284,12 +311,12 @@ extern "C" int owl35_norm(float *x, const float *residual, const BF *w, float *o
 }
 extern "C" int owl35_gdn(float *qkv, const float *z, float *a, float *b,
                           const BF *conv_w, const BF *log_a, const BF *bias, const BF *norm_w,
-                          float *history, float *state, float *out, Span s,
+                          float *history, float *state, float *out, float *prepared, Span s,
                           cudaStream_t stream = nullptr) {
-    conv<<<QKV/256,256,0,stream>>>(qkv, conv_w, history, s.count, s.pos == 0);
-    gates<<<(s.count*Heads+255)/256,256,0,stream>>>(a, b, log_a, bias, s.count*Heads);
-    recurrent<<<dim3(V/16,Heads),dim3(32,4),0,stream>>>(qkv, a, b, state, out, s.count, s.pos == 0);
-    gated_norm<<<s.count*Heads,256,0,stream>>>(out,z,norm_w);
+    prepare_gdn<<<dim3(s.count,QKV/V),32,0,stream>>>(qkv,conv_w,history,prepared,s.pos==0);
+    history_and_gates<<<QKV/256,256,0,stream>>>(qkv,history,a,b,log_a,bias,s.count,s.pos==0);
+    recurrent<<<dim3(V/16,Heads),dim3(32,4),0,stream>>>(prepared, a, b, state, out, s.count, s.pos == 0);
+    gated_norm<<<s.count*Heads,32,0,stream>>>(out,z,norm_w);
     return int(cudaGetLastError());
 }
 extern "C" int owl35_attention(float *q, const float *k, const float *v, const BF *qn,

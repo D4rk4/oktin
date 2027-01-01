@@ -72,6 +72,7 @@ unsafe extern "C" {
         history: F,
         state: F,
         out: F,
+        prepared: F,
         s: Span,
         stream: Raw,
     ) -> i32;
@@ -518,6 +519,9 @@ impl Hybrid {
                             history.as_f32_ptr(),
                             state.as_f32_ptr(),
                             mixed,
+                            // All input projections have consumed norm. The
+                            // FF-wide scratch can now hold QKV rows.
+                            t.norm.as_f32_ptr(),
                             s,
                             stream,
                         ))?;

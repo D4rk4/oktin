@@ -31,7 +31,7 @@ static void test_gdn() {
     // using one scalar per head, independently of the warp implementation.
     constexpr int n=9;
     Array<float> qkv(n*QKV), z(n*H), a(n*Heads), b(n*Heads), history(3*QKV),
-        state(H*V), out(n*H);
+        state(H*V), out(n*H), prepared(n*QKV);
     Array<BF> conv_w(QKV*4), log_a(Heads), bias(Heads), gain(V);
     for(int i=0;i<4*QKV;++i) conv_w[i]=BF((i%4+1)*0.25f);
     for(int i=0;i<Heads;++i) log_a[i]=bias[i]=BF(0.f);
@@ -48,7 +48,7 @@ static void test_gdn() {
     auto run=[&](int pos,int rows){
         check(owl35_gdn(qkv.p+pos*QKV,z.p+pos*H,a.p+pos*Heads,b.p+pos*Heads,
                         conv_w.p,log_a.p,bias.p,gain.p,history.p,state.p,out.p+pos*H,
-                        {pos,rows,0,0,0}));
+                        prepared.p,{pos,rows,0,0,0}));
         check(cudaDeviceSynchronize());
     };
     prepare();
