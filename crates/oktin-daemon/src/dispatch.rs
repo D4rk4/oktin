@@ -578,12 +578,15 @@ pub(crate) fn dispatch_request(
                         let gpu_res =
                             if let Some(draft) = draft_guard.as_mut().and_then(|g| g.as_mut()) {
                                 let draft_k = state.cuda.speculative_k.load(Ordering::SeqCst);
-                                ce.generate_speculative_stream(
+                                ce.generate_speculative_stream_with_policy(
                                 draft,
                                 token_ids,
                                 max_new,
                                 eos_id,
-                                draft_k,
+                                oktin_protocol::SpeculativeOptions {
+                                    draft_k,
+                                    adaptive: state.speculative_adaptive.load(Ordering::Relaxed),
+                                },
                                 |tok_id| {
                                     if cancel_flag.load(Ordering::SeqCst) {
                                         cancelled = true;
@@ -622,11 +625,14 @@ pub(crate) fn dispatch_request(
                                 && ce.cpu_layer_count() == 0
                             {
                                 let draft_k = state.speculative_k.load(Ordering::SeqCst);
-                                ce.generate_ngram_speculative_stream(
+                                ce.generate_ngram_speculative_stream_with_policy(
                                 token_ids,
                                 max_new,
                                 eos_id,
-                                draft_k,
+                                oktin_protocol::SpeculativeOptions {
+                                    draft_k,
+                                    adaptive: state.speculative_adaptive.load(Ordering::Relaxed),
+                                },
                                 &mut || cancel_flag.load(Ordering::SeqCst),
                                 |tok_id| {
                                     if cancel_flag.load(Ordering::SeqCst) {
@@ -1017,13 +1023,19 @@ pub(crate) fn dispatch_request(
                             && ce.sampling.temperature <= 0.0
                         {
                             let draft_k = state.speculative_k.load(Ordering::SeqCst);
-                            let (c, p, o, stats) = ce.generate_ngram_speculative_stream(
-                                token_ids,
-                                max_new,
-                                eos_id,
-                                draft_k,
-                                &mut on_cpu_tok,
-                            );
+                            let (c, p, o, stats) = ce
+                                .generate_ngram_speculative_stream_with_policy(
+                                    token_ids,
+                                    max_new,
+                                    eos_id,
+                                    oktin_protocol::SpeculativeOptions {
+                                        draft_k,
+                                        adaptive: state
+                                            .speculative_adaptive
+                                            .load(Ordering::Relaxed),
+                                    },
+                                    &mut on_cpu_tok,
+                                );
                             if stats.proposed > 0 {
                                 oktin_log!(
                                     LogLevel::Info,
@@ -1046,13 +1058,19 @@ pub(crate) fn dispatch_request(
                             && ce.sampling.temperature <= 0.0
                         {
                             let draft_k = state.speculative_k.load(Ordering::SeqCst);
-                            let (c, p, o, stats) = ce.generate_ngram_speculative_stream(
-                                token_ids,
-                                max_new,
-                                eos_id,
-                                draft_k,
-                                &mut on_cpu_tok,
-                            );
+                            let (c, p, o, stats) = ce
+                                .generate_ngram_speculative_stream_with_policy(
+                                    token_ids,
+                                    max_new,
+                                    eos_id,
+                                    oktin_protocol::SpeculativeOptions {
+                                        draft_k,
+                                        adaptive: state
+                                            .speculative_adaptive
+                                            .load(Ordering::Relaxed),
+                                    },
+                                    &mut on_cpu_tok,
+                                );
                             if stats.proposed > 0 {
                                 oktin_log!(
                                     LogLevel::Info,

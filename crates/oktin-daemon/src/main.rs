@@ -411,6 +411,9 @@ fn cmd_up(args: &[String]) {
         .speculative_ngram
         .store(speculation.ngram, std::sync::atomic::Ordering::SeqCst);
     raw_state
+        .speculative_adaptive
+        .store(speculation.adaptive, std::sync::atomic::Ordering::SeqCst);
+    raw_state
         .speculative_k
         .store(speculative_k, std::sync::atomic::Ordering::SeqCst);
     let state = Arc::new(raw_state);
@@ -1574,7 +1577,7 @@ fn cmd_run(args: &[String]) {
                 unsafe { std::env::set_var("OKTIN_VERIFY_CACHE", "1") };
                 continue;
             }
-            "--speculative-ngram" => continue,
+            "--speculative-ngram" | "--speculative-adaptive" => continue,
             "--shed-noise" => {
                 // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
                 unsafe { std::env::set_var("OKTIN_SHED_NOISE", "1") };

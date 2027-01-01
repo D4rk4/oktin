@@ -67,12 +67,14 @@ echo "Hi" | oktin --json-stream              # NDJSON stream (<think> / <tool_ca
 Set `OKTIN_SPECULATIVE` for processes you start, or use `--speculative` to override it for one launch. The setting applies to `oktin serve` / `up`, daemons started by `run`, `bench` or piped input, and workers launched by `oktin-edge --worker-bin`. An already running daemon or external worker keeps its own settings.
 
 ```bash
-oktin serve --model "$MODEL" --speculative ngram
+oktin serve --model "$MODEL" --speculative ngram --speculative-adaptive
 oktin run "$MODEL" --speculative off
 oktin serve --device gpu --model "$MODEL" --speculative draft --draft-model "$DRAFT"
 ```
 
 The daemon supports `off`, greedy suffix `ngram`, and `draft` with a supplied draft model and CUDA execution. Explicit `off` suppresses both legacy n-gram settings and draft weight loading. Without either new setting, legacy `--speculative-ngram`, `OKTIN_SPECULATIVE_NGRAM=1` and `--draft-model` still apply. No draft is selected automatically.
+
+`--speculative-adaptive` is an optional per-request controller for CPU n-gram and CUDA n-gram or draft speculation. It measures single-token and speculative throughput, adjusts the lookahead up to `--speculative-k` (1–8), and temporarily bypasses slow drafts before retrying them. Timing excludes token-stream callbacks. Speculation remains exact greedy verification, and the flag has no effect when speculation is off. Fixed lookahead remains the default; results depend on the model, workload, and hardware.
 
 Edge passes the chosen mode to its child as `OKTIN_SPECULATIVE`. The worker determines which modes it implements, including `mtp` and `dflash2`. The standard daemon rejects those two modes at startup.
 

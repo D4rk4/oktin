@@ -1188,6 +1188,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn adaptive_speculation_preserves_cuda_greedy_tokens() {
+        let prompt = [1u32, 2, 1, 2, 1, 2];
+        let mut reference = engine();
+        let mut expected = Vec::new();
+        reference
+            .generate_stream(&prompt, 8, None, |token| {
+                expected.push(token);
+                true
+            })
+            .unwrap();
+
+        let mut ngram = engine();
+        let mut got_ngram = Vec::new();
+        ngram
+            .generate_ngram_speculative_stream_with_policy(
+                &prompt,
+                8,
+                None,
+                oktin_protocol::SpeculativeOptions {
+                    draft_k: 4,
+                    adaptive: true,
+                },
+                &mut || false,
+                |token| {
+                    got_ngram.push(token);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(got_ngram, expected);
+
+        let mut target = engine();
+        let mut draft = engine();
+        let mut got_draft = Vec::new();
+        target
+            .generate_speculative_stream_with_policy(
+                &mut draft,
+                &prompt,
+                8,
+                None,
+                oktin_protocol::SpeculativeOptions {
+                    draft_k: 4,
+                    adaptive: true,
+                },
+                |token| {
+                    got_draft.push(token);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(got_draft, expected);
+    }
+
     fn staging_addresses(engine: &ResidentCudaEngine) -> Vec<usize> {
         let scratch = engine.paged_scratch.as_ref().unwrap();
         [

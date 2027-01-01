@@ -1003,6 +1003,27 @@ impl CpuResidentEngine {
         max_new_tokens: usize,
         eos_token_id: Option<u32>,
         draft_k: usize,
+        on_token: F,
+    ) -> (usize, usize, usize, oktin_protocol::SpeculativeStats)
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.generate_ngram_speculative_stream_with_policy(
+            prompt_tokens,
+            max_new_tokens,
+            eos_token_id,
+            oktin_protocol::SpeculativeOptions::fixed(draft_k),
+            on_token,
+        )
+    }
+
+    /// Use measured per-round throughput to select lookahead when `adaptive` is true.
+    pub fn generate_ngram_speculative_stream_with_policy<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        eos_token_id: Option<u32>,
+        options: oktin_protocol::SpeculativeOptions,
         mut on_token: F,
     ) -> (usize, usize, usize, oktin_protocol::SpeculativeStats)
     where
@@ -1077,7 +1098,10 @@ impl CpuResidentEngine {
             return (common, new_prefill, emitted, stats);
         }
 
-        let k = draft_k.clamp(1, 8);
+        let k = options.draft_k.clamp(1, 8);
+        let mut policy = options
+            .adaptive
+            .then(|| oktin_protocol::AdaptiveSpeculation::new(k));
         let mut ema = oktin_protocol::NgramEma::default();
         let mut draft_tokens = Vec::with_capacity(k);
         let mut verify_input = Vec::with_capacity(k + 1);
@@ -1091,7 +1115,8 @@ impl CpuResidentEngine {
                 break;
             }
             let room = (max_new_tokens - emitted).min(max_seq - cur_len - 1);
-            let round_k = k.min(room);
+            let round_k = policy.as_mut().map_or(k, |p| p.next_k()).min(room);
+            let started = policy.as_ref().map(|_| std::time::Instant::now());
             draft_tokens.clear();
             if round_k > 0 && ema.should_draft() {
                 oktin_protocol::propose_ngram_draft(&hist, 5, 2, round_k, &mut draft_tokens);
@@ -1099,6 +1124,14 @@ impl CpuResidentEngine {
             if draft_tokens.is_empty() {
                 self.cached_tokens.push(prev_tok);
                 let next_tok = self.forward_tokens(&[prev_tok], cur_len, true);
+                if let (Some(policy), Some(started)) = (&mut policy, started) {
+                    policy.record(
+                        round_k,
+                        0,
+                        0,
+                        started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    );
+                }
                 if eos_token_id == Some(next_tok) {
                     break;
                 }
@@ -1115,6 +1148,8 @@ impl CpuResidentEngine {
             verify_input.push(prev_tok);
             verify_input.extend_from_slice(&draft_tokens);
             let preds = self.verify_tokens_batch_cpu(&verify_input, cur_len);
+            let elapsed =
+                started.map(|start| start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
             stats.rounds += 1;
             stats.proposed += draft_tokens.len();
 
@@ -1168,6 +1203,9 @@ impl CpuResidentEngine {
                 l.truncate(committed_end, kvd);
             }
             ema.record(accepted, draft_tokens.len());
+            if !stop && let (Some(policy), Some(elapsed)) = (&mut policy, elapsed) {
+                policy.record(round_k, draft_tokens.len(), accepted, elapsed);
+            }
             if stop {
                 break;
             }
@@ -2482,6 +2520,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn adaptive_ngram_keeps_exact_cpu_greedy_output_and_stop_behavior() {
+        let prompt = [1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
+        for (limit, eos) in [(24, None), (6, None), (24, Some(3))] {
+            let mut reference = make_test_engine();
+            let mut expected = Vec::new();
+            reference.generate_stream(&prompt, 24, eos, |token| {
+                expected.push(token);
+                expected.len() < limit
+            });
+            let mut adaptive = make_test_engine();
+            let mut actual = Vec::new();
+            adaptive.generate_ngram_speculative_stream_with_policy(
+                &prompt,
+                24,
+                eos,
+                oktin_protocol::SpeculativeOptions {
+                    draft_k: 8,
+                    adaptive: true,
+                },
+                |token| {
+                    actual.push(token);
+                    actual.len() < limit
+                },
+            );
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn adaptive_ngram_retains_the_existing_sampling_fallback() {
+        let prompt = [1u32, 2, 1, 2, 1, 2];
+        let mut reference = make_test_engine();
+        let mut adaptive = make_test_engine();
+        reference.sampling.temperature = 0.6;
+        adaptive.sampling.temperature = 0.6;
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        reference.generate_stream(&prompt, 12, None, |token| {
+            expected.push(token);
+            true
+        });
+        let (_, _, _, stats) = adaptive.generate_ngram_speculative_stream_with_policy(
+            &prompt,
+            12,
+            None,
+            oktin_protocol::SpeculativeOptions {
+                draft_k: 4,
+                adaptive: true,
+            },
+            |token| {
+                actual.push(token);
+                true
+            },
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(stats.rounds, 0);
     }
 
     #[test]
