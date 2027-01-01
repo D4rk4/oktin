@@ -37,6 +37,8 @@ class Mtp:
 
     def __init__(self, root, model, api):
         c = copy(model.c)
+        c.side_fp8 = False  # Online conversion applies to the target only.
+        c.fp8_kv = False
         self.api = api
         if getattr(c, "mtp_num_hidden_layers", 0) != 1:
             raise ValueError("MTP requires exactly one checkpoint prediction layer")

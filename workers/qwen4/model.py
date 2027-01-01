@@ -11,9 +11,9 @@ from weights import Experts, Weights, project
 
 def select_experts(logits, k, renorm, *, stable=False):
     # Keep checkpoint precision for logits and FP32 for the softmax and expert sum.
-    if stable and logits.is_cuda and logits.stride(-1) == 1 and (logits.size(1), k) == (256, 8):
+    if stable and logits.is_cuda and logits.stride(-1) == 1 and logits.size(1) <= 4096:
         from gate_math import route
-        return route(logits, renorm)
+        return route(logits, renorm, k)
     probs = logits.float().softmax(-1)
     if stable:
         ids = logits.argsort(dim=-1, descending=True, stable=True)[:, :k]
@@ -40,19 +40,20 @@ class Mixer:
         if getattr(api, "pad_hc", False) and len(self.down) % 16:
             self.padded = F.pad(self.down, (0, 0, 0, -len(self.down) % 16))
         self.up = weights.linear(prefix, "input_mix_weight_up")
-        if self.up.size(0) != self.n * self.h:
-            raise ValueError("invalid hyper-connection output width")
+        if (self.up.size(0) != self.n * self.h or
+                self.down.shape != (self.up.size(1) + (self.n if inject else 0), self.n * self.h)):
+            raise ValueError("invalid hyper-connection projection shape")
         self.inject = inject
         self.quantized = None
         self.up_mix = False
-        if (getattr(api, "hc_step", False) and inject
-                and (self.n, self.h, len(self.down), self.up.size(1)) != (4, 2048, 260, 256)):
-            raise ValueError("HC step requires 4 x 2048 streams and a 256 + 4 down projection")
         if getattr(api, "fp8_hc", False):
             from gate_math import QuantizedHC
             from numerics import enabled
+            packed = self.down if self.padded is None else self.padded
+            if not QuantizedHC.supports(packed, self.up, self.n):
+                return
             self.up_mix = enabled("OKTIN_Q4_HC_UP_MIX")
-            self.quantized = QuantizedHC(self.down if self.padded is None else self.padded, self.up)
+            self.quantized = QuantizedHC(packed, self.up)
             # Only the row count and projection identity are used after packing.
             # Keep views of the packed matrices instead of three BF16 allocations.
             self.down = self.quantized.w[:len(self.down)]
@@ -60,6 +61,11 @@ class Mixer:
             self.up = self.quantized.u
 
     def bulk(self, x, block=None, scale=None):
+        if self.quantized is None:
+            if block is not None:
+                x = self.combine(x, block, scale)
+            mixed, injection = self(x)
+            return x, mixed, injection
         from gate_math import activate
         from hc_step import prepare, reduce_streams
         from vllm._custom_ops import cutlass_scaled_mm
@@ -67,7 +73,7 @@ class Mixer:
         x, norm, q, scales = prepare(x, self.gain, self.eps, block, scale)
         p = self.quantized
         raw = cutlass_scaled_mm(q, p.w.T, scale_a=scales, scale_b=p.ws.T, out_dtype=x.dtype)
-        low, injection = activate(raw[:, :260])
+        low, injection = activate(raw[:, :len(self.down)], self.n)
         if self.up_mix:
             from hc_step import project_streams
             return x, project_streams(x, self.gain, norm, low, p), injection
@@ -86,7 +92,7 @@ class Mixer:
     def normalize(self, x):
         if not self.fp32_gates:
             return stream_norm(self.api, x, self.gain, self.eps)
-        if x.is_cuda and self.h == 2048:
+        if x.is_cuda:
             from gate_math import stream_rms
             return stream_rms(x.contiguous(), self.gain, self.eps)
         y = F.rms_norm(x.float(), (self.h,), eps=self.eps)
@@ -95,15 +101,15 @@ class Mixer:
     def combine(self, x, block, scale):
         if not self.fp32_gates:
             return x + block.unsqueeze(1) * scale
-        if x.is_cuda and self.h == 2048:
+        if x.is_cuda:
             from gate_math import combine
             return combine(x.contiguous(), block.contiguous(), scale)
         return torch.addcmul(x.float(), block[:, None].float(), scale).to(x.dtype)
 
     def activate(self, low):
-        if self.fp32_gates and low.is_cuda and self.inject and (self.n, low.size(1)) == (4, 260):
+        if self.fp32_gates and low.is_cuda and self.inject:
             from gate_math import activate
-            return activate(low)
+            return activate(low, self.n)
         dtype = low.dtype
         low = (low.float() if self.fp32_gates else low) / self.n
         scale = None
@@ -120,7 +126,7 @@ class Mixer:
         low, scale = self.activate(self._project(streams.flatten(1), down)[:, :len(self.down)])
         gate = self._project(low, self.up).contiguous()
         if self.fp32_gates:
-            if x.is_cuda and (self.n, self.h) == (4, 2048):
+            if x.is_cuda:
                 from gate_math import mix
                 return mix(streams, gate), scale
             return (streams.float() * gate.float().sigmoid().view_as(x)).mean(1).to(x.dtype), scale
@@ -158,11 +164,17 @@ class Lexical:
         width = self.c.ple_embed_dim // self.sizes.numel()
         if int((self.offset + self.sizes).max()) > height or int(self.sizes.min()) <= 0:
             raise ValueError("invalid PLE vocabulary")
+        if any(s.dtype != torch.float8_e4m3fn or s.shape[1:] != (width,) for s in shards):
+            raise ValueError("expected FP8 PLE shards")
+        from numerics import enabled
+        self.mapped = enabled("OKTIN_Q4_MAPPED_PLE")
+        if self.mapped:
+            from ple_rows import MappedRows
+            self.data = MappedRows.from_checkpoint([s.view(torch.uint8) for s in shards])
+            return
         self.data = torch.empty((height, width), device="cuda", dtype=torch.uint8)
         start = 0
         for shard in shards:
-            if shard.dtype != torch.float8_e4m3fn or shard.shape[1:] != (width,):
-                raise ValueError("expected FP8 PLE shards")
             self.data[start:start + len(shard)].copy_(shard.view(torch.uint8))
             start += len(shard)
 
@@ -195,7 +207,7 @@ class Lexical:
         gated = (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid() * val
         source = stream_norm(self.api, gated, self.gain[2], c.rms_norm_eps).flatten(1)
         if (getattr(self.api, "prefill_io", False) and rewind is None and 512 <= len(x) <= 4096
-                and self.conv.step == 3 and self.conv.w.shape == (4, 8192)
+                and self.conv.step == 3 and self.conv.w.shape == (4, source.size(1)) and source.size(1) % 512 == 0
                 and self.conv.w.dtype == x.dtype and x.is_contiguous() and gated.is_contiguous()):
             from prefill_io import ple_update
             return ple_update(x, gated, source, self.conv)
@@ -203,23 +215,7 @@ class Lexical:
         return x + (gated + conv.view_as(gated))
 
 
-class MoE:
-    def __init__(self, weights, prefix, c, api, experts=None):
-        self.experts = Experts(weights, prefix, c, api) if experts is None else experts
-        self.k = c.num_experts_per_tok
-        # The BF16 draft supplies its own experts without grouped prefill.
-        self.align_tail = api.moe_tail and getattr(self.experts, "prefill", False) and self.k == 8
-        self.renorm = getattr(c, "norm_topk_prob", True)
-        self.router = weights.linear(prefix, "gate", "shared_expert_gate")
-        self.prefill_io = experts is None and getattr(api, "prefill_io", False)
-        self.split_router = getattr(api, "split_router", False)
-        self.fp32_gates = getattr(api, "fp32_gates", False)
-        self.up = weights.linear(prefix + "shared_expert.", "gate_proj", "up_proj")
-        self.down = weights.linear(prefix + "shared_expert.", "down_proj")
-        if experts is None and getattr(api, "fp8_shared", False):
-            self.up = BlockFP8(self.up)
-            self.down = BlockFP8(self.down)
-
+class _GatedMLP:
     def _activation(self, both):
         if self.fp32_gates and both.is_cuda and both.is_contiguous() and both.size(1) % 256 == 0:
             from gate_math import swiglu
@@ -228,6 +224,42 @@ class MoE:
         if self.fp32_gates:
             return (F.silu(gate.float()) * up.float()).to(both.dtype)
         return F.silu(gate) * up
+
+
+class DenseMLP(_GatedMLP):
+    """BF16 feed-forward blocks at the checkpoint's non-routed layers."""
+    def __init__(self, weights, prefix, c, api):
+        self.fp32_gates = getattr(api, "fp32_gates", False)
+        self.up = weights.linear(prefix, "gate_proj", "up_proj")
+        self.down = weights.linear(prefix, "down_proj")
+        if (self.up.shape != (2 * c.intermediate_size, c.hidden_size)
+                or self.down.shape != (c.hidden_size, c.intermediate_size)):
+            raise ValueError(f"dense MLP projection shape mismatch in {prefix}")
+
+    def __call__(self, x):
+        return F.linear(self._activation(F.linear(x, self.up)), self.down)
+
+
+class MoE(_GatedMLP):
+    def __init__(self, weights, prefix, c, api, experts=None):
+        self.experts = Experts(weights, prefix, c, api) if experts is None else experts
+        self.k = c.num_experts_per_tok
+        # The BF16 draft supplies its own experts without grouped prefill.
+        self.align_tail = api.moe_tail and getattr(self.experts, "prefill", False) and self.k == 8
+        self.renorm = getattr(c, "norm_topk_prob", True)
+        self.prefill_io = experts is None and getattr(api, "prefill_io", False)
+        self.split_router = getattr(api, "split_router", False)
+        self.fp32_gates = getattr(api, "fp32_gates", False)
+        self.has_shared = (getattr(c, "shared_expert_intermediate_size", 1) or 0) > 0
+        if not self.has_shared:
+            self.router = weights.linear(prefix, "gate")
+            return
+        self.router = weights.linear(prefix, "gate", "shared_expert_gate")
+        self.up = weights.linear(prefix + "shared_expert.", "gate_proj", "up_proj")
+        self.down = weights.linear(prefix + "shared_expert.", "down_proj")
+        if experts is None and (getattr(api, "fp8_shared", False) or getattr(c, "side_fp8", False)):
+            self.up = BlockFP8(self.up)
+            self.down = BlockFP8(self.down)
 
     def __call__(self, x):
         n = len(x)
@@ -240,7 +272,9 @@ class MoE:
         else:
             # Use the same projection geometry for every short verification width.
             rows = F.pad(x, (0, 0, 0, 8 - n)) if n < 8 else x
-        if self.split_router:
+        if not self.has_shared:
+            logits = F.linear(rows, self.router)[:len(x)]
+        elif self.split_router:
             # On Thor the extra output column changes the BF16 reduction
             # for the entire router, including the eighth expert's logit.
             logits = F.linear(rows, self.router[:-1])[:len(x)]
@@ -250,11 +284,13 @@ class MoE:
             logits, shared_gate = both[:, :-1], both[:, -1:]
         probs, ids = select_experts(logits, self.k, self.renorm, stable=self.fp32_gates)
         routed = self.experts(x, ids, probs)
+        if not self.has_shared:
+            return routed[:n] if n < len(x) else routed
         if isinstance(self.up, BlockFP8):
             shared = self.down(self._activation(self.up(x)))
         else:
             shared = F.linear(self._activation(F.linear(x, self.up)), self.down)
-        if (self.prefill_io and (512 <= n <= 4096 or 1 <= n <= 8) and routed.size(1) == 2048
+        if (self.prefill_io and (512 <= n <= 4096 or 1 <= n <= 8) and routed.size(1) % 512 == 0
                 and routed.is_contiguous() and shared.is_contiguous() and routed.dtype == torch.bfloat16):
             from prefill_io import add_shared
             out = add_shared(routed, shared, shared_gate.sigmoid())
@@ -273,7 +309,8 @@ class Layer:
             self.attn = Delta(weights, prefix + "linear_attn.", c, api)
         else:
             self.attn = Attention(weights, prefix + "self_attn.", c, positions, api)
-        self.mlp = MoE(weights, prefix + "mlp.", c, api)
+        mlp = MoE if c.moe_layers[i] else DenseMLP
+        self.mlp = mlp(weights, prefix + "mlp.", c, api)
 
     def reset(self):
         self.attn.reset()

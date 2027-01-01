@@ -1,7 +1,9 @@
-"""Opt-in Qwen4 35B prefill on Thor, with compact group IDs throughout.
+"""Opt-in Qwen4 sparse attention on Thor, with compact group IDs throughout.
 
 Online softmax and tiled attention follow Tri Dao, Daniel Y. Fu, Stefano
 Ermon, Atri Rudra and Christopher Ré, https://arxiv.org/abs/2205.14135.
+The short path follows vLLM's Qwen4Exp split-K and BF16 gate boundary
+(vllm/models/qwen4_exp/nvidia/ops/qsa.py, g647a76866).
 """
 import torch
 import triton
@@ -142,21 +144,57 @@ def select(q, pool, complete, *, paired=False):
 
 
 @triton.jit
-def _online(Q, Gate, K, V, Groups, Pos, Out, Context, GateRow, GateHead, B: tl.constexpr):
+def _store_fp8(K, V, Keys, Values, Pos, StrideK, StrideV, Heads: tl.constexpr):
+    row, h = tl.program_id(0), tl.program_id(1)
+    col = h * 256 + tl.arange(0, 256)
+    dst = tl.load(Pos + row).to(tl.int64) * (Heads * 256) + col
+    k = tl.load(K + row * StrideK + col).to(tl.float32)
+    v = tl.load(V + row * StrideV + col).to(tl.float32)
+    tl.store(Keys + dst, tl.clamp(k, -448., 448.))
+    tl.store(Values + dst, tl.clamp(v, -448., 448.))
+
+
+def store_fp8(k, v, keys, values, pos):
+    """Write the rotated key and the strided value directly, at unit scale."""
+    n, heads, dim = k.shape
+    if (dim != 256 or k.shape != v.shape or pos.shape != (n,) or not pos.is_contiguous()
+            or pos.dtype not in (torch.int32, torch.int64)
+            or k.dtype != torch.bfloat16 or v.dtype != k.dtype
+            or keys.dtype != torch.float8_e4m3fn or values.dtype != keys.dtype
+            or keys.shape != (len(keys), heads, dim) or values.shape != keys.shape
+            or not keys.is_contiguous() or not values.is_contiguous()
+            or any(t.stride(-1) != 1 or (heads > 1 and t.stride(1) != dim) for t in (k, v))):
+        raise ValueError("invalid unit-scale E4M3 QSA layout")
+    _store_fp8[(n, heads)](k, v, keys, values, pos, k.stride(0), v.stride(0), heads, num_warps=2)
+
+
+@triton.jit
+def _online(Q, Gate, K, V, Groups, Pos, Out, LSE, Context, GateRow, GateHead,
+            KV: tl.constexpr, G: tl.constexpr, H: tl.constexpr, B: tl.constexpr,
+            SPLITS: tl.constexpr):
     row = tl.program_id(0)
     kv = tl.program_id(1)
-    h = tl.arange(0, 8)
+    # G queries share one KV head. Mask padding within that group, including
+    # the last four lanes of a 16-row tile when G == 12.
+    h = tl.arange(0, H)
+    part = tl.program_id(2) % SPLITS
+    if G > H:
+        h += tl.program_id(2) // SPLITS * H
     d = tl.arange(0, 256)
-    head = 8 * kv + h[:, None]
-    offset = row * 4096 + head * 256 + d[None, :]
-    q = tl.load(Q + offset)
+    head = G * kv + h[:, None]
+    offset = (row * (KV * G) + head) * 256 + d[None, :]
+    if G % H:
+        q = tl.load(Q + offset, h[:, None] < G, 0.)
+    else:
+        q = tl.load(Q + offset)
     length = tl.load(Pos + row).to(tl.int32) + 1
     done = length // 4
-    maximum = tl.full((8,), -1.e20, tl.float32)
-    denominator = tl.zeros((8,), tl.float32)
-    y = tl.zeros((8, 256), tl.float32)
+    maximum = tl.full((H,), -1.e20, tl.float32)
+    denominator = tl.zeros((H,), tl.float32)
+    y = tl.zeros((H, 256), tl.float32)
     # A full final group has no tail. Avoid reading a dummy K/V tile.
-    for tile in range(2048 // B + (length % 4 != 0).to(tl.int32)):
+    tiles = 2048 // B + (length % 4 != 0).to(tl.int32)
+    for tile in range(part, tiles, SPLITS):
         col = B * tile + tl.arange(0, B)
         # A partial group is never in the shortlist. At most three
         # uncompressed suffix tokens follow the 512 complete groups.
@@ -164,26 +202,120 @@ def _online(Q, Gate, K, V, Groups, Pos, Out, Context, GateRow, GateHead, B: tl.c
         idx = tl.where(col < 2048, group * 4 + col % 4, done * 4 + col - 2048)
         live = tl.where(col < 2048, (group >= 0) & (group < done), idx < length)
         live = live & (idx >= 0) & (idx < Context)
-        addr = (tl.where(live, idx, 0)[:, None] * 2 + kv) * 256 + d[None, :]
+        token = tl.where(live, idx, 0)
+        if KV > 8:
+            # The cache can span more than 2**31 elements at 1M tokens.
+            token = token.to(tl.int64)
+        addr = (token[:, None] * KV + kv) * 256 + d[None, :]
         k = tl.load(K + addr)
         v = tl.load(V + addr)
-        z = tl.dot(q, tl.trans(k)) * (1.4426950408889634 / 16.)
+        if K.dtype.element_ty == tl.bfloat16:
+            z = tl.dot(q, tl.trans(k)) * (1.4426950408889634 / 16.)
+        else:
+            z = tl.dot(q.to(tl.float16), tl.trans(k.to(tl.float16))) * (1.4426950408889634 / 16.)
         z = tl.where(live[None, :], z, -1.e20)
         new_max = tl.maximum(maximum, tl.max(z, 1))
         scale = tl.exp2(maximum - new_max)
         w = tl.where(live[None, :], tl.exp2(z - new_max[:, None]), 0.)
-        y = tl.dot(w.to(tl.bfloat16), v, y * scale[:, None])
+        if K.dtype.element_ty == tl.bfloat16:
+            y = tl.dot(w.to(tl.bfloat16), v, y * scale[:, None])
+        else:
+            y = tl.dot(w.to(tl.float16), v.to(tl.float16), y * scale[:, None])
         denominator = denominator * scale + tl.sum(w, 1)
         maximum = new_max
 
     inv = 1. / tl.maximum(denominator, 1.e-20)
+    if SPLITS > 1:
+        # Merge normalized partials by their log mass. An empty split
+        # contributes zero even if it contains masked groups before the tail.
+        index = (row * (KV * G) + G * kv + h) * SPLITS + part
+        mass = maximum + tl.math.log2(tl.maximum(denominator, 1.e-20))
+        tl.store(LSE + index, tl.where(denominator > 0., mass, -float('inf')), h < G)
+        tl.store(Out + index[:, None] * 256 + d[None, :], y * inv[:, None], h[:, None] < G)
+        return
     out = (y * inv[:, None]).to(tl.bfloat16)
-    gate = tl.load(Gate + row * GateRow + head * GateHead + d[None, :])
-    tl.store(Out + offset, out.to(tl.float32) * tl.sigmoid(gate.to(tl.float32)))
+    gate_ptr = Gate + row * GateRow + head * GateHead + d[None, :]
+    if G % H:
+        gate = tl.load(gate_ptr, h[:, None] < G, 0.)
+    else:
+        gate = tl.load(gate_ptr)
+    result = out.to(tl.float32) * tl.sigmoid(gate.to(tl.float32))
+    if G % H:
+        tl.store(Out + offset, result, h[:, None] < G)
+    else:
+        tl.store(Out + offset, result)
 
 
-def prefill(q, gate, keys, values, groups, pos):
+@triton.jit
+def _gate(Y, LSE, Gate, Out, token_stride, head_stride, HEADS: tl.constexpr, SPLITS: tl.constexpr):
+    head = tl.program_id(0)
+    col = tl.arange(0, 256)
+    offset = head * 256 + col
+    gate = Gate + (head // HEADS * token_stride + head % HEADS * head_stride)
+    g = tl.load(gate + col).to(tl.float32)
+    if SPLITS > 1:
+        part = head * SPLITS + tl.arange(0, SPLITS)
+        mass = tl.load(LSE + part)
+        w = tl.exp2(mass - tl.maximum(tl.max(mass, 0), -1.e20))
+        partial = tl.load(Y + part[:, None] * 256 + col[None, :])
+        acc = tl.sum(partial * w[:, None], 0) / tl.maximum(tl.sum(w, 0), 1.e-20)
+        y = acc.to(tl.bfloat16).to(tl.float32)
+    else:
+        y = tl.load(Y + offset).to(tl.float32)
+    tl.store(Out + offset, y * tl.sigmoid(g))
+
+
+def apply_gate(y, gate):
+    """Match the compact path without materializing contiguous QSA gates."""
+    if (gate.ndim != 3 or gate.shape[-1] != 256 or gate.stride(-1) != 1
+            or y.shape != (len(gate), gate.size(1) * 256) or not y.is_contiguous()
+            or gate.dtype != y.dtype or gate.device != y.device):
+        raise ValueError("invalid QSA gate layout")
+    out = torch.empty_like(y)
+    _gate[(len(y) * gate.size(1),)](y, y, gate, out, gate.stride(0), gate.stride(1),
+                                     gate.size(1), 1, num_warps=1)
+    return out
+
+
+def _thor_tiles(n, kv):
+    """Keep the BF16 probability rounding boundaries of Qwen4Exp on SM110."""
+    # One program covers a query row and one KV head. vLLM g647a76866,
+    # nvidia/ops/qsa.py::_select_config. Preserve an anchor's plan during
+    # speculative verification even when more KV heads move a batch to a
+    # different bucket. Return (keys per tile, independent partials, warps).
+    jobs = (1 if n <= 8 else n) * kv
+    for limit, layout in ((24, (32, 64, 4)), (32, (32, 16, 1)), (64, (32, 8, 1)),
+                          (128, (32, 4, 1)), (256, (32, 8, 1)), (512, (64, 4, 2)),
+                          (2048, (64, 1, 2))):
+        if jobs <= limit:
+            return layout
+    return 32, 1, 2
+
+
+def prefill(q, gate, keys, values, groups, pos, *, match_tiles=True):
+    n, heads, dim = q.shape
+    kv = keys.size(1)
+    if (dim != 256 or not 0 < kv <= heads or heads % kv
+            or gate.shape != q.shape or gate.stride(-1) != 1
+            or keys.shape != (len(keys), kv, dim) or values.shape != keys.shape
+            or groups.shape != (n, 512) or pos.shape != (n,)
+            or q.dtype != torch.bfloat16 or gate.dtype != q.dtype
+            or keys.dtype not in (q.dtype, torch.float8_e4m3fn) or values.dtype != keys.dtype
+            or not all(t.is_contiguous() for t in (q, keys, values, groups, pos))):
+        raise ValueError("invalid compact QSA prefill layout")
+    group = heads // kv
+    tile = 8 if group <= 8 else 16
     out = torch.empty_like(q)
-    _online[(len(q), 2)](q, gate, keys, values, groups, pos, out, len(keys),
-                         gate.stride(0), gate.stride(1), 32, num_warps=2, num_stages=3)
-    return out.view(len(q), -1)
+    columns, splits, warps = _thor_tiles(n, kv) if match_tiles else (32, 1, 2)
+    partial = lse = out
+    if splits > 1:
+        partial = q.new_empty((n, heads, splits, dim), dtype=torch.float32)
+        lse = q.new_empty((n, heads, splits), dtype=torch.float32)
+    _online[(n, kv, triton.cdiv(group, tile) * splits)](
+        q, gate, keys, values, groups, pos, partial, lse, len(keys),
+        gate.stride(0), gate.stride(1), kv, group, tile, columns, splits,
+        num_warps=warps, num_stages=2 if columns == 64 else 3)
+    if splits > 1:
+        _gate[(n * heads,)](partial, lse, gate, out, gate.stride(0), gate.stride(1),
+                            heads, splits, num_warps=8)
+    return out.view(n, -1)

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import torch
 
-from codec import Codec
+from codec import Codec, TemplateCodec
 from model import Model
 from server import serve
 from prefill import PrefixCache, prefill
@@ -81,7 +81,7 @@ class Engine:
                 attn._select(q, (pos + 1) // attn.r, width)
         first = self.model.layers[0]
         if getattr(self.model.api, "hc_step", False) and n >= 512 and n % 16 == 0:
-            streams, block, scale = first.a.bulk(x[:, None].expand(-1, 4, -1))
+            streams, block, scale = first.a.bulk(x[:, None].expand(-1, self.c.hc_count, -1))
             first.b.bulk(streams, block, scale)
             dense = streams.contiguous()
             first.a.bulk(dense, block, scale)
@@ -156,7 +156,8 @@ def main():
     if not name or len(set([name, *aliases])) != len(aliases) + 1:
         raise ValueError("model names must be distinct and nonempty")
     c = config(root, int(os.getenv("OKTIN_CONTEXT", "32768")))
-    codec = Codec(root, os.environ["Q4_ENCODER_SHA256"], c.vocab_size)
+    cls = TemplateCodec if c.model_type in ("qwen4_exp", "qwen4_exp_text") else Codec
+    codec = cls(root, os.environ["Q4_ENCODER_SHA256"], c.vocab_size)
     configure_reductions(torch.backends.cuda, os.getenv("OKTIN_Q4_STRICT_GEMM", "0"))
     api = native(os.getenv("OKTIN_NATIVE", "/opt/oktin/libqwen4_native.so"))
     torch.set_num_threads(2)
@@ -164,7 +165,12 @@ def main():
         model = Model(root, c, api)
         mode = os.getenv("OKTIN_SPECULATIVE", "off")
         draft = load_draft(mode, root, model, api)
-        engine = Engine(model, os.getenv("OKTIN_GRAPHS", "1") != "0", draft)
+        # Host gathers cannot be captured in a CUDA graph.
+        mapped = any(layer.ple and layer.ple.mapped for layer in model.layers)
+        graph = os.getenv("OKTIN_GRAPHS", "1") != "0" and not mapped
+        experts = next((layer.mlp.experts.mode for layer in model.layers if hasattr(layer.mlp, "experts")), "dense")
+        print(f"experts={experts} mapped_ple={mapped} graphs={graph}", flush=True)
+        engine = Engine(model, graph, draft)
         engine.warmup()
         print(f"ready {name} context={c.context} speculative={mode} allocated={torch.cuda.memory_allocated() / 2**30:.2f} GiB",
               flush=True)

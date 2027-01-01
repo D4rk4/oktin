@@ -37,13 +37,112 @@ class ModeTest(unittest.TestCase):
             self.assertIsNone(api.fused_topk)
             self.assertFalse(self.load("w4a32", (10, 0)).fixed_hc)
 
-    def test_unsupported_geometry_fails_before_weight_load(self):
+    def test_invalid_nvfp4_geometry_fails_before_weight_load(self):
         cfg = SimpleNamespace(num_experts=256, hidden_size=2048, moe_intermediate_size=512,
                               num_experts_per_tok=8)
-        api = self.load("w4a4")
-        for field in vars(cfg):
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "W4A4"):
-                Experts(None, "", SimpleNamespace(**{**vars(cfg), field: 1}), api)
+        for requested in ("w4a32", "w4a16", "w4a4"):
+            api = self.load(requested)
+            for field, value in (("num_experts", 7), ("num_experts", 4097), ("hidden_size", 0),
+                                 ("hidden_size", 32784), ("moe_intermediate_size", 641),
+                                 ("num_experts_per_tok", 0), ("num_experts_per_tok", 33)):
+                with (self.subTest(requested=requested, field=field, value=value),
+                      patch("torch.empty", side_effect=AssertionError("allocated invalid shape")),
+                      self.assertRaises(ValueError)):
+                    Experts(None, "", SimpleNamespace(**{**vars(cfg), field: value}), api)
+
+    def test_moe_dispatch_by_geometry(self):
+        from weights import expert_mode
+        for n, h, m, k, w4a4, w4a16 in (
+                (256, 2048, 512, 8, "w4a4", "w4a16"),
+                (512, 2560, 640, 10, "w4a4", "w4a32"),
+                (512, 2048, 512, 8, "w4a4", "w4a16"),
+                (128, 2048, 512, 1, "w4a4", "w4a32"),
+                (64, 3072, 1024, 4, "w4a4", "w4a32"),
+                (32, 1536, 704, 6, "w4a4", "w4a32"),
+                (256, 2112, 512, 8, "w4a32", "w4a32"),
+                (256, 2048, 544, 8, "w4a32", "w4a32")):
+            cfg = SimpleNamespace(num_experts=n, hidden_size=h, moe_intermediate_size=m,
+                                  num_experts_per_tok=k)
+            for requested, expected in (("w4a32", "w4a32"), ("w4a4", w4a4), ("w4a16", w4a16)):
+                with self.subTest(requested=requested, cfg=cfg):
+                    self.assertEqual(expert_mode(cfg, self.load(requested)), expected)
+
+    def test_bad_w4a4_tiles_fail_before_allocation(self):
+        from w4a4 import W4A4
+        for h, m in ((192, 128), (256, 96)):
+            with (self.subTest(h=h, m=m), patch("torch.empty", side_effect=AssertionError("allocated invalid shape")),
+                  self.assertRaisesRegex(ValueError, "W4A4")):
+                W4A4(2, h, m, 2)
+
+
+def checkpoint(cfg):
+    tensors = {}
+    h, m = cfg.hidden_size, cfg.moe_intermediate_size
+    for i in range(cfg.num_experts):
+        for projection in ("gate", "up", "down"):
+            rows, cols = (h, m) if projection == "down" else (m, h)
+            name = f"experts.{i}.{projection}_proj."
+            tensors[name + "weight"] = torch.arange(rows * cols // 2, dtype=torch.uint8).view(rows, -1)
+            tensors[name + "weight_scale"] = torch.zeros(rows, cols // 16, dtype=torch.float8_e4m3fn)
+            tensors[name + "weight_scale_2"] = torch.ones(1)
+            tensors[name + "input_scale"] = torch.ones(1)
+    return tensors
+
+
+class ExpertTest(unittest.TestCase):
+    def test_fallback_uploads_and_runs_row_major_table(self):
+        cfg = SimpleNamespace(num_experts=3, hidden_size=144, moe_intermediate_size=80,
+                              num_experts_per_tok=2)
+        tensors = checkpoint(cfg)
+        for mode in ("w4a4", "w4a16"):
+            api = SimpleNamespace(w4a4=mode == "w4a4", tiled=mode == "w4a16", prefill=True,
+                                  oktin_q4_table=lambda *args: 1, oktin_q4_drop=lambda table: None,
+                                  oktin_q4_moe=lambda *args: 0)
+            with (self.subTest(mode=mode), patch.object(torch.Tensor, "cuda", lambda t: t),
+                  patch("torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=0))):
+                layer = Experts(SimpleNamespace(get=tensors.__getitem__), "", cfg, api)
+                self.assertEqual(layer.mode, "w4a32")
+                self.assertFalse(layer.prefill)
+                self.assertTrue(torch.equal(layer.weights[1, 2], tensors["experts.1.down_proj.weight"].flatten()))
+                x = torch.zeros(1, 144, dtype=torch.bfloat16)
+                ids = torch.tensor([[2, 0]])
+                self.assertEqual(layer(x, ids, torch.full((1, 2), 0.5)).shape, x.shape)
+                with self.assertRaisesRegex(ValueError, "shape"):
+                    layer(x, ids[:, :1], torch.ones(1, 1))
+
+    def test_only_share_w4a4_runner_for_matching_geometry(self):
+        cfg = SimpleNamespace(num_experts=12, hidden_size=128, moe_intermediate_size=64,
+                              num_experts_per_tok=10)
+        weights = SimpleNamespace(get=checkpoint(cfg).__getitem__)
+        api = SimpleNamespace(w4a4=True, tiled=False, prefill=True, w4a4_runner=None)
+        fi, fused = Mock(), Mock()
+        fi.fp4_quantize.side_effect = lambda x, *a, **kw: (
+            torch.zeros(len(x), 64, dtype=torch.uint8), torch.zeros(len(x), 8, dtype=torch.uint8))
+        fused.CuteDslMoEWrapper.side_effect = lambda **kw: Mock(get_valid_tactics=lambda: ())
+        with (patch.dict("sys.modules", {"flashinfer": fi, "flashinfer.fused_moe": fused}),
+              patch.object(torch.Tensor, "cuda", lambda t: t)):
+            first = Experts(weights, "", cfg, api)
+            second = Experts(weights, "", cfg, api)
+            cfg.num_experts_per_tok = 4
+            other = Experts(weights, "", cfg, api)
+        self.assertIs(first.w4a4.runner, second.w4a4.runner)
+        self.assertIsNot(first.w4a4.runner, other.w4a4.runner)
+        self.assertEqual(first.w4a4.sf2.shape, (32, 4, 1, 4, 1, 12))
+        self.assertEqual(first.w4a4.runner.run.call_count, 8)
+        self.assertEqual(other.w4a4.runner.run.call_count, 8)
+
+    def test_bad_checkpoint_is_not_a_geometry_fallback(self):
+        cfg = SimpleNamespace(num_experts=2, hidden_size=128, moe_intermediate_size=64,
+                              num_experts_per_tok=2)
+        api = SimpleNamespace(w4a4=True, tiled=False, prefill=False, w4a4_runner=None)
+        tensors = checkpoint(cfg)
+        weights = SimpleNamespace(get=tensors.__getitem__)
+        tensors["experts.0.gate_proj.input_scale"].zero_()
+        with self.assertRaisesRegex(ValueError, "positive"):
+            Experts(weights, "", cfg, api)
+        cfg.hidden_size = 144
+        with self.assertRaisesRegex(ValueError, "projection"):
+            Experts(weights, "", cfg, api)
 
 
 class LayoutTest(unittest.TestCase):

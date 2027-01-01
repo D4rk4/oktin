@@ -9,13 +9,105 @@ from unittest.mock import Mock, patch
 import torch
 import torch.nn.functional as F
 
-from attention import Delta
+from attention import Attention, Delta
 from model import MoE
 from projections import BlockFP8, output_projection
-from weights import block_fp8_modes
+from weights import block_fp8_modes, native
 
 
 class BlockModes(unittest.TestCase):
+    @patch.dict(os.environ, {"OKTIN_Q4_SIDE_FP8": "1"}, clear=True)
+    def test_side_modes(self):
+        with self.assertRaisesRegex(ValueError, "Thor"):
+            block_fp8_modes(False)
+        for opt in ("FP8_SHARED", "FP8_GDN_OUT", "BLOCK_QKVZ", "FP8_QKVZ", "FP8_OUT"):
+            with patch.dict(os.environ, {"OKTIN_Q4_" + opt: "1"}), self.assertRaisesRegex(ValueError, "SIDE_FP8"):
+                block_fp8_modes(True)
+        os.environ.update(OKTIN_Q4_SIDE_FP8="0", OKTIN_Q4_BLOCK_QKVZ="1", OKTIN_Q4_FP8_QKVZ="1")
+        with self.assertRaisesRegex(ValueError, "QKVZ"):
+            block_fp8_modes(True)
+
+    def test_target_qkvz_uses_one_scale_scheme_and_separate_bf16_ab(self):
+        cfg = SimpleNamespace(linear_num_key_heads=1, linear_num_value_heads=1, side_fp8=True,
+                              linear_key_head_dim=2, linear_value_head_dim=2,
+                              hidden_size=4, output_gate_type="sigmoid", rms_norm_eps=1e-6)
+        api = SimpleNamespace(bulk=False, thor=False)
+        qkvz = torch.arange(32.).view(8, 4)
+        ab = torch.tensor([[2., 1., 0., 0.], [0., 0., 1., 1.]])
+        out = torch.ones(4, 2)
+        weights = Mock()
+        weights.linear.side_effect = [qkvz, ab, out]
+        weights.cuda.side_effect = [torch.ones(6, 1, 4), torch.zeros(1), torch.zeros(1), torch.ones(2)]
+        state = torch.zeros(1, 2, 2)
+        packed = Mock(side_effect=lambda x: F.linear(x, qkvz))
+        with (patch("attention.torch.zeros", return_value=state),
+              patch("attention.BlockFP8", side_effect=[packed, object()]) as block):
+            layer = Delta(weights, "gdn.", cfg, api)
+        self.assertIs(block.call_args_list[0].args[0], qkvz)
+        self.assertIs(block.call_args_list[1].args[0], out)
+        self.assertIs(layer.inp, ab)
+        for n in (1, 8, 103, 128, 4096):
+            x = torch.ones(n, 4)
+            got = torch.cat(layer._inputs(x), -1)
+            self.assertTrue(torch.equal(got, F.linear(x, torch.cat([qkvz, ab]))))
+        self.assertEqual(packed.call_count, 5)
+
+    def test_qsa_packs_indexer_with_qkv(self):
+        cfg = SimpleNamespace(num_attention_heads=2, num_key_value_heads=1, head_dim=2,
+                              indexer_compress_ratio=4, indexer_budget=8, indexer_n_heads=1,
+                              indexer_head_dim=2, context=16, side_fp8=True)
+        weights = Mock()
+        inp, out = torch.arange(64.).view(16, 4), torch.eye(4)
+        weights.linear.side_effect = [inp, out]
+        weights.cuda.return_value = torch.ones(2)
+        with patch("attention.BlockFP8", side_effect=[lambda x: F.linear(x, inp), object()]) as block:
+            layer = Attention(weights, "qsa.", cfg, None, SimpleNamespace(thor=False, bulk=False))
+        self.assertIs(block.call_args_list[0].args[0], inp)
+        self.assertIs(block.call_args_list[1].args[0], out)
+        self.assertIsNone(layer.inp)
+        self.assertIsNone(layer.proj)
+        x = torch.ones(3, 4)
+        for indexed in (True, False):
+            parts = layer.parts if indexed else layer.parts[:3]
+            self.assertTrue(torch.equal(torch.cat(layer._inputs(x, indexed), -1), F.linear(x, inp[:sum(parts)])))
+
+    def test_prefill_flags_do_not_quantize_gdn(self):
+        opts = dict(OKTIN_Q4_PREFILL_IO="1", OKTIN_PREFILL_CHUNK="4096",
+                    OKTIN_Q4_FP32_GATES="1", OKTIN_Q4_FAST_QSA="1")
+        with (patch.dict(os.environ, opts, clear=True),
+              patch("weights.C.CDLL", return_value=Mock()),
+              patch("torch.cuda.get_device_capability", return_value=(11, 0))):
+            api = native("stub")
+            self.assertTrue(api.prefill_io)
+            self.assertFalse(api.fp8_gdn_out)
+            self.assertFalse(api.short_qsa)
+            os.environ["OKTIN_Q4_SHORT_QSA"] = "1"
+            self.assertTrue(native("stub").short_qsa)
+            os.environ["OKTIN_Q4_FP32_GATES"] = "0"
+            with self.assertRaisesRegex(ValueError, "FP32 gates"):
+                native("stub")
+
+    def test_prefill_io_preserves_bf16_gdn(self):
+        # Qualify for every shape check of the fused FP8-only path.
+        layer = Delta.__new__(Delta)
+        layer.api = SimpleNamespace(verify_io=True, prefill_io=True, thor=False)
+        layer.fp8_out = None
+        layer.gate = torch.sigmoid
+        layer.gain = torch.ones(128)
+        layer.eps = 1e-6
+        layer.proj = torch.eye(4, dtype=torch.bfloat16)
+        for n in (1, 8, 512, 4096):
+            x = Mock(is_cuda=True)
+            x.size.side_effect = {1: 48, 2: 128}.__getitem__
+            x.is_contiguous.return_value = True
+            x.__len__ = Mock(return_value=n)
+            z = Mock()
+            z.stride.return_value = 1
+            gated = torch.ones(n, 4, dtype=torch.bfloat16)
+            layer._gated = Mock(return_value=gated)
+            self.assertTrue(torch.equal(layer._output(x, z), gated))
+            layer._gated.assert_called_once_with(x, z)
+
     def test_independent_switches_and_legacy_conflict(self):
         for shared in (0, 1):
             for gdn in (0, 1):

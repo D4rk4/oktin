@@ -10,6 +10,11 @@ import torch
 from numerics import enabled
 
 
+def supports_layout(h, m):
+    """GEMM1 packs [2*m, h] and GEMM2 [h, m] in 128-row, 4x16-column tiles."""
+    return h > 0 and h % 128 == 0 and m > 0 and m % 64 == 0
+
+
 def _mma(scales):
     """E4M3 blocks of 16, swizzled as 128 rows by 4 scale columns."""
     n, rows, blocks = scales.shape
@@ -20,6 +25,8 @@ def _mma(scales):
 
 class W4A4:
     def __init__(self, n, h, m, k):
+        if not supports_layout(h, m):
+            raise ValueError("W4A4 requires hidden divisible by 128 and intermediate divisible by 64")
         self.n, self.h, self.m, self.k = n, h, m, k
         self.w1 = torch.empty((n, 2 * m, h // 2), dtype=torch.uint8)
         self.w2 = torch.empty((n, h, m // 2), dtype=torch.uint8)

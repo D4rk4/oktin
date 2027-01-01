@@ -8,20 +8,79 @@ import torch
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() == (11, 0)
                      and importlib.util.find_spec("triton"), "requires Thor and Triton")
 class FastQSA(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("vllm"), "requires the vLLM reference")
+    def test_reference_sparse_reductions(self):
+        self.check_reductions(torch.bfloat16)
+
+    @unittest.skipUnless(importlib.util.find_spec("vllm"), "requires the vLLM reference")
+    def test_reference_e4m3_reductions(self):
+        self.check_reductions(torch.float8_e4m3fn)
+
+    def check_reductions(self, dtype):
+        from fast_qsa import prefill
+        from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import expand_qsa_block_indices
+
+        rng = torch.Generator(device="cuda").manual_seed(1877)
+
+        def data(*shape):
+            return torch.randn(*shape, device="cuda", dtype=torch.bfloat16, generator=rng)
+
+        cache = data(128, 64, 2, 512).to(dtype)
+        k, v = cache.chunk(2, -1)
+        keys, values = (t.contiguous().view(-1, 2, 256) for t in (k, v))
+        pages = torch.arange(len(cache), device="cuda", dtype=torch.int32)[None]
+        for heads in (16, 24):
+            for n in (1, 8, 103, 512):
+                with self.subTest(heads=heads, rows=n):
+                    q, gate = data(n, heads, 256), data(n, heads, 256)
+                    pos = torch.arange(6145, 6145 + n, device=q.device)
+                    scores = torch.rand(n, 1400, device=q.device, generator=rng)
+                    groups = scores.topk(512, sorted=False).indices.contiguous()
+                    packed = torch.empty((n, 2052), device=q.device, dtype=torch.int32)
+                    expand_qsa_block_indices(groups.int(), pos.int(), ((pos + 1) // 4).int(),
+                                             4, 2048, packed)
+                    ref = qsa_sparse_paged_attention(
+                        q, k, v, packed, pages, packed.new_zeros(n), n > 8,
+                        k_scale=1., v_scale=1., output_gate=gate)
+                    y = prefill(q, gate, keys, values, groups, pos).reshape_as(ref)
+                    err = (y.float() - ref.float()).norm() / ref.float().norm()
+                    self.assertLess(float(err), 5e-5)
+
+    def test_e4m3_cache_write(self):
+        from fast_qsa import store_fp8
+
+        for n in (1, 8, 103, 4096):
+            source = torch.randn(n, 2 * 512 + 17, device="cuda", dtype=torch.bfloat16)
+            source[:, :2] = 512
+            source[:, 512:514] = -512
+            k, v = source[:, :1024].view(n, 2, 2, 256).unbind(1)
+            pos = torch.arange(n, device="cuda") * 2 + 1
+            keys = torch.zeros(n * 2, 2, 256, device="cuda", dtype=torch.float8_e4m3fn)
+            values = torch.zeros_like(keys)
+            store_fp8(k, v, keys, values, pos)
+            for x, got in ((k, keys), (v, values)):
+                ref = x.clamp(-448, 448).to(got.dtype).bfloat16()
+                self.assertTrue(torch.equal(got[1::2].bfloat16(), ref))
+                self.assertEqual(torch.count_nonzero(got[::2].view(torch.uint8)).item(), 0)
+
     def test_strided_main_qk_matches_rotary_after_bf16_norm(self):
         from attention import norm, rotary
         from fast_qsa import prepare
 
         torch.manual_seed(337)
-        raw = torch.randn(513, 9856, device="cuda", dtype=torch.bfloat16)
-        gain = torch.randn(256, device=raw.device).bfloat16().float() + 1
-        phase = torch.randn(513, 1, 32, device=raw.device)
+        gain = torch.randn(256, device="cuda").bfloat16().float() + 1
+        phase = torch.randn(513, 1, 32, device=gain.device)
         angles = phase.cos().bfloat16().float(), phase.sin().bfloat16().float()
-        for x in (raw[:, :8192].view(513, 16, 512)[:, :, :256], raw[:, 8192:8704].view(513, 2, 256)):
-            ref = rotary(norm(x, gain, 1e-6), angles)
-            output = prepare(x, gain, angles, 1e-6)
-            self.assertTrue(output.is_contiguous())
-            self.assertLess(float((output.float() - ref).norm() / ref.float().norm()), 1e-4)
+        for h, k in ((16, 2), (24, 2)):
+            raw = torch.randn(513, h * 512 + k * 512 + 640, device=gain.device, dtype=torch.bfloat16)
+            q = raw[:, :h * 512].view(513, h, 512)[..., :256]
+            key = raw[:, h * 512:h * 512 + k * 256].view(513, k, 256)
+            for x in (q, key):
+                ref = rotary(norm(x, gain, 1e-6), angles)
+                output = prepare(x, gain, angles, 1e-6)
+                self.assertTrue(output.is_contiguous())
+                self.assertLess(float((output.float() - ref).norm() / ref.float().norm()), 1e-4)
 
     def test_row_e4m3_preserves_zeros_and_scale(self):
         from gate_math import RowFP8
@@ -140,26 +199,38 @@ class FastQSA(unittest.TestCase):
         def data(*shape):
             return torch.randn(*shape, device="cuda", dtype=torch.bfloat16, generator=rng)
 
-        # Include single-token, partial and full rows. For the last two,
-        # skip four early groups, preserving a non-monotone selection.
+        # Include single-token, partial and full rows. In the last two
+        # rows exclude four interior groups and reorder the shortlist.
         groups = torch.arange(512, device="cuda").expand(n, -1).clone()
-        groups[-2:] = groups[-2:].flip(1) + 4
-        q = data(n, 16, 256)
-        gate = data(n, 9856)[:, :8192].view(n, 16, 512)[:, :, 256:]
-        keys, values = data(2072, 2, 256), data(2072, 2, 256)
-        keys[2067:] = values[2067:] = torch.nan
-        result = prefill(q, gate, keys, values, groups, pos).view_as(q)
-        self.assertTrue(torch.isfinite(result).all())
-        # A dense FP32 softmax on just the live rows is independent of
-        # the kernel's compact expansion and online BF16 probability tiles.
-        for row, end in enumerate((pos + 1).tolist()):
-            start = 16 if row >= n - 2 else 0
-            k, v = (t[start:end].float().transpose(0, 1) for t in (keys, values))
-            z = (q[row].float().view(2, 8, 256) @ k.transpose(1, 2)) / 16
-            ref = (z.softmax(-1) @ v).view(16, 256).bfloat16()
-            ref = (ref.float() * gate[row].float().sigmoid()).bfloat16()
-            error = (result[row].float() - ref.float()).norm() / ref.float().norm()
-            self.assertLess(float(error), .008)
+        groups[-2:, 137:] += 4
+        groups[-2:] = groups[-2:].flip(1)
+        for h, kv in ((16, 2), (24, 2), (15, 3), (17, 1)):
+            with self.subTest(heads=h, kv=kv):
+                q = data(n, h, 256)
+                gate = data(n, (h + kv) * 512 + 640)[:, :h * 512].view(n, h, 512)[..., 256:]
+                keys, values = data(2072, kv, 256), data(2072, kv, 256)
+                keys[2067:] = values[2067:] = torch.nan
+                result = prefill(q, gate, keys, values, groups, pos).view_as(q)
+                self.assertTrue(torch.isfinite(result).all())
+                # Exercise a single-token decode and the full verify width.
+                # Empty splits, the open tail and the last query group all matter.
+                split = prefill(q[-8:], gate[-8:], keys, values, groups[-8:], pos[-8:]).view_as(q[-8:])
+                one = prefill(q[-1:], gate[-1:], keys, values, groups[-1:], pos[-1:])
+                self.assertTrue(torch.equal(one, split[-1:].reshape_as(one)))
+                # Dense FP32 softmax over exactly the visible tokens.
+                for row, end in enumerate((pos + 1).tolist()):
+                    ids = torch.arange(end, device=q.device)
+                    if row >= n - 2:
+                        ids = ids[(ids < 137 * 4) | (ids >= 141 * 4)]
+                    k, v = (t[ids].float().transpose(0, 1) for t in (keys, values))
+                    z = (q[row].float().view(kv, h // kv, 256) @ k.transpose(1, 2)) / 16
+                    ref = (z.softmax(-1) @ v).view(h, 256).bfloat16()
+                    ref = (ref.float() * gate[row].float().sigmoid()).bfloat16()
+                    error = (result[row].float() - ref.float()).norm() / ref.float().norm()
+                    self.assertLess(float(error), .008)
+                    if row >= n - 8:
+                        err = (split[row - n].float() - ref.float()).norm() / ref.float().norm()
+                        self.assertLess(float(err), .008)
 
 
 if __name__ == "__main__":

@@ -92,18 +92,31 @@ class Delta:
             self.chunk_gdn = chunk_gdn
         self.eps = c.rms_norm_eps
         self.state = torch.zeros(self.hv, self.dv, self.dk, device="cuda", dtype=torch.float32)
-        self.inp = weights.linear(prefix, "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
-        self.split_gdn = getattr(api, "split_gdn", False)
+        v = self.dv * self.hv
+        self.parts = (2 * self.dk * self.hk + v, v, self.hv, self.hv)
+        side = getattr(c, "side_fp8", False)
+        block = side or getattr(api, "block_qkvz", False)
+        self.split_gdn = block or getattr(api, "split_gdn", False)
         self.fp32_gates = getattr(api, "fp32_gates", False)
-        self.tiles = attention_tiles(api, self.inp[:-2 * self.hv] if self.split_gdn else self.inp)
         self.fp8_in = None
-        if enabled("OKTIN_Q4_FP8_QKVZ") and api.bulk:
+        self.block_qkvz = None
+        if block:
+            qkvz = weights.linear(prefix, "in_proj_qkv", "in_proj_z")
+            if qkvz.shape != (sum(self.parts[:2]), c.hidden_size):
+                raise ValueError(f"GDN QKVZ projection shape mismatch in {prefix}")
+            self.block_qkvz = BlockFP8(qkvz)
+            self.inp = weights.linear(prefix, "in_proj_a", "in_proj_b")
+            self.tiles = None
+        else:
+            self.inp = weights.linear(prefix, "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
+            self.tiles = attention_tiles(api, self.inp[:-2 * self.hv] if self.split_gdn else self.inp)
+        if not block and enabled("OKTIN_Q4_FP8_QKVZ") and api.bulk:
             if not self.split_gdn or self.inp.shape != (12352, 2048):
                 raise ValueError("FP8 QKVZ requires split GDN for Qwen4 35B")
             from gate_math import RowFP8
             self.fp8_in = RowFP8(self.inp[:-2 * self.hv])
         self.proj = weights.linear(prefix, "out_proj")
-        if getattr(api, "fp8_gdn_out", False):
+        if side or getattr(api, "fp8_gdn_out", False):
             self.fp8_out = BlockFP8(self.proj)
             self.proj = None
         else:
@@ -113,11 +126,9 @@ class Delta:
         self.bias = weights.cuda(prefix + "dt_bias").float()
         self.fla = None
         cute = enabled("OKTIN_Q4_CUTE_GDN")
-        if (enabled("OKTIN_Q4_FLA_GDN") or cute) and api.bulk:
+        if (enabled("OKTIN_Q4_FLA_GDN") or cute) and api.bulk and self.dk == self.dv == 128:
             if self.chunk_gdn is not None or not self.fp32_gates:
                 raise ValueError("FLA requires FP32 gates and replaces CHUNK_GDN")
-            if (self.hk, self.hv, self.dk, self.dv) != (16, 32, 128, 128):
-                raise ValueError("unsupported FLA prefill geometry")
             if cute:
                 from gate_math import cute_chunk as chunk_gated_delta_rule
             else:
@@ -132,9 +143,8 @@ class Delta:
                           if api.bulk and c.output_gate_type == "sigmoid" and (self.hv, self.dv) == (32, 128)
                           and self.gain.shape == (128,) and self.gain.dtype == torch.bfloat16
                           and self.gain.is_contiguous() else None)
-        v = self.dv * self.hv
-        self.parts = (2 * self.dk * self.hk + v, v, self.hv, self.hv)
-        if self.inp.shape != (sum(self.parts), c.hidden_size) or self.conv.w.size(1) != self.parts[0]:
+        rows = 2 * self.hv if block else sum(self.parts)
+        if self.inp.shape != (rows, c.hidden_size) or self.conv.w.size(1) != self.parts[0]:
             raise ValueError(f"GDN projection shape mismatch in {prefix}")
 
     def reset(self):
@@ -147,8 +157,11 @@ class Delta:
         # Checkpoint order in this buffer is A,B. Preserve it when separating
         # the narrow projection. Use the same GEMM at every verification width.
         width = sum(self.parts[:2])
-        if (getattr(self, "fp8_in", None) is not None and 128 <= len(x) <= 4096
-                and len(x) % 16 == 0 and x.is_contiguous()):
+        if getattr(self, "block_qkvz", None) is not None:
+            qkvz = self.block_qkvz(x)
+            width = 0  # Only A and B remain in the BF16 matrix.
+        elif (getattr(self, "fp8_in", None) is not None and 128 <= len(x) <= 4096
+              and len(x) % 16 == 0 and x.is_contiguous()):
             qkvz = self.fp8_in(x)
         else:
             qkvz = project(self.api, x, self.inp[:width], self.tiles)
@@ -216,7 +229,8 @@ class Delta:
 
     def _output(self, out, z):
         n = len(out)
-        if (getattr(self.api, "prefill_io", False) and out.is_cuda and out.shape[1:] == (32, 128)
+        if (isinstance(self.fp8_out, BlockFP8) and getattr(self.api, "prefill_io", False)
+                and out.is_cuda and out.size(2) == 128 and out.size(1) % 8 == 0
                 and ((512 <= n <= 4096 and n % 16 == 0) or (1 <= n <= 8 and getattr(self.api, "verify_io", False)))
                 and out.is_contiguous() and z.stride(1) == 1 and self.gain.is_contiguous()):
             from prefill_io import gated_fp8
@@ -225,7 +239,7 @@ class Delta:
 
     def _gated(self, out, z):
         if getattr(self, "fp32_gates", False):
-            if (out.is_cuda and out.shape[1:] == (32, 128) and out.is_contiguous()
+            if (out.is_cuda and out.size(2) == 128 and out.size(1) % 8 == 0 and out.is_contiguous()
                     and z.stride(1) == 1 and self.gain.is_contiguous()):
                 from gate_math import norm_gate
                 return norm_gate(out, z, self.gain, self.eps, self.gate is F.silu)
@@ -290,14 +304,19 @@ class Attention:
         self.r, self.budget = c.indexer_compress_ratio, c.indexer_budget
         self.i, self.j = c.indexer_n_heads, c.indexer_head_dim
         self.inp = weights.linear(prefix, "q_proj", "k_proj", "v_proj", "indexer.index_qk_proj")
-        self.tiles = attention_tiles(api, self.inp)
+        side = getattr(c, "side_fp8", False)
+        self.tiles = None if side else attention_tiles(api, self.inp)
         self.proj = weights.linear(prefix, "o_proj")
-        self.fp8_out = CheckedFP8.prepare(api, self.proj)
+        self.fp8_in = None
         self.parts = (2 * self.h * self.d, self.k * self.d, self.k * self.d, self.i * self.j, self.j)
         self.gains = [1 + weights.cuda(prefix + key + ".weight").float()
                       for key in ("q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm")]
         blocks = (c.context + self.r - 1) // self.r
-        self.keys = self.inp.new_zeros((c.context, self.k, self.d))
+        use_fp8_kv = getattr(c, "fp8_kv", False)
+        kv_dtype = torch.float8_e4m3fn if use_fp8_kv else self.inp.dtype
+        self.keys = self.inp.new_zeros((c.context, self.k, self.d), dtype=kv_dtype)
+        if use_fp8_kv and not self._can_compact(1):
+            raise ValueError("OKTIN_Q4_FP8_KV requires compact QSA for all widths including SHORT_QSA")
         self.values = torch.zeros_like(self.keys)
         # A spare block absorbs a partial write in a fixed-size CUDA graph.
         self.raw = self.inp.new_zeros(((blocks + 1) * self.r, self.j))
@@ -310,6 +329,19 @@ class Attention:
             self.columns = self.inp.new_zeros(128, ((blocks + 128) // 128) * 128)
         dtype = torch.float32 if api.thor and self.columns is None else self.inp.dtype
         self.pool = self.inp.new_zeros((blocks + 1, self.j), dtype=dtype)
+        if side:
+            self.fp8_in = BlockFP8(self.inp)
+            self.fp8_out = BlockFP8(self.proj)
+            self.inp = self.proj = None
+        else:
+            self.fp8_out = CheckedFP8.prepare(api, self.proj)
+
+    def _inputs(self, x, indexed=True):
+        parts = self.parts if indexed else self.parts[:3]
+        if getattr(self, "fp8_in", None) is not None:
+            return self.fp8_in(x).split(self.parts, -1)[:len(parts)]
+        weight = self.inp if indexed else self.inp[:sum(parts)]
+        return project(self.api, x, weight, self.tiles).split(parts, -1)
 
     def reset(self):
         # All accessible slots are overwritten before reading, even after cancellation.
@@ -441,6 +473,8 @@ class Attention:
         return rotary(self._head_norm(x, gain), angles)
 
     def _sparse(self, q, rows, valid):
+        if self.keys.dtype == torch.float8_e4m3fn:
+            raise ValueError("E4M3 KV cannot use the BF16 sparse fallback")
         n, width = rows.shape
         # Gather into the batch layout used by both matrix products. Folding
         # the two KV heads after a transpose otherwise copies the whole cache
@@ -500,30 +534,39 @@ class Attention:
 
     def _store_kv(self, k, v, pos, angles):
         k = self._rotate(k.view(len(pos), self.k, self.d), self.gains[1], angles)
+        if self.keys.dtype == torch.float8_e4m3fn:
+            from fast_qsa import store_fp8
+            store_fp8(k, v.view(len(pos), self.k, self.d), self.keys, self.values, pos)
+            return
         self.keys.index_copy_(0, pos, k)
         self.values.index_copy_(0, pos, v.view(len(pos), self.k, self.d))
 
     def append_only(self, x, pos, angles):
         # Same projection geometry, RoPE and pooling as a full call. Only
         # the last layer is eligible. No later layer needs its attention output.
-        _, k, v, _, ik = project(self.api, x, self.inp, self.tiles).split(self.parts, -1)
+        _, k, v, _, ik = self._inputs(x)
         self._append_groups(ik, pos)
         self._store_kv(k, v, pos, angles)
+
+    def _can_compact(self, n):
+        minimum = 1 if getattr(self.api, "short_qsa", False) else 512
+        return (getattr(self.api, "fast_qsa", False) and minimum <= n <= 4096
+                and (self.d, self.r, self.budget, self.i, self.j) == (256, 4, 2048, 4, 128)
+                and 0 < self.k <= self.h and self.h % self.k == 0
+                and len(self.keys) <= 1048576)
 
     def __call__(self, x, pos, angles, limit, indexed=True, rewind=None):
         n = len(x)
         if indexed:
-            qg, k, v, iq, ik = project(self.api, x, self.inp, self.tiles).split(self.parts, -1)
-            compact = (getattr(self.api, "fast_qsa", False) and 512 <= n <= 4096
-                       and (self.h, self.k, self.d, self.r, self.budget) == (16, 2, 256, 4, 2048)
-                       and len(self.keys) <= 1048576)
+            qg, k, v, iq, ik = self._inputs(x)
+            compact = (self._can_compact(n) and qg.is_cuda and qg.dtype == torch.bfloat16
+                       and qg.stride(-1) == 1 and pos.is_contiguous())
             selection = self._index(iq, ik, pos, angles, limit, compact)
         else:
             if limit > self.budget:
                 raise ValueError("dense request exceeds index budget")
             compact = False
-            parts = self.parts[:3]
-            qg, k, v = project(self.api, x, self.inp[:sum(parts)], self.tiles).split(parts, -1)
+            qg, k, v = self._inputs(x, indexed=False)
             selection = None
         q, gate = qg.view(n, self.h, 2 * self.d).chunk(2, -1)
         q = self._rotate(q, self.gains[0], angles)
@@ -531,13 +574,23 @@ class Attention:
         if selection is None:
             mask = self.positions.ids[:limit] <= pos[:, None]
             y = F.scaled_dot_product_attention(
-                q.transpose(0, 1)[None], self.keys[:limit].transpose(0, 1)[None],
-                self.values[:limit].transpose(0, 1)[None], attn_mask=mask, enable_gqa=True)
+                q.transpose(0, 1)[None], self.keys[:limit].to(q.dtype).transpose(0, 1)[None],
+                self.values[:limit].to(q.dtype).transpose(0, 1)[None], attn_mask=mask, enable_gqa=True)
             y = y[0].transpose(0, 1).reshape(n, -1)
         elif compact:
             from fast_qsa import prefill
-            y = prefill(q, gate, self.keys, self.values, selection, pos)
+            y = prefill(q, gate, self.keys, self.values, selection, pos,
+                        match_tiles=getattr(self.api, "short_qsa", False))
             return output_projection(self.api, y, self.proj, self.fp8_out)
         else:
             y = self._sparse(q, *selection)
-        return output_projection(self.api, y * gate.reshape(n, -1).sigmoid(), self.proj, self.fp8_out)
+        if getattr(self.api, "short_qsa", False):
+            if (self.d == 256 and y.is_cuda and y.is_contiguous() and gate.stride(-1) == 1
+                    and y.dtype == gate.dtype == torch.bfloat16):
+                from fast_qsa import apply_gate
+                y = apply_gate(y, gate)
+            else:
+                y = (y.float() * gate.float().sigmoid().reshape_as(y)).to(y.dtype)
+        else:
+            y = y * gate.reshape(n, -1).sigmoid()
+        return output_projection(self.api, y, self.proj, self.fp8_out)
