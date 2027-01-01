@@ -37,7 +37,17 @@ Each step processes one token from every decoding sequence and shares the remain
 
 The daemon tokenizes the formatted prompt before admission. An explicit `max_tokens` must fit in the remaining context. The default output budget is capped at the remaining space. Edge returns HTTP 400 for context overflow and HTTP 503 when the queue is full, before opening a streaming response. Edge's `--max-connections` separately limits simultaneous HTTP connections.
 
-`GET /v1/models/{id}` reports the loaded model's effective context. IPC `memory.stats` adds `max_num_seqs`, `max_model_len`, `running`, `waiting`, `peak_batch_sequences`, `free_kv_blocks` and `total_kv_blocks`. The peak counts sequences packed into one backend step. Use unique active request IDs. Send targeted `session.config` on the same IPC connection as `infer.stream`. The first accepted frame is a progress event with stage `admitted`. Cancellation may arrive on another connection.
+`GET /v1/models/{id}` reports the loaded model's effective context. IPC `memory.stats` adds `max_num_seqs`, `max_model_len`, `running`, `waiting`, `peak_batch_sequences`, `free_kv_blocks`, `occupied_kv_blocks` and `total_kv_blocks`. The peak counts sequences packed into one backend step. Occupied blocks are published before a forward pass and cleared when the executor stops. Use unique active request IDs. Send targeted `session.config` on the same IPC connection as `infer.stream`. The first accepted frame is a progress event with stage `admitted`. Cancellation may arrive on another connection.
+
+## Inference metrics
+
+`oktin metrics --format json` and `oktin metrics --format prometheus` query the daemon's existing IPC `memory.stats` response. Add `--socket <path>` to select a different daemon. `oktin_inference_available` is zero when no compatible response is available; inference values are then omitted. Existing host metrics remain available.
+
+The `inference` object in IPC is a process-lifetime aggregate. It counts completed requests, prompt, cached and output tokens; TTFT sample count and microseconds; decode tokens after the first token and microseconds; and speculative tokens proposed and accepted when the engine reports them. Cache hit ratio is cached prompt tokens divided by prompt tokens. Decode throughput is total decode tokens divided by total decode time, measured from the first token to generation completion and including token delivery time. TTFT includes tokenization and queue time. Speculation totals include reported rounds from requests that later cancel; request and token totals count completed requests only. Ratios without a denominator are `null` in IPC and omitted from CLI metrics.
+
+Active and queued gauges come from the serving scheduler. KV block occupancy and capacity are reported only for paged execution; non-paged occupancy is `null`, because allocation capacity does not identify occupied blocks. A stopped paged executor reports zero occupied blocks but cannot accept new requests. Reads may observe concurrent counters between updates. If an engine is busy, `memory_snapshot_available` is false and the legacy memory-size fields may be zero; inference counters and scheduler gauges remain available without waiting for the engine lock.
+
+These counters are held in memory only, reset on daemon restart, and do not contain prompt text, token IDs, request IDs, or per-request histories. They do not enable run receipts, disk spill, or prefix reuse in strict ZDR mode.
 
 ## Supported paths
 

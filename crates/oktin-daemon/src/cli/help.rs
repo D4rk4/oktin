@@ -256,9 +256,10 @@ pub fn print_command_help(cmd: &str) -> bool {
         }
         "metrics" => {
             "Export stateless runtime metrics in Prometheus or JSON format.\n\n\
-             Usage:\n  oktin metrics [--format <prometheus|json>]\n\n\
+             Usage:\n  oktin metrics [--format <prometheus|json>] [--socket <path>]\n\n\
              Flags:\n\
                --format <fmt>   Output format (prometheus | json, default: prometheus)\n\
+               --socket <path>  Daemon socket (default: standard socket)\n\
                -h, --help       Show this help"
         }
         "cache" => {

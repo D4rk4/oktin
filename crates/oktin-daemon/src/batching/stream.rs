@@ -27,13 +27,15 @@ impl Stream {
             output_tokens: 0,
             ttft_ms: 0,
         };
+        let mut ttft_us = 0;
         let terminal = loop {
             let token = match self.output.recv() {
                 Ok(t) => t,
                 Err(reason) => break reason,
             };
             if usage.output_tokens == 0 {
-                usage.ttft_ms = started.elapsed().as_millis() as u64;
+                ttft_us = crate::telemetry::elapsed_us(started);
+                usage.ttft_ms = ttft_us / 1_000;
             }
             usage.output_tokens += 1;
             if !emitter.emit_token(writer, id, state.tokenizer.as_ref(), token) {
@@ -43,6 +45,13 @@ impl Stream {
         let line = match terminal {
             End::Done => {
                 let _ = emitter.flush(writer, id);
+                state.inference.completed(
+                    prompt_len,
+                    0,
+                    usage.output_tokens as usize,
+                    ttft_us,
+                    crate::telemetry::elapsed_us(started),
+                );
                 format_done(id, usage)
             }
             End::Cancelled => format_cancelled(id, id),

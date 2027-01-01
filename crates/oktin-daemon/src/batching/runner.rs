@@ -113,6 +113,9 @@ impl<B: PagedBackend> Runner<B> {
         }
         let mut batch = self.pack()?;
         self.inbox
+            .free
+            .store(self.pages.free_count(), Ordering::Relaxed);
+        self.inbox
             .peak
             .fetch_max(batch.block_tables.len(), Ordering::Relaxed);
         let result = self.backend.forward_batch(&batch);
@@ -179,6 +182,10 @@ impl<B: PagedBackend> Runner<B> {
             job.finished = Some(End::Failed(reason.into()));
         }
         self.inbox.running.store(0, Ordering::Relaxed);
+        // No jobs own pages after shutdown; the stopped service cannot reuse them.
+        self.inbox
+            .free
+            .store(self.config.total_kv_blocks, Ordering::Relaxed);
     }
 }
 
@@ -190,5 +197,9 @@ impl<B> Drop for Runner<B> {
         queue.stopped = true;
         queue.trim.clear();
         queue.pending.clear();
+        self.inbox.running.store(0, Ordering::Relaxed);
+        self.inbox
+            .free
+            .store(self.config.total_kv_blocks, Ordering::Relaxed);
     }
 }

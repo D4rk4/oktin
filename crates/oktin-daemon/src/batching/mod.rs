@@ -293,15 +293,28 @@ impl BatchService {
         *self.inbox.memory.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn metrics(&self) -> String {
+    pub(crate) fn telemetry_gauges(&self) -> (usize, usize, usize, usize) {
         let queue = self.inbox.queue.lock().unwrap_or_else(|e| e.into_inner());
-        format!(
-            r#""running":{},"waiting":{},"peak_batch_sequences":{},"free_kv_blocks":{},"total_kv_blocks":{},"max_num_seqs":{},"max_model_len":{}"#,
+        let total = self.config.scheduler.total_kv_blocks;
+        let free = self.inbox.free.load(Ordering::Relaxed).min(total);
+        (
             self.inbox.running.load(Ordering::Relaxed),
             queue.pending.len(),
+            total - free,
+            total,
+        )
+    }
+
+    pub(crate) fn metrics(&self) -> String {
+        let (running, waiting, occupied, total) = self.telemetry_gauges();
+        format!(
+            r#""running":{},"waiting":{},"peak_batch_sequences":{},"free_kv_blocks":{},"occupied_kv_blocks":{},"total_kv_blocks":{},"max_num_seqs":{},"max_model_len":{}"#,
+            running,
+            waiting,
             self.inbox.peak.load(Ordering::Relaxed),
-            self.inbox.free.load(Ordering::Relaxed),
-            self.config.scheduler.total_kv_blocks,
+            total - occupied,
+            occupied,
+            total,
             self.config.scheduler.max_num_seqs,
             self.config.max_model_len
         )
