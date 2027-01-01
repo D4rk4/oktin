@@ -62,6 +62,13 @@ def prefill(model, prompt, chunk, indexed, draft=None, cache=None, tenant=None):
     length = len(prompt)
     layers = draft.layers if draft is not None else None
     window = draft.window - 1 if getattr(draft, "indexed", False) else None
+    # Keep a short restart interval for the last question. The last bulk
+    # cut falls one stride before a chunk boundary, so edits can straddle
+    # that boundary. Only reuse points from exactly the same bulk layout.
+    ratio = getattr(model.c, "indexer_compress_ratio", 1)
+    stride = 128 if chunk > 128 and chunk % 128 == 0 and 128 % ratio == 0 else chunk
+    boundary = (length - 1) // stride * stride
+    bulk = max(0, (boundary + stride) // chunk * chunk - stride) if stride < chunk else 0
     match = None
     if cache is not None:
         if tenant is None and not cache.single_tenant:
@@ -70,20 +77,20 @@ def prefill(model, prompt, chunk, indexed, draft=None, cache=None, tenant=None):
             cache.key, cache.tokens, cache.hit = None, (), 0
             cache = None
         else:
-            match = cache.begin(model, prompt, (tenant, indexed, layers, window, chunk), chunk)
+            match = cache.begin(model, prompt, (tenant, indexed, layers, window, chunk, bulk), stride)
     if not match:
         model.reset()
     elif match.end == length:
         return match.result, match.hidden
 
     start = match.end if match else 0
-    boundary = (length - 1) // chunk * chunk
     # Retain exactly the suffix visible to the first sliding draft query.
     left = max(0, (boundary if cache is not None else length) - window) if window else 0
     parts = [match.hidden] if match and match.hidden is not None else []
     ids = model.positions.ids.new_tensor(prompt[start:])
-    for i in range(start, length, chunk):
-        end = min(i + chunk, length)
+    i = start
+    while i < length:
+        end = min(i + chunk, bulk) if i < bulk else min(i + stride, length)
         pos = model.positions.ids[i:end]
         tokens = ids[i-start:end-start]
         # A non-snapshot chunk outside the sliding draft window only supplies
@@ -108,4 +115,5 @@ def prefill(model, prompt, chunk, indexed, draft=None, cache=None, tenant=None):
                 parts = [hidden]
             if cache is not None:
                 cache.save(model, end, hidden, result)
+        i = end
     return result, hidden
