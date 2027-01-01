@@ -29,6 +29,9 @@ def stream_norm(api, x, gain, eps):
 
 def append_history(history, rows, rewind):
     padded = torch.cat((history, rows))
+    if hasattr(rewind, "defer_history"):
+        rewind.defer_history(history, padded)
+        return padded
     history.copy_(padded[len(rows):])
     if rewind is not None:
         # Keep the pre-update history and all rows in the existing cat buffer.
@@ -175,11 +178,7 @@ class Delta:
         # Swapping to the recurrent decode kernel changes the saved prefix.
         if self.fla is not None and rewind is None and 128 <= n <= 4096:
             out = self._prefill(qkv, a, b)
-            if (getattr(self.api, "prefill_io", False) and n >= 512 and n % 16 == 0
-                    and out.is_contiguous() and z.stride(1) == 1 and self.gain.is_contiguous()):
-                from prefill_io import gated_fp8
-                return self.fp8_out.from_packed(*gated_fp8(out, z, self.gain, self.eps, self.gate is F.silu))
-            return output_projection(self.api, self._gated(out, z), self.proj, self.fp8_out)
+            return self._output(out, z)
         if (getattr(self.api, "verify_io", False) and self.fp32_gates and self.split_gdn
                 and a.is_cuda and self.hv == 32 and 1 <= n <= 8
                 and a.stride() == b.stride() == (64, 1)
@@ -213,6 +212,15 @@ class Delta:
             advance(n)
             if rewind is not None:
                 rewind.append(advance)
+        return self._output(out, z)
+
+    def _output(self, out, z):
+        n = len(out)
+        if (getattr(self.api, "prefill_io", False) and out.is_cuda and out.shape[1:] == (32, 128)
+                and ((512 <= n <= 4096 and n % 16 == 0) or (1 <= n <= 8 and getattr(self.api, "verify_io", False)))
+                and out.is_contiguous() and z.stride(1) == 1 and self.gain.is_contiguous()):
+            from prefill_io import gated_fp8
+            return self.fp8_out.from_packed(*gated_fp8(out, z, self.gain, self.eps, self.gate is F.silu))
         return output_projection(self.api, self._gated(out, z), self.proj, self.fp8_out)
 
     def _gated(self, out, z):
@@ -293,9 +301,14 @@ class Attention:
         self.values = torch.zeros_like(self.keys)
         # A spare block absorbs a partial write in a fixed-size CUDA graph.
         self.raw = self.inp.new_zeros(((blocks + 1) * self.r, self.j))
-        # Keep the original BF16 rounding. Widen each completed key once on
-        # Thor instead of converting the entire index for every query.
-        dtype = torch.float32 if api.thor else self.inp.dtype
+        # Prefill gathers contiguous rows. Verification streams contiguous
+        # columns. The two BF16 layouts together replace the FP32 pool.
+        self.columns = None
+        if (getattr(api, "verify_io", False) and api.thor and blocks >= 8192
+                and (self.i, self.j, self.r) == (4, 128, 4)
+                and self.inp.dtype == torch.bfloat16 and self.inp.is_cuda):
+            self.columns = self.inp.new_zeros(128, ((blocks + 128) // 128) * 128)
+        dtype = torch.float32 if api.thor and self.columns is None else self.inp.dtype
         self.pool = self.inp.new_zeros((blocks + 1, self.j), dtype=dtype)
 
     def reset(self):
@@ -309,15 +322,23 @@ class Attention:
         # Consecutive rows close at most ceil(n/r) blocks, starting at
         # floor(pos[0]/r). The last candidate may be incomplete. Never read
         # rejected keys from its suffix or touch a block before the prefix.
-        complete = (pos + 1) // r
-        blocks = pos[::r] // r
-        blocks.masked_fill_(blocks >= complete[-1:], len(self.pool) - 1)
-        starts = blocks * r
-        rows = (starts[:, None] + offsets).flatten()
-        means = self.raw.index_select(0, rows).view(-1, r, self.j).float().mean(1).to(ik.dtype)
-        keys = self._rotate(means[:, None], self.gains[3], self.positions.angles(starts),
-                            index=True, key=True)[:, 0]
+        if (pos.is_cuda and getattr(self.api, "verify_io", False) and 1 <= len(pos) <= 8
+                and (r, self.j) == (4, 128) and self.positions.thor_rope
+                and self.positions.inv_freq.shape == (32,) and pos.is_contiguous()):
+            from verify_io import close_groups
+            complete, blocks, means, angles = close_groups(self.raw, pos, self.positions.inv_freq)
+        else:
+            complete = (pos + 1) // r
+            blocks = pos[::r] // r
+            blocks.masked_fill_(blocks >= complete[-1:], len(self.pool) - 1)
+            starts = blocks * r
+            rows = (starts[:, None] + offsets).flatten()
+            means = self.raw.index_select(0, rows).view(-1, r, self.j).float().mean(1).to(ik.dtype)
+            angles = self.positions.angles(starts)
+        keys = self._rotate(means[:, None], self.gains[3], angles, index=True, key=True)[:, 0]
         self.pool.index_copy_(0, blocks, keys.to(self.pool.dtype))
+        if getattr(self, "columns", None) is not None:
+            self.columns.index_copy_(1, blocks, keys.T)
         return offsets, complete
 
     def _index(self, iq, ik, pos, angles, limit, compact=False):
@@ -369,6 +390,13 @@ class Attention:
 
     def _scores(self, q, count):
         pool = self.pool[:count]
+        # Below 8192 groups the reference GEMM can split the reduction
+        # differently by verification width. Preserve those exact scores.
+        if (getattr(self, "columns", None) is not None and 1 <= len(q) <= 8
+                and 8192 <= count <= len(pool) and count % 128 == 0
+                and q.dtype == torch.bfloat16 and q.is_contiguous()):
+            from verify_io import column_scores
+            return column_scores(q, self.columns, count)
         if (self.api.bulk and 32 <= len(q) <= 4096 and 1 <= count <= 262144
                 and (self.i, self.j) == (4, 128) and hasattr(self.api, "oktin_q4_index")
                 and q.dtype == torch.bfloat16 and q.is_contiguous()):

@@ -25,10 +25,10 @@ class PrefillIO(unittest.TestCase):
         from vllm.model_executor.layers.quantization.utils.fp8_utils import per_token_group_quant_fp8
 
         gain = self.rand(128)
-        for n in (512, 3968, 4096):
+        for n in (*range(1, 9), 512, 3968, 4096):
             out = self.rand(n, 32, 128)
             out[0].zero_()
-            out[1].mul_(1e-8)
+            out[1:2].mul_(1e-8)
             z = self.rand(n, 12288)[:, -4096:]
             for silu in (True, False):
                 y = norm_gate(out, z, gain, 1.e-6, silu)
@@ -42,7 +42,8 @@ class PrefillIO(unittest.TestCase):
         from prefill_io import add_shared
         x, y = self.rand(4096, 2048), self.rand(4096, 2048)
         g = self.rand(4096, 1).sigmoid()
-        self.assertTrue(torch.equal(add_shared(x, y, g), x + g * y))
+        for n in (*range(1, 9), 4096):
+            self.assertTrue(torch.equal(add_shared(x[:n], y[:n], g[:n]), x[:n] + g[:n] * y[:n]))
 
     def test_dilated_ple_residual_and_history(self):
         from prefill_io import ple_update

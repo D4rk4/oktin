@@ -62,7 +62,10 @@ class _Replay:
     def accept(self, n):
         # The anchor is already in state. Only the next verifier reads the suffix.
         self.control[0].bitwise_xor_(1)
-        self.control[1].fill_(n)
+        if isinstance(n, torch.Tensor):
+            self.control[1].copy_(n)
+        else:
+            self.control[1].fill_(n)
 
 
 class _Rewind(list):
@@ -70,6 +73,36 @@ class _Rewind(list):
     def __init__(self, replay):
         super().__init__()
         self.replay = replay
+
+
+class _DeviceCommit(_Rewind):
+    """Commit each convolution and lexical history once, inside the verifier graph."""
+    def __init__(self, replay):
+        super().__init__(replay)
+        self.pending = []
+
+    def defer_history(self, history, padded):
+        if len(history):
+            self.pending.append((history, padded))
+
+    def commit(self, ids, predicted):
+        # Position zero is the anchor. A mismatch at input i keeps the target
+        # prediction at i - 1 but excludes the rejected input from every state.
+        n = len(ids)
+        width = max((len(h) for h, _ in self.pending), default=0)
+        offsets = torch.arange(max(width, n), device=ids.device)
+        accepted = offsets[0] + 1 if n == 1 else torch.where(
+            predicted[:-1] != ids[1:], offsets[1:n], n).amin()
+        self.replay.accept(accepted)
+        indices = offsets[:width] + accepted
+        for history, padded in self.pending:
+            index = indices[:len(history)]
+            if padded.dtype == history.dtype:
+                torch.index_select(padded, 0, index, out=history)
+            else:
+                # Lexical state can use a narrower integer type than token IDs.
+                history.copy_(padded.index_select(0, index))
+        self.packet = torch.cat((accepted.view(1), predicted))
 
 
 class Greedy:
@@ -87,9 +120,15 @@ class Greedy:
         compact = (getattr(api, "thor", False) and draft.width <= 7
                    and hasattr(api, "oktin_q4_gdn_replay"))
         self.replay = _Replay(model) if compact else None
+        self.device_commit = compact and graph and enabled("OKTIN_Q4_GRAPH_COMMIT")
         self.states = [] if compact else [(t, torch.empty_like(t)) for t in model.delta_states()]
 
     def _record(self, args):
+        if self.device_commit:
+            rewind = _DeviceCommit(self.replay)
+            result = self.target(*args, rewind=rewind)
+            rewind.commit(args[0], result[0])
+            return result, rewind
         # Returned callbacks own this graph's history and GDN tensors across replays.
         # A single-token tail may need to consume the previous block's updates.
         rewind = _Rewind(self.replay) if self.replay is not None or len(args[0]) > 1 else None
@@ -127,16 +166,17 @@ class Greedy:
         room = self._bucket(start + 1) - start
         block = block[:room]
         (predicted, hidden), rewind = self._step(block, start)
-        accepted = 1  # The first input is always the previous target decision.
-        # Copy decisions only once. The stream can restore state while the host
-        # delivers already committed tokens to Edge.
-        chosen, proposed = torch.stack((predicted, block)).tolist()
-        while accepted < len(block) and chosen[accepted - 1] == proposed[accepted]:
-            accepted += 1
+        if self.device_commit:
+            accepted, *chosen = rewind.packet.tolist()
+        else:
+            accepted = 1  # The first input is always the previous target decision.
+            chosen, proposed = torch.stack((predicted, block)).tolist()
+            while accepted < len(block) and chosen[accepted - 1] == proposed[accepted]:
+                accepted += 1
+            if self.replay is not None:
+                self.replay.accept(accepted)
         self.draft_tokens += len(block) - 1
         self.accepted_tokens += accepted - 1
-        if self.replay is not None:
-            self.replay.accept(accepted)
         if accepted < len(block):
             # Causal KV and complete index groups through the prefix are valid.
             # Later slots are masked until overwritten by the next block.

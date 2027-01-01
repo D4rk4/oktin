@@ -278,6 +278,32 @@ In one fresh AGX1 HTTP series, all 14 input digests, output strings and cache hi
 
 The total was **326/400**. The median of the four rates was **121.19 tokens/s**, 7.17 below the archived vLLM median. The verifier accepted 1675 proposals and rejected 543 across 2115 output tokens. The worker suite passed 142 tests on Thor, with a separate 50-test run under the measured flags. These timings describe one series and do not estimate run-to-run variance.
 
+### AGX1 column layout and on-device verification
+
+Start with the fused HC and DFlash2 profile above. Enable the two additional opt-ins for the draft and CUDA graph verifier.
+
+```sh
+export OKTIN_Q4_DRAFT_FUSED=1 OKTIN_Q4_GRAPH_COMMIT=1
+```
+
+- With `OKTIN_Q4_VERIFY_IO=1`, large QSA caches keep the same BF16 keys in row and column order. Both views together take four bytes per key element plus column alignment. At 262144 tokens this costs about 318 KiB of extra alignment across ten layers. Prefill reads contiguous rows. Verification reads columns, uses IEEE FP32 dot products and sums the four rectified head scores from left to right. Widths below 8192 groups and partial 128-column tiles use the original matrix product. The reduction order on short matrices depends on the number of query rows.
+- Short GDN output packing and the shared expert addition preserve the intermediate BF16 rounding. The QKVZ projection and shared expert weights stay in BF16. The output projection uses block FP8.
+- DFlash2 combines normalization and rotation for short Q and K. The optional draft kernels also combine causal convolution taps and residual addition, preserve separate BF16 product rounding, and follow the seven predecessor decisions on device. The target still verifies each proposed token.
+- With CUDA graphs and GDN replay enabled, the target computes the accepted length once. Each convolution and lexical history receives only the accepted prefix. The replay bank switches once per block. The host receives one packet with the length and the target decisions.
+
+From the worker directory, run `python3 -m unittest test_verify_io test_prefill_io test_draft_fused test_draft_speed test_graph_commit test_speculative` on Thor. These tests cover masked suffixes, ties, group boundaries, partial rejections, graph reuse and the two key layouts.
+
+One AGX1 HTTP series used the same 14 input token digests and a fresh worker. The cold 131072-token request had zero cached tokens and 22.2611 s to the first nonempty fragment. The repeat reused the entire prompt and took 0.0582 s. All 14 response strings and prefix hit counts matched the previous run. All six retrieval answers matched.
+
+| AGX1 HTTP series | Cold TTFT (s) | Paint (tok/s) | Deps (tok/s) | Log (tok/s) | Limit (tok/s) | Median (tok/s) | Checks |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 2a50cabc | 22.3392 | 107.50 | 122.33 | 138.59 | 120.05 | 121.19 | 326/400 |
+| Updated verifier | 22.2611 | 119.11 | 134.91 | 152.44 | 132.22 | 133.565 | 326/400 |
+
+The rate for each program excludes its first content fragment. The four programs used 2115 output tokens, with 1675 accepted proposals and 552 rejected proposals. These timings describe one run. The archived vLLM median was 128.36 tokens/s.
+
+The four scores were 100, 100, 26 and 100. The first long request exposed a separate startup cost after first content. Seven more shapes of each of the group completion and column scoring kernels compiled while it was generating. It ran at 22.82 tokens/s on the first request and 97.28 tokens/s on its cached repeat. Neither of these two rates contributes to the code median. All 152 worker tests passed on Thor. A separate 60-test run used the measured settings.
+
 ## Reducing memory traffic on AGX1
 
 This earlier comparison predates the precision and prefill changes above. Each of the four long-context programs gets 100 checks. Only the vLLM reference in the following table reached **320/400**.

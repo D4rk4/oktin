@@ -38,7 +38,7 @@ class HCStep(unittest.TestCase):
             return torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
         gain = rand(4, 2048)
         proj = QuantizedHC(rand(272, 8192), rand(8192, 256) * 0.02)
-        for n in (512, 3968, 4096):
+        for n in (512, 528, 3968, 4096):
             low = rand(n, 260)[:, :256]
             low[:4].zero_()
             low[4].mul_(128)

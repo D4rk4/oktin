@@ -9,6 +9,24 @@ import torch.nn.functional as F
 class DraftSpeed(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() == (11, 0),
                          "requires Thor")
+    def test_strided_kv_and_query_rotation(self):
+        from draft_ring import rotate
+        from attention import norm, rotary
+
+        torch.manual_seed(111)
+        weight = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+        for n in range(9, 17):
+            phase = torch.rand(n, 1, 64, device="cuda") * 131072
+            angles = (phase.cos().bfloat16(), phase.sin().bfloat16())
+            kv = torch.randn(n, 4, 128, device="cuda", dtype=weight.dtype)
+            query = torch.randn(8, 16, 128, device="cuda", dtype=weight.dtype)
+            for x in (kv[:, :2], query):
+                tail = tuple(a[-len(x):] for a in angles)
+                expected = rotary(norm(x, weight, 1.e-6), tail)
+                self.assertTrue(torch.equal(rotate(x, weight, tail, 1.e-6), expected))
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() == (11, 0),
+                         "requires Thor")
     def test_direct_ring_attention_wrap_padding_and_graph(self):
         from draft_ring import attend
         from draft_speed import folded_attention

@@ -7,6 +7,31 @@ import torch
 import triton
 import triton.language as tl
 
+from verify_io import _inv
+
+
+@triton.jit
+def _rotate(X, W, Cos, Sin, Out, Stride, eps, H: tl.constexpr):
+    row = tl.program_id(0)
+    tok = row // H
+    d = tl.arange(0, 128)
+    src = X + tok * Stride + (row % H) * 128
+    inv = _inv(src, eps, 128)
+    a = (tl.load(src + d).to(tl.float32) * inv * tl.load(W + d)).to(tl.bfloat16)
+    p = d ^ 64
+    b = (tl.load(src + p).to(tl.float32) * inv * tl.load(W + p)).to(tl.bfloat16)
+    offset = tok * 64 + d % 64
+    main = (a.to(tl.float32) * tl.load(Cos + offset)).to(tl.bfloat16).to(tl.float32)
+    cross = (b.to(tl.float32) * tl.load(Sin + offset)).to(tl.bfloat16).to(tl.float32)
+    tl.store(Out + row * 128 + d, main + tl.where(d < 64, -cross, cross))
+
+
+def rotate(x, weight, angles, eps):
+    out = x.new_empty(x.shape)
+    _rotate[(len(x) * x.size(1),)](x, weight, *angles, out, x.stride(0), eps,
+                                  x.size(1), num_warps=1, enable_fp_fusion=False)
+    return out
+
 
 @triton.jit
 def _attend(Q, K, V, View, Mask, Out, N: tl.constexpr, ROWS: tl.constexpr, B: tl.constexpr):

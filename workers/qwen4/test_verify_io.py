@@ -9,6 +9,78 @@ from attention import Attention, Conv
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() == (11, 0),
                      "requires Thor")
 class VerifyIO(unittest.TestCase):
+    def test_column_scores_and_order_include_ties_and_masked_suffix(self):
+        torch.manual_seed(1731)
+        bank = torch.randn(82048, 128, device="cuda", dtype=torch.bfloat16)
+        attn = Attention.__new__(Attention)
+        attn.api = SimpleNamespace(bulk=True)
+        attn.pool = bank
+        attn.columns = bank.T.contiguous()
+        attn.i, attn.j = 4, 128
+        for width in (512, 1024, 2048, 4096, 8192, 16384, 32768, 33792, 40960, 65536, 67584, 81920):
+            keys = bank[:width].float()
+            for n in range(1, 9):
+                q = torch.randn(n, 4, 128, device="cuda", dtype=bank.dtype)
+                if n > 1:
+                    q[-1].zero_()
+                ref = (q.float() @ keys.T).relu_().sum(1)
+                got = attn._scores(q, width)
+                self.assertTrue(torch.equal(got, ref), (n, width, (got != ref).sum().item()))
+                valid = max(512, width - 193)
+                for scores in (ref, got):
+                    scores[:, valid:] = -torch.inf
+                self.assertTrue(torch.equal(got.topk(512, sorted=False).indices,
+                                            ref.topk(512, sorted=False).indices))
+
+    def test_prefill_and_verify_keep_the_same_keys_after_rejection(self):
+        from attention import Positions
+
+        torch.manual_seed(517)
+        attn = Attention.__new__(Attention)
+        attn.c = SimpleNamespace(head_dim=256, indexer_head_dim=128, context=32768, rms_norm_eps=1e-6,
+                                 indexer_compress_ratio=4,
+                                 rope_parameters={"rope_theta": 1000000, "partial_rotary_factor": .25})
+        attn.positions = Positions(attn.c)
+        attn.positions.thor_rope = True
+        attn.api = SimpleNamespace(thor=True, verify_io=True)
+        attn.d, attn.r, attn.j = 256, 4, 128
+        attn.gains = [None] * 3 + [torch.randn(128, device="cuda")]
+        attn.raw = torch.zeros(32772, 128, device="cuda", dtype=torch.bfloat16)
+        attn.pool = attn.raw.new_zeros(8193, 128)
+        attn.columns = attn.raw.new_zeros(128, 8320)
+        # Accept three rows, then overwrite the five rejected rows and
+        # finish a group that starts in the previous verification block.
+        for start, n in ((0, 4096), (4096, 8), (4099, 5), (4104, 3), (4107, 1)):
+            keys = torch.randn_like(attn.raw[:n])
+            attn._append_groups(keys, attn.positions.ids[start:start + n])
+            self.assertTrue(torch.equal(attn.pool, attn.columns[:, :len(attn.pool)].T))
+
+    def test_append_each_alignment_and_overwrite_rejected_suffix(self):
+        from attention import Positions
+        from verify_io import close_groups
+
+        torch.manual_seed(512)
+        c = SimpleNamespace(rope_parameters={"rope_theta": 1000000, "partial_rotary_factor": .25},
+                            head_dim=256, indexer_head_dim=128, context=135168, indexer_compress_ratio=4)
+        positions = Positions(c)
+        positions.thor_rope = True
+        raw = torch.randn(c.context + 4, 128, dtype=torch.bfloat16, device="cuda")
+        raw[-4:].zero_()
+        for n in range(1, 9):
+            for start in (0, 131071, 131072, 131073, 131074, c.context - n):
+                pos = positions.ids[start:start + n]
+                raw.index_copy_(0, pos, torch.randn_like(raw[:n]))
+                end = (pos + 1) // 4
+                groups = pos[::4] // 4
+                groups.masked_fill_(groups >= end[-1:], c.context // 4)
+                base = 4 * groups
+                source = raw.view(-1, 4, 128).index_select(0, groups)
+                mean = source.float().mean(1).bfloat16()
+                got, ids, rows, angles = close_groups(raw, pos, positions.inv_freq)
+                for actual, ref in zip((got, ids, rows, *angles),
+                                       (end, groups, mean, *positions.angles(base))):
+                    self.assertTrue(torch.equal(actual, ref), (n, start))
+
     def test_gdn_decay_and_beta_match_torch(self):
         from verify_io import gates
 

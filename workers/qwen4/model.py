@@ -254,7 +254,7 @@ class MoE:
             shared = self.down(self._activation(self.up(x)))
         else:
             shared = F.linear(self._activation(F.linear(x, self.up)), self.down)
-        if (self.prefill_io and 512 <= n <= 4096 and routed.size(1) == 2048
+        if (self.prefill_io and (512 <= n <= 4096 or 1 <= n <= 8) and routed.size(1) == 2048
                 and routed.is_contiguous() and shared.is_contiguous() and routed.dtype == torch.bfloat16):
             from prefill_io import add_shared
             out = add_shared(routed, shared, shared_gate.sigmoid())

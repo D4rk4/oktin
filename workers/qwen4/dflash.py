@@ -66,6 +66,10 @@ class DraftLayer:
         self.up = torch.cat([read(mlp + name + "_proj.weight", m, h) for name in ("gate", "up")])
         self.down = read(mlp + "down_proj.weight", h, m)
         self.fp8 = fp8
+        self.fused = (fp8 and enabled("OKTIN_Q4_DRAFT_FUSED")
+                      and h == 2048 and m % 256 == 0
+                      and self.input_norm.is_contiguous() and self.post_norm.is_contiguous()
+                      and self.attn_conv.base.is_contiguous() and self.mlp_conv.base.is_contiguous())
         self.ring = (fp8 and enabled("OKTIN_Q4_DRAFT_RING")
                      and (self.nq, self.nk, d) == (16, 2, 128))
         if fp8:
@@ -79,10 +83,17 @@ class DraftLayer:
         # The next proposal replaces speculative slots with accepted target features.
         kv = F.linear(torch.cat((context, x)), self.kv).view(-1, 2, self.nk, self.d)
         k, v = kv.unbind(1)
-        self.keys.index_copy_(0, rows, rotary(norm(k, self.k_norm, self.eps), angles))
-        self.values.index_copy_(0, rows, v)
         q = self.linear(x, self.q).view(-1, self.nq, self.d)
-        q = rotary(norm(q, self.q_norm, self.eps), (angles[0][-len(x):], angles[1][-len(x):]))
+        tail = angles[0][-len(x):], angles[1][-len(x):]
+        if self.ring and 9 <= len(k) <= 16 and q.shape == (8, 16, 128):
+            from draft_ring import rotate
+            k = rotate(k, self.k_norm, angles, self.eps)
+            q = rotate(q, self.q_norm, tail, self.eps)
+        else:
+            k = rotary(norm(k, self.k_norm, self.eps), angles)
+            q = rotary(norm(q, self.q_norm, self.eps), tail)
+        self.keys.index_copy_(0, rows, k)
+        self.values.index_copy_(0, rows, v)
         if self.fp8:
             if (self.ring and isinstance(view, torch.Tensor) and q.shape == (8, 16, 128)
                     and q.is_contiguous() and view.is_contiguous() and mask.is_contiguous()
@@ -97,6 +108,9 @@ class DraftLayer:
         return F.linear(y[0].transpose(0, 1).reshape(len(x), -1), self.o)
 
     def __call__(self, x, context, rows, view, angles, mask):
+        if self.fused and x.shape == (8, 2048) and x.is_contiguous():
+            from draft_fused import layer
+            return layer(self, x, context, rows, view, angles, mask)
         u = norm(x, self.input_norm, self.eps)
         before, after = self.attn_conv.kernels(u)
         y = self.attention(DynamicConv.apply(u, before), context, rows, view, angles, mask)
@@ -223,6 +237,10 @@ class DFlash:
         succ = self.succ.index_select(0, ids.flatten()).view(self.width, self.k, -1)
         features = pred.float() * F.linear(h, self.proj).float()[:, None]
         scores = torch.bmm(features, succ.float().transpose(1, 2)) + unary.float()[:, None]
+        if (enabled("OKTIN_Q4_DRAFT_FUSED") and scores.is_cuda and scores.shape == (7, 16, 16)
+                and scores.is_contiguous() and ids.is_contiguous()):
+            from draft_fused import walk
+            return walk(scores, ids)
         index = anchor.new_zeros(1)
         path = []
         for best in scores.argmax(-1).unbind():
