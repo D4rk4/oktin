@@ -172,6 +172,7 @@ def native(lib):
     if api.prefill_io and not (api.bulk and api.fp32_gates):
         raise ValueError("OKTIN_Q4_PREFILL_IO requires Thor bulk and FP32 gates")
     api.fast_index = enabled("OKTIN_Q4_FAST_INDEX") and api.bulk
+    api.pack_qsa = enabled("OKTIN_Q4_PACK_QSA")
     # Grouped attention needs only Triton and BF16 KV. Leave the native
     # prefill and top-k paths under their independent capability checks.
     api.grouped_qsa = capability == (12, 1) and large_chunks and not enabled("OKTIN_Q4_FP8_KV")

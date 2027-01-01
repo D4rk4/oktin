@@ -497,6 +497,16 @@ class Attention:
             return prepare(x, gain, angles, self.c.rms_norm_eps)
         return rotary(self._head_norm(x, gain), angles)
 
+    def _can_pack_qsa(self, q, rows):
+        n, width = rows.shape
+        # Per-token verification must retain its original matmul strides.
+        return (getattr(self.api, "pack_qsa", False) and q.is_cuda
+                and n > (8 if self.api.thor else 1) and self.k > 1 and n * self.k <= 65535
+                and self.d == 256 and 0 < width <= 65536
+                and rows.dtype == torch.long and rows.is_contiguous()
+                and self.keys.is_contiguous() and self.values.is_contiguous()
+                and q.dtype == self.keys.dtype == self.values.dtype == torch.bfloat16)
+
     def _sparse(self, q, rows, valid):
         if self.keys.dtype == torch.float8_e4m3fn:
             raise ValueError("E4M3 KV cannot use the BF16 sparse fallback")
@@ -537,11 +547,21 @@ class Attention:
             heads = self.positions.ids[:self.k, None]
             indices = (rows[:, None] * self.k + heads).flatten()
 
-        def gather(cache, packed):
+        # With multiple rows and KV heads, matmul folds the first two axes
+        # by copying the transposed views. Materialize those exact layouts
+        # directly. Making K contiguous *before* its transpose changes QK.
+        pack = not direct and self._can_pack_qsa(q, rows)
+
+        def gather(cache, packed, *, key=False):
+            if pack:
+                from fast_qsa import pack_cache
+                return pack_cache(cache, rows, key=key)
             if packed:
                 data = cache.view(-1, self.d).index_select(0, indices)
-                return data.view(n, self.k, width, self.d)
-            return cache.index_select(0, rows.flatten()).view(n, width, self.k, self.d).transpose(1, 2)
+                data = data.view(n, self.k, width, self.d)
+            else:
+                data = cache.index_select(0, rows.flatten()).view(n, width, self.k, self.d).transpose(1, 2)
+            return data.transpose(-1, -2) if key else data
 
         def product(a, b):
             # Keep QK per token during verification. Batching it can change
@@ -551,7 +571,7 @@ class Attention:
             return a @ b
 
         q = q.view(n, self.k, self.h // self.k, self.d)
-        scores = product(q, gather(self.keys, direct).transpose(-1, -2))
+        scores = product(q, gather(self.keys, direct, key=True))
         scores = scores.float().mul_(self.d ** -0.5).masked_fill_(~valid[:, None, None], -torch.inf)
         prob = scores.softmax(-1).to(q.dtype)
         values = gather(self.values, direct or batched_pv)

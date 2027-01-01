@@ -9,6 +9,85 @@ from attention import Attention
 
 
 class QSAGeometry(unittest.TestCase):
+    def test_packed_cache_dispatch(self):
+        a = Attention.__new__(Attention)
+        a.api = SimpleNamespace(thor=False)
+        a.k, a.d = 2, 256
+        q = SimpleNamespace(dtype=torch.bfloat16, is_cuda=True)
+        rows = SimpleNamespace(shape=(2, 2051), dtype=torch.long, is_contiguous=lambda: True)
+        a.keys = SimpleNamespace(dtype=q.dtype, is_contiguous=lambda: True)
+        a.values = SimpleNamespace(dtype=q.dtype, is_contiguous=lambda: True)
+        self.assertFalse(a._can_pack_qsa(q, rows))
+        a.api.pack_qsa = True
+        self.assertTrue(a._can_pack_qsa(q, rows))
+        for obj, field, value in ((q, "is_cuda", False), (q, "dtype", torch.float32),
+                                  (a, "k", 1), (a, "d", 128), (rows, "dtype", torch.int32),
+                                  (rows, "shape", (1, 2051)), (rows, "shape", (32768, 2051)),
+                                  (rows, "shape", (2, 0)), (rows, "shape", (2, 65537)),
+                                  (a.keys, "dtype", torch.float32), (a.values, "dtype", torch.float32)):
+            with self.subTest(field=field, value=value), patch.object(obj, field, value):
+                self.assertFalse(a._can_pack_qsa(q, rows))
+        for tensor in (rows, a.keys, a.values):
+            with patch.object(tensor, "is_contiguous", return_value=False):
+                self.assertFalse(a._can_pack_qsa(q, rows))
+        rows.shape = (2, 1)
+        self.assertTrue(a._can_pack_qsa(q, rows))
+        a.k = 3
+        rows.shape = (21845, 65536)
+        self.assertTrue(a._can_pack_qsa(q, rows))
+        a.api.thor = True
+        for n in (2, 8, 9):
+            rows.shape = (n, 2051)
+            self.assertEqual(a._can_pack_qsa(q, rows), n > 8)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_packed_cache_matches_sparse_fallback(self):
+        try:
+            import triton
+        except ImportError:
+            self.skipTest("Triton required")
+        import fast_qsa
+
+        rng = torch.Generator(device="cuda").manual_seed(715)
+        layer = Attention.__new__(Attention)
+        layer.api = SimpleNamespace(thor=False, pack_qsa=False)
+        layer.k, layer.d = 2, 256
+
+        def data(*shape):
+            return torch.randn(*shape, device="cuda", dtype=torch.bfloat16, generator=rng)
+
+        layer.keys, layer.values = data(4096, 2, 256), data(4096, 2, 256)
+        for h in (16, 24):
+            layer.h = h
+            for n in (1, 2, 32, 103):
+                with self.subTest(heads=h, rows=n):
+                    q = data(n, h, layer.d)
+                    ids = torch.randint(0, 4096, (n, 2051), device=q.device, generator=rng)
+                    valid = ids < 4000
+                    ids.masked_fill_(~valid, 0)
+                    ref = layer._sparse(q, ids, valid)
+                    with (patch.object(layer.api, "pack_qsa", True),
+                          patch.object(fast_qsa, "pack_cache", wraps=fast_qsa.pack_cache) as pack):
+                        out = layer._sparse(q, ids, valid)
+                        self.assertEqual(pack.call_count, 0 if n == 1 else 2)
+                    self.assertTrue(torch.equal(out, ref))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_pack_cache_layout(self):
+        try:
+            import triton
+        except ImportError:
+            self.skipTest("Triton required")
+        from fast_qsa import pack_cache
+
+        rows = torch.tensor([[2, 0, 3, 0, 2], [1, 3, 2, 1, 0]], device="cuda")
+        cache = torch.arange(4 * 3 * 256, device="cuda").view(4, 3, 256).bfloat16()
+        ref = cache[rows].transpose(1, 2)
+        for key in (False, True):
+            out = pack_cache(cache, rows, key=key)
+            self.assertTrue(out.is_contiguous())
+            self.assertTrue(torch.equal(out, ref.transpose(-1, -2) if key else ref))
+
     def check_output_gate(self, device, heads, dim):
         a = Attention.__new__(Attention)
         a.h, a.d, a.k = heads, dim, 1

@@ -133,6 +133,39 @@ Each SafeTensors snapshot was 2,833,779,520 bytes. The old process exited before
 
 See [measurements and execution flags](ssd_128k.json) and [SSD configuration and methodology](SSD_PREFIX.md). The measured source revision is [19b7c68](https://github.com/D4rk4/oktin/commit/19b7c68f8ace4f831709748207eaa24dc667a646). The cache format is specific to this experimental worker.
 
+## BF16 sparse gather at 128K
+
+The worker gathers selected keys directly into the transposed layout used by QK and values into the layout used by PV. Set `OKTIN_Q4_PACK_QSA=1` to enable it. The default is off. Both runs use the same top-k, masking, matrix products and softmax. The one-token path keeps its original layout.
+
+These are fresh offline runs of the [same workload and inputs](#cross-platform-quality-and-timing) on `19b7c68` with and without the gather change. Each row uses a fresh process, one client, greedy decoding, 4096-token chunks and in-memory prefix reuse. Thinking, speculative decoding and disk prefix reuse are off. TTFT measures the wait for the first generated token on the uncached 131072-token prompt. Code throughput is the median of the four generation rates after the first token. The short column gives the median on three 384-token responses. Loading and HTTP time are excluded.
+
+| GPU | Model | Engine | Code checks | Search | TTFT (s) | Code (tok/s) | Short (tok/s) | Peak (GiB) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SM110 | 35B-A3B | Oktin | 326/400 | 6/6 | 22.61 | 35.34 | 38.27 | 46.72 |
+| SM110 | 35B-A3B | Oktin + pack | 326/400 | 6/6 | 22.34 | 35.53 | 37.85 | 46.72 |
+| SM110 | 35B-A3B | vLLM platform build | 72/400 | 6/6 | 27.33 | 8.27 | 7.94 | — |
+| SM110 | Flash Next | Oktin | 400/400 | 6/6 | 68.73 | 8.57 | 9.16 | 77.50 |
+| SM110 | Flash Next | Oktin + pack | 400/400 | 6/6 | 71.31 | 8.51 | 9.19 | 77.50 |
+| SM110 | Flash Next | vLLM platform build | 395/400 | 6/6 | 59.69 | 7.40 | 7.52 | — |
+| SM121 | 35B-A3B | Oktin | 210/400 | 6/6 | 194.57 | 28.31 | 31.81 | 61.40 |
+| SM121 | 35B-A3B | Oktin + pack | 210/400 | 6/6 | 115.51 | 28.45 | 31.79 | 53.38 |
+| SM121 | 35B-A3B | vLLM upstream model | 211/400 | 6/6 | 24.72 | 36.55 | 35.40 | — |
+| SM121 | Flash Next | Oktin | 400/400 | 6/6 | 258.07 | 14.31 | 15.89 | 93.82 |
+| SM121 | Flash Next | Oktin + pack | 400/400 | 6/6 | 176.13 | 14.44 | 16.00 | 85.81 |
+| SM121 | Flash Next | vLLM upstream model | 362/400 | 6/6 | 45.72 | 20.03 | 20.60 | — |
+
+Across the four paired Oktin runs, all 56 generated token sequences and prefix hit lengths matched. All 1600 individual code checks kept the same pass or fail outcome. Peak memory is the maximum allocated by the PyTorch CUDA allocator after worker warmup, including resident weights. The vLLM rows use the same 14 input sequences per checkpoint. The SM110 build carries local patches. Its 35B score varied from 141 in the earlier run to 72 here. This time `paint` reached the 1536-token limit. All 36 SM121 Qwen4Exp model files matched the upstream version in [runtime and inputs](#runtime-and-inputs).
+
+On SM121 the packed path ran on all full sparse blocks. TTFT fell 40.6% for 35B and 31.8% for Flash Next. Peak allocation fell by 8204 MiB on each model. Median generation rates changed by less than 1% on this GPU. Both models still have higher TTFT and lower code generation throughput than vLLM on this GPU.
+
+The one-point 35B score gap on SM121 hides different failures. Both engines passed 7 paint and 79 dependency checks. Oktin passed 100 log and 24 rate-limit checks. vLLM passed 25 log and 100 rate-limit checks. On Flash Next, all 5 misses on SM110 and 38 misses on SM121 in these vLLM runs came from log parsing.
+
+On SM110 the existing compact kernel handled the full 4096-token blocks. Only tails of 17 to 108 tokens reached the new gather. Single measurements of cold TTFT moved in opposite directions between models. The Flash Next run with packing took 2.57 s longer than the control.
+
+To check the Flash Next timing difference on SM110, we loaded the model once and ran the original and packed sparse methods in the order original, packed, packed, original. Each pass started with an empty in-memory prefix cache. Cold TTFT was 69.71, 66.99, 61.07, 59.38 s in order. The means were 64.54 s for the original method and 64.03 s with packing. The gather counter stayed at zero during all four cold requests. TTFT declined with run order in both modes. These timings do not establish a cold-prefill gain or regression on SM110.
+
+Each pass then generated 128 tokens per programming task. The average of the four-task median decode rates was 8.83 tok/s for the original method and 8.84 tok/s with packing. Token sequences and cached prefix lengths matched across all four passes. These shorter probes check timing only. Quality scores in the table come from the full runs.
+
 ## Cross-platform quality and timing
 
 Each row uses one unbatched worker, one GPU, greedy decoding, no draft, no thinking, a 133120-ID context limit, 4096-ID chunks and prefix reuse within a single client. The inputs come from [bench_long.py](bench_long.py). Each engine received identical prompt IDs within a checkpoint. Six retrieval answers are graded. The question beyond the document cutoff does not count.

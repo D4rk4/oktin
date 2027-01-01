@@ -1,4 +1,4 @@
-"""Opt-in Qwen4 sparse attention, with compact group IDs throughout.
+"""Opt-in Qwen4 sparse attention and cache gathers.
 
 Online softmax and tiled attention follow Tri Dao, Daniel Y. Fu, Stefano
 Ermon, Atri Rudra and Christopher Ré, https://arxiv.org/abs/2205.14135.
@@ -8,6 +8,41 @@ The short path follows vLLM's Qwen4Exp split-K and BF16 gate boundary
 import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _pack_cache(Cache, Rows, Out, Context, KV: tl.constexpr, WIDTH: tl.constexpr,
+                KEY: tl.constexpr):
+    # Each program copies 16 selected rows of one KV head.
+    batch = tl.program_id(1)
+    col = tl.arange(0, 256)
+    row = tl.program_id(0) * 16 + tl.arange(0, 16)
+    keep = row < WIDTH
+    ids = tl.load(Rows + (batch // KV).to(tl.int64) * WIDTH + row, keep, 0)
+    src = (ids * KV + batch % KV) * 256
+    valid = keep & (ids >= 0) & (ids < Context)
+    vals = tl.load(Cache + src[:, None] + col[None, :], valid[:, None], 0.)
+    # Full chunks can address more than 2**31 BF16 elements.
+    dest = Out + batch.to(tl.int64) * (256 * WIDTH)
+    if KEY:
+        tl.store(dest + col[:, None] * WIDTH + row[None, :], tl.trans(vals), keep[None, :])
+    else:
+        tl.store(dest + row[:, None] * 256 + col[None, :], vals, keep[:, None])
+
+
+def pack_cache(cache, rows, *, key):
+    """Gather directly into the contiguous batch layout used by PyTorch matmul."""
+    n, width = rows.shape
+    context, kv, dim = cache.shape
+    if (not cache.is_cuda or cache.device != rows.device or cache.dtype != torch.bfloat16
+            or rows.dtype != torch.long or not cache.is_contiguous() or not rows.is_contiguous()
+            or dim != 256 or not 0 < n * kv <= 65535 or not 0 < width <= 65536):
+        raise ValueError("invalid packed QSA cache layout")
+    shape = (dim, width) if key else (width, dim)
+    out = cache.new_empty((n, kv, *shape))
+    _pack_cache[(triton.cdiv(width, 16), n * kv)](
+        cache, rows, out, context, kv, width, key, num_warps=4)
+    return out
 
 
 @triton.jit
