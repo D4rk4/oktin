@@ -1,6 +1,32 @@
 # Qwen4 MoE at 128K
 
+## Weight digest reuse
+
+The follow-up to the [128K restart test](#ssd-restart-at-128k) measured the
+weight-file portion of startup separately. Each row uses the same 11
+SafeTensors files from RadixArk/Qwen4-35B-A3B-NVFP4 (`7d83fac3`, 46,877,915,780
+bytes total). Every run started a fresh CPU-only container on the target
+machine with a read-only model mount, a 3-CPU quota and 768 MiB of memory.
+The serial and parallel passes each read all 11 files once. Each of the next
+three processes reused all 11 digests and read zero weight bytes.
+
+| Device | Sequential SHA-256 | First manifest build | Reuse, three runs (ms) | Median reuse |
+| --- | ---: | ---: | --- | ---: |
+| Jetson AGX Thor | 45.091 s | 19.660 s | 0.595 / 0.536 / 0.570 | 0.570 ms |
+| DGX Spark GB10 | 54.058 s | 22.567 s | 0.265 / 0.233 / 0.241 | 0.241 ms |
+
+The timer includes digest lookup or computation and combining the file
+names and digests in sorted order. The combined SHA-256 matched across
+all ten runs. The serial pass preceded the parallel pass without forcing
+page eviction. Filesystem cache state and concurrent workloads may affect
+both full-read timings. Excluded costs include process launch, model
+loading, non-weight files, CUDA setup and KV restore. These measurements
+do not establish a new HTTP TTFT or total startup time.
+
 ## SSD restart at 128K
+
+The measurements below predate weight digest reuse and include a full
+sequential fingerprint pass during each worker startup.
 
 One fixed [orbit HTTP request](bench_ssd.py), 131072 input tokens and 128 generated tokens, Qwen4-35B-A3B-NVFP4, greedy decoding, thinking off, no speculative draft, one client. Each restart recreated both the worker and Edge. The client timed the POST through the first nonempty SSE content after the new endpoint was ready. The initial request had no prefix hit. Each repeat restored all 131072 tokens.
 

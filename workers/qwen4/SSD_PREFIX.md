@@ -24,10 +24,36 @@ Treat the files as sensitive. They are **not encrypted**. Use owner-only storage
 ## What is reused
 
 - After successful generation the worker publishes the final prompt endpoint. It saves the evaluated K/V rows of every full-attention layer, Gated DeltaNet state and convolution history, PLE histories, final logits or prediction, and any retained draft features. Indexed attention also needs the completed QSA groups and the raw partial group. Restoring regenerates the transposed index without replacing the buffers referenced by CUDA graphs.
-- Matching covers the exact token prefix, tenant, deployment, execution flags, chunk size, index and draft settings. At startup the worker hashes the model and applicable draft files, local Python sources and native library, and includes the GPU and runtime versions in its fingerprint. Reading the weights adds measurable startup cost. Change the scope after any external numerical change the worker cannot detect.
+- Matching covers the exact token prefix, tenant, deployment, execution flags, chunk size, index and draft settings. The fingerprint includes the SHA-256 digests of the target and draft files, local Python sources and native library, plus GPU and runtime versions. See [weight verification](#weight-verification) below. Change the scope after any external numerical change the worker cannot detect.
 - An exact repeat can reuse the final prediction. A longer request can reuse a saved endpoint only when it ends at an original prefill chunk boundary. Editing the end of a saved prompt is a miss unless another compatible endpoint exists. The last in-memory checkpoints remain available while the worker lives.
 - Reads verify the SHA-256 digest and tensor layout before publishing restored state. A missing or corrupt entry is a miss. A write failure does not invalidate generation. There is no pickle deserialization. Writes are synchronous after token generation. Streaming clients receive the first content before the save. The first request's final usage and non-streaming response include that cost.
 - This is a whole endpoint snapshot. A growing conversation can write another full copy. The feature saves repeated prefill work and does not increase the active context window.
+
+## Weight verification
+
+The first startup hashes each SafeTensors shard in full, with at most three
+parallel readers. The worker stores a small checksummed `weights-*.json`
+manifest per deployment scope inside the private SSD directory. Subsequent
+processes reuse a digest when the path, device, inode, size, nanosecond mtime
+and ctime, and Linux boot ID (when available) match. A changed shard is read
+again. New digests are validated against the opened file and the paths are
+checked again before publication. Keep the model immutable during loading
+and serving. Configuration, tokenizer, runtime sources and the native library
+are still hashed on each launch. Every KV restore still checks the snapshot
+bytes. Updating worker sources invalidates old KV snapshots as before.
+
+This fast path assumes a trusted local filesystem with reliable change
+metadata. It cannot detect silent content changes that leave all metadata
+unchanged. Set `OKTIN_KV_VERIFY_WEIGHTS=1` to rehash every shard on every
+startup, including when using storage with weak metadata guarantees. The
+override refreshes the manifest and leaves the content fingerprint unchanged.
+Missing or corrupt manifests trigger a full read. Failure to publish the
+manifest leaves the verified digests usable for this process. The manifest
+is capped at 1 MiB per scope outside the KV payload quota.
+
+Look for `ssd_prefix weights reused=11 hashed=0` on an unchanged 11-shard
+model. The existing `ssd_prefix fingerprint` timer covers the whole profile,
+including non-weight files. See [isolated measurements](LONG_CONTEXT.md#weight-digest-reuse).
 
 ## Measuring a restart
 
