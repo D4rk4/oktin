@@ -7,6 +7,20 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+fn ipc_pair() -> (oktin_ipc::IpcStream, oktin_ipc::IpcStream) {
+    #[cfg(unix)]
+    {
+        oktin_ipc::IpcStream::pair().unwrap()
+    }
+    #[cfg(not(unix))]
+    {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+}
+
 fn temp_path(name: &str, ext: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -275,7 +289,7 @@ fn test_abrupt_client_disconnect_keeps_daemon_healthy() {
 #[cfg(unix)]
 #[test]
 fn loader_prefix_reuse_follows_the_ipc_connection() {
-    use oktin_ipc::{IpcStream, extract_json_f64};
+    use oktin_ipc::extract_json_f64;
     use oktin_protocol::{ZdrMode, ZdrPolicy};
     use std::io::{BufRead, BufReader, Write};
 
@@ -300,7 +314,7 @@ fn loader_prefix_reuse_follows_the_ipc_connection() {
     ));
     let state = Arc::new(state);
     for _ in 0..2 {
-        let (client, server) = IpcStream::pair().unwrap();
+        let (client, server) = ipc_pair();
         client
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -324,7 +338,7 @@ fn loader_prefix_reuse_follows_the_ipc_connection() {
         drop(reader);
         handler.join().unwrap();
     }
-    let (client, server) = IpcStream::pair().unwrap();
+    let (client, server) = ipc_pair();
     let shared = Arc::clone(&state);
     let handler = thread::spawn(move || oktin_daemon::handle_connection(server, shared));
     let mut reader = BufReader::new(client);
@@ -366,7 +380,7 @@ fn loader_prefix_reuse_follows_the_ipc_connection() {
 
 #[test]
 fn memory_stats_remains_responsive_while_the_inference_engine_is_locked() {
-    use oktin_ipc::{IpcStream, extract_json_bool};
+    use oktin_ipc::extract_json_bool;
     use std::io::{BufRead, BufReader, Write};
 
     let state = Arc::new(DaemonState::new(
@@ -375,7 +389,7 @@ fn memory_stats_remains_responsive_while_the_inference_engine_is_locked() {
         "test".into(),
     ));
     let guard = state.cpu_q4_engine.lock().unwrap();
-    let (client, server) = IpcStream::pair().unwrap();
+    let (client, server) = ipc_pair();
     client
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -405,7 +419,7 @@ fn memory_stats_remains_responsive_while_the_inference_engine_is_locked() {
 
 #[test]
 fn cpu_speculation_updates_aggregate_acceptance_counters() {
-    use oktin_ipc::{IpcStream, extract_json_f64};
+    use oktin_ipc::extract_json_f64;
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::Ordering;
 
@@ -420,7 +434,7 @@ fn cpu_speculation_updates_aggregate_acceptance_counters() {
     ));
     *state.cpu_q4_engine.lock().unwrap() = Some(engine);
     state.speculative_ngram.store(true, Ordering::SeqCst);
-    let (client, server) = IpcStream::pair().unwrap();
+    let (client, server) = ipc_pair();
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -496,7 +510,7 @@ fn optional_loop_guard_stops_generic_backend_with_explicit_reason() {
         "tiny".into(),
     ));
     *state.backend_engine.lock().unwrap() = Some(Box::new(Repeater));
-    let (client, server) = oktin_ipc::IpcStream::pair().unwrap();
+    let (client, server) = ipc_pair();
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
