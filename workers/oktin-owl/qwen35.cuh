@@ -78,8 +78,12 @@ __global__ void prepare_gdn(const float *raw, const BF *weight, const float *his
             return row >= 0 ? raw[row*QKV+j] :
                    reset ? 0.f : history[(row+3)*QKV+j];
         };
-        float y = float(w[0])*sample(t-3) + float(w[1])*sample(t-2)
-                + float(w[2])*sample(t-1) + float(w[3])*sample(t);
+        // Match SM86's original rolling convolution. With contraction enabled,
+        // changing the rounded product in the first pair shifts some logits.
+        float y = __fmul_rn(float(w[1]),sample(t-2));
+        y = __fmaf_rn(float(w[0]),sample(t-3),y);
+        y = __fmaf_rn(float(w[2]),sample(t-1),y);
+        y = __fmaf_rn(float(w[3]),sample(t),y);
         value[i] = y * sigmoid(y);
         ss += value[i] * value[i];
     }
