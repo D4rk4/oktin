@@ -1,4 +1,5 @@
 use super::*;
+use oktin_loader::SafeTensorsLoader;
 
 #[test]
 fn test_tensor_math_primitives() {
@@ -53,17 +54,11 @@ fn test_pre_flight_check_and_deterministic_mode() {
     assert_eq!(out1.top_logits, out2.top_logits);
 }
 
-#[test]
-fn test_real_decoder_forward_safetensors_vs_oktin_zero_diff() {
-    use oktin_loader::{
-        MappedModel, SafeTensorsLoader, TensorDtype as LoaderDtype, TensorSpec, build_oktin_file,
-    };
+fn write_test_decoder(hidden: usize, layers: usize, vocab: usize) -> std::path::PathBuf {
+    use oktin_loader::{TensorDtype as LoaderDtype, TensorSpec, build_oktin_file};
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let hidden = 8usize;
-    let layers = 2usize;
-    let vocab = 16usize;
     let inter = 16usize;
 
     let make_weights = |count: usize, seed: f32| -> Vec<u8> {
@@ -151,7 +146,8 @@ fn test_real_decoder_forward_safetensors_vs_oktin_zero_diff() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("oktin_core_real_fwd_{nanos}"));
+    let thread = std::thread::current().id();
+    let dir = std::env::temp_dir().join(format!("oktin_core_real_fwd_{thread:?}_{nanos}"));
     std::fs::create_dir_all(&dir).unwrap();
 
     // 1. Write .oktin file
@@ -201,8 +197,16 @@ fn test_real_decoder_forward_safetensors_vs_oktin_zero_diff() {
     st_file.write_all(header_bytes).unwrap();
     st_file.write_all(&payload).unwrap();
 
-    let mapped_oktin = MappedModel::open(&oktin_path).expect("open oktin");
-    let mapped_st = SafeTensorsLoader::open(&st_path).expect("open safetensors");
+    dir
+}
+
+#[test]
+fn test_real_decoder_forward_safetensors_vs_oktin_zero_diff() {
+    let (hidden, layers, vocab) = (8, 2, 16);
+    let dir = write_test_decoder(hidden, layers, vocab);
+    let mapped_oktin = MappedModel::open(dir.join("model.oktin")).expect("open oktin");
+    let mapped_st =
+        SafeTensorsLoader::open(dir.join("model.safetensors")).expect("open safetensors");
 
     let tokens = vec![1, 4, 7, 2, 9];
 
@@ -338,4 +342,101 @@ fn test_zdr_disables_prefix_cache_reuse() {
     assert_eq!(r1.cached_prefix_tokens, 0);
     assert_eq!(r2.cached_prefix_tokens, 0);
     assert_eq!(r2.new_prefill_tokens, prompt.len());
+}
+
+fn with_stream_engine(test: impl FnOnce(&mut TransformerEngine, &SafeTensorsLoader)) {
+    let dir = write_test_decoder(8, 2, 16);
+    let loader = SafeTensorsLoader::open(dir.join("model.safetensors")).unwrap();
+    let kv = KvCacheManager::new(4, KvQuantization::F32, 1024 * 1024, 1024 * 1024, None);
+    test(
+        &mut TransformerEngine::new(8, 2, 16, kv, 1024, true),
+        &loader,
+    );
+    drop(loader);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn stream_params<'a>(prompt: &'a [u32], tenant_id: Option<&'a str>) -> GenerateStreamParams<'a> {
+    GenerateStreamParams {
+        tenant_id,
+        model_id: "test-model",
+        prompt_tokens: prompt,
+        max_new_tokens: 3,
+        eos_token_id: None,
+        layer_streaming: false,
+    }
+}
+
+#[test]
+fn loader_stream_replays_the_last_token_after_early_stop() {
+    with_stream_engine(|engine, loader| {
+        let prompt = [1, 4, 7];
+        let mut next = prompt.to_vec();
+        let stats = engine
+            .generate_stream_with_loader(loader, stream_params(&prompt, None), |token| {
+                next.push(token);
+                next.len() < prompt.len() + 2
+            })
+            .unwrap();
+        assert_eq!(stats, (0, 3, 2));
+        next.push(9);
+        let run = |engine: &mut TransformerEngine| {
+            let mut out = Vec::new();
+            let stats = engine
+                .generate_stream_with_loader(loader, stream_params(&next, None), |token| {
+                    out.push(token);
+                    true
+                })
+                .unwrap();
+            (stats, out)
+        };
+        let (warm, resumed) = run(engine);
+        assert_eq!(warm, (4, 2, 3));
+        let (_, warm_cache) = engine.session_kv.take().unwrap();
+        let (cold, reference) = run(engine);
+        assert_eq!(cold, (0, 6, 3));
+        assert_eq!(resumed, reference);
+        let (_, cold_cache) = engine.session_kv.take().unwrap();
+        assert_eq!(warm_cache.layer_kv, cold_cache.layer_kv);
+    });
+}
+
+#[test]
+fn loader_stream_obeys_cache_policy() {
+    with_stream_engine(|engine, loader| {
+        let run = |engine: &mut TransformerEngine| {
+            engine
+                .generate_stream_with_loader(loader, stream_params(&[1, 4, 7], None), |_| true)
+                .unwrap()
+                .0
+        };
+        assert_eq!(run(engine), 0);
+        assert_eq!(run(engine), 2);
+        engine.set_allow_prefix_cache(false);
+        assert_eq!(run(engine), 0);
+        assert!(engine.session_kv.is_none());
+        engine.set_allow_prefix_cache(true);
+        assert_eq!(run(engine), 0);
+        assert_eq!(run(engine), 2);
+        engine.set_allow_prefix_cache(false);
+        engine.set_allow_prefix_cache(true);
+        assert_eq!(run(engine), 0);
+    });
+}
+
+#[test]
+fn loader_stream_limits_reuse_to_the_same_scope() {
+    with_stream_engine(|engine, loader| {
+        let mut run = |tenant| {
+            engine
+                .generate_stream_with_loader(loader, stream_params(&[1, 4, 7], tenant), |_| true)
+                .unwrap()
+                .0
+        };
+        assert_eq!(run(Some("a")), 0);
+        assert_eq!(run(Some("a")), 2);
+        assert_eq!(run(Some("b")), 0);
+        assert_eq!(run(None), 0);
+        assert_eq!(run(None), 2);
+    });
 }

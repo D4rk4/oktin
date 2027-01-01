@@ -679,7 +679,7 @@ pub struct TransformerEngine {
     pub deterministic: bool,
     pub psi_threshold: f64,
     allow_prefix_cache: bool,
-    session_kv: Option<CachedSessionKv>,
+    session_kv: Option<(Option<String>, CachedSessionKv)>,
 }
 
 impl TransformerEngine {
@@ -708,6 +708,9 @@ impl TransformerEngine {
     /// When `false` (ZDR `Strict` / `Ephemeral`), `kv_hit_pct` is guaranteed to be `0.0`.
     pub fn set_allow_prefix_cache(&mut self, allow: bool) {
         self.allow_prefix_cache = allow;
+        if !allow {
+            self.clear_session_kv();
+        }
     }
 
     /// Returns whether cross-request shared KV prefix caching is enabled.
@@ -1454,7 +1457,7 @@ impl TransformerEngine {
         F: FnMut(u32) -> bool,
     {
         let GenerateStreamParams {
-            tenant_id: _tenant_id,
+            tenant_id,
             model_id,
             prompt_tokens,
             max_new_tokens,
@@ -1468,34 +1471,25 @@ impl TransformerEngine {
 
         let layers = (loader.metadata().layer_count as usize).max(1);
 
-        // Find longest common prefix with existing session KV cache if same model
-        let mut common_len = 0usize;
-        let mut layer_kv: Vec<LayerKvPair> = if let Some(mut existing) = self.session_kv.take() {
-            if existing.model_id == model_id {
-                let match_len = existing
-                    .tokens
-                    .iter()
-                    .zip(prompt_tokens.iter())
-                    .take_while(|&(&a, &b)| a == b)
-                    .count();
-                // Ensure common_len strictly less than prompt_tokens.len() so we still emit next token
-                let max_reuse = prompt_tokens.len().saturating_sub(1);
-                common_len = match_len.min(max_reuse);
-                if common_len > 0 && existing.layer_kv.len() == layers {
-                    for (k_c, v_c) in &mut existing.layer_kv {
-                        k_c.truncate(common_len);
-                        v_c.truncate(common_len);
-                    }
-                    existing.layer_kv
-                } else {
-                    common_len = 0;
-                    (0..layers).map(|_| (Vec::new(), Vec::new())).collect()
-                }
-            } else {
-                (0..layers).map(|_| (Vec::new(), Vec::new())).collect()
+        let cached = self.session_kv.take().filter(|(tenant, kv)| {
+            tenant.as_deref() == tenant_id && kv.model_id == model_id && kv.layer_kv.len() == layers
+        });
+        let (common_len, mut layer_kv) = if let Some((_, mut kv)) = cached {
+            // Always evaluate the final prompt token to obtain fresh logits.
+            let common = kv
+                .tokens
+                .iter()
+                .zip(prompt_tokens)
+                .take(prompt_tokens.len() - 1)
+                .take_while(|(a, b)| a == b)
+                .count();
+            for (keys, values) in &mut kv.layer_kv {
+                keys.truncate(common);
+                values.truncate(common);
             }
+            (common, kv.layer_kv)
         } else {
-            (0..layers).map(|_| (Vec::new(), Vec::new())).collect()
+            (0, (0..layers).map(|_| (Vec::new(), Vec::new())).collect())
         };
 
         let new_prefill_len = prompt_tokens.len().saturating_sub(common_len);
@@ -1510,31 +1504,39 @@ impl TransformerEngine {
             layer_streaming,
         )?;
 
-        let mut full_history: Vec<u32> = prompt_tokens.to_vec();
+        let mut history = self.allow_prefix_cache.then(|| prompt_tokens.to_vec());
 
         for cur_pos in (prompt_tokens.len()..).take(max_new_tokens) {
             if eos_token_id == Some(next_tok) {
                 break;
             }
             generated += 1;
-            full_history.push(next_tok);
-            if !on_token(next_tok) {
+            let emitted = next_tok;
+            if !on_token(emitted) {
                 break;
             }
             next_tok = self.forward_step_with_cache(
                 loader,
-                &[next_tok],
+                &[emitted],
                 cur_pos,
                 &mut layer_kv,
                 layer_streaming,
             )?;
+            // Only completed forward steps have a KV row in every layer.
+            if let Some(tokens) = &mut history {
+                tokens.push(emitted);
+            }
         }
 
-        // Save active session KV cache for next conversation turn
-        self.session_kv = Some(CachedSessionKv {
-            model_id: model_id.to_string(),
-            tokens: full_history,
-            layer_kv,
+        self.session_kv = history.map(|tokens| {
+            (
+                tenant_id.map(str::to_owned),
+                CachedSessionKv {
+                    model_id: model_id.to_owned(),
+                    tokens,
+                    layer_kv,
+                },
+            )
         });
 
         Ok((common_len, new_prefill_len, generated))

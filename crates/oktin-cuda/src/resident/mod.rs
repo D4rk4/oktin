@@ -72,8 +72,8 @@ use ffi::*;
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
 
-/// Maximum Split-K partitions per query head for FlashDecoding.
-pub const SPLITK_MAX: usize = 16;
+/// Maximum Split-K partitions per query/KV head for FlashDecoding.
+pub const SPLITK_MAX: usize = 64;
 /// Minimum sequence length at which the long-context Split-K CUDA graph bucket activates.
 pub const SPLITK_MIN_SEQ: usize = 512;
 
@@ -89,11 +89,33 @@ pub fn choose_split_k_min_seq(sm_count: usize, num_heads: usize) -> usize {
 }
 
 /// Pure Split-K partition selector: targets ~4 blocks per SM when `num_heads < 4 * sm_count`
-/// so long-context decode saturates both mid-range (T4 40 SMs) and datacenter (L4 58 SMs) GPUs.
+/// so long-context decode saturates mid-range (T4 40 SMs) and datacenter (L4 58 SMs / A100 108 SMs) GPUs.
 /// Returns `1` (disabled) for unsupported `head_dim` or short `max_seq`.
 pub fn choose_split_k_raw(
     sm_count: usize,
     num_heads: usize,
+    head_dim: usize,
+    max_seq: usize,
+    kv_quant_supported: bool,
+) -> usize {
+    choose_split_k_raw_gqa(
+        sm_count,
+        num_heads,
+        num_heads,
+        head_dim,
+        max_seq,
+        kv_quant_supported,
+    )
+}
+
+/// GQA-aware Split-K partition selector matching `oktin_gqa_attention_kv_*_splitk_g`:
+/// when `gqa_ratio = num_heads / num_kv_heads` is in `2..=8`, the kernel launches
+/// `(num_kv_heads, split_k)` CTAs, so scaling against `num_kv_heads` avoids under-filling
+/// SMs at 4K–14K+ context (e.g. A100 14B and L4 8B both have `num_kv_heads == 8`).
+pub fn choose_split_k_raw_gqa(
+    sm_count: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
     head_dim: usize,
     max_seq: usize,
     kv_quant_supported: bool,
@@ -103,15 +125,22 @@ pub fn choose_split_k_raw(
         || head_dim != 128
         || max_seq < effective_min_seq
         || num_heads == 0
+        || num_kv_heads == 0
         || sm_count == 0
     {
         return 1;
     }
+    let gqa_ratio = num_heads / num_kv_heads;
+    let base_heads = if (2..=8).contains(&gqa_ratio) && num_heads.is_multiple_of(num_kv_heads) {
+        num_kv_heads
+    } else {
+        num_heads
+    };
     let target_blocks = sm_count.saturating_mul(4);
-    if num_heads >= target_blocks {
+    if base_heads >= target_blocks {
         return 1;
     }
-    let raw = target_blocks.div_ceil(num_heads);
+    let raw = target_blocks.div_ceil(base_heads);
     raw.next_power_of_two().clamp(2, SPLITK_MAX)
 }
 
@@ -127,9 +156,10 @@ pub fn choose_split_k(cfg: &ResidentConfig, kv_quant: oktin_protocol::KvMode) ->
     if sm <= 0 {
         return 1;
     }
-    choose_split_k_raw(
+    choose_split_k_raw_gqa(
         sm as usize,
         cfg.num_heads,
+        cfg.num_kv_heads,
         cfg.head_dim,
         cfg.max_seq,
         kv_mode_supports_splitk(kv_quant),
@@ -2937,8 +2967,8 @@ mod pr_c_tests {
             assert_eq!(h_ref1, h_sk1, "split_k=1 must delegate with exact parity");
         }
 
-        // 4. Invalid bounds (split_k=0/17, head_dim!=128, null d_k_scales/d_v_scales).
-        for &bad_sk in &[0i32, 17] {
+        // 4. Invalid bounds (split_k=0/SPLITK_MAX+1, head_dim!=128, null d_k_scales/d_v_scales).
+        for &bad_sk in &[0i32, (SPLITK_MAX + 1) as i32] {
             assert_ne!(
                 unsafe {
                     oktin_gqa_attention_kv_k8v4_splitk_g(
@@ -3549,6 +3579,19 @@ mod splitk_policy_tests {
         assert_eq!(choose_split_k_raw(40, 40, 128, 512, true), 4);
         assert_eq!(choose_split_k_raw(108, 0, 128, 4096, true), 1);
         assert_eq!(choose_split_k_raw(0, 40, 128, 4096, true), 1);
+    }
+
+    #[test]
+    fn test_choose_split_k_raw_gqa_policy() {
+        // A100 (108 SMs), Qwen3-14B (40 heads, 8 kv_heads): ceil(432/8)=54 -> next_pow2=64
+        assert_eq!(choose_split_k_raw_gqa(108, 40, 8, 128, 20480, true), 64);
+        // L4 (58 SMs), Qwen3-8B (32 heads, 8 kv_heads): ceil(232/8)=29 -> next_pow2=32
+        assert_eq!(choose_split_k_raw_gqa(58, 32, 8, 128, 20480, true), 32);
+        // T4 (40 SMs), Qwen3-4B (32 heads, 8 kv_heads): ceil(160/8)=20 -> next_pow2=32
+        assert_eq!(choose_split_k_raw_gqa(40, 32, 8, 128, 20480, true), 32);
+        // Non-GQA / high-GQA falls back to num_heads
+        assert_eq!(choose_split_k_raw_gqa(108, 40, 40, 128, 20480, true), 16);
+        assert_eq!(choose_split_k_raw_gqa(108, 40, 0, 128, 20480, true), 1);
     }
 
     #[cfg(feature = "cuda")]

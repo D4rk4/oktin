@@ -4,6 +4,27 @@ All notable changes to Oktin are documented here, separated into **Added** (new 
 
 ## [Unreleased]
 
+## [0.1.4.5] - 2027-01-01
+
+### Added
+
+- **P1–P4 CPU, CUDA & Serving performance roadmap (#133, thanks `@AnandaAp`):** Zero-allocation direct row-major `HostWeight::matmul` (eliminating per-layer transpose/scratch), removed counterproductive `_MM_HINT_NTA` eviction in AVX2 `4x2_tiled`, ARM64 `4x4 sdot` Q4_G64 prefill, tiled SIMD softmax, GQA warp-level KV sharing with single-buffer overlap in `hmma_fa2_hd128` (`sm_80+`), single-kernel Marlin-style W4A16 BF16 Tensor Core prefill GEMM (`kernel_mini_blas_q4_w4a16_mma_prefill`), W4A16 speculative verification, zero-recapture CUDA Graph buckets, and ZDR-scoped prefix tiers.
+- **BF16 short-prefill WMMA & GQA Split-K up to 64 (`3679dbe`):** Routed `BF16` `M >= 16` directly to `mini_blas::bf16_gemm_device` (Tensor Core WMMA) instead of falling back to GEMV at `M <= 64`, raised `OKTIN_SPLITK_MAX` / `SPLITK_MAX` to `64`, and added `choose_split_k_raw_gqa()` scaling against `num_kv_heads` so A100/L4/T4 saturate SMs at long context.
+- **Native Qwen3-VL prefill, fused D64/D72 attention & Owl runner (#137, thanks `@D4rk4`):** Opt-in dense Qwen3-VL CUDA runner (`sidecars/oktin-owl`), fused D64/D72 vision attention, BF16 shared-memory pipelining, GPU Catmull-Rom resize, fused Q4 FFN SwiGLU+Q8 epilogue, bounded 4-slot visual prefix cache, and `SafeTensorsLoader::open_qwen3_vl()`.
+- **Standalone workers & private `oktin-edge` IPC gateway (#138, #139, #140, #141, #142, thanks `@D4rk4`):** Added `workers/owl-point` (pure-Rust screenshot grounding) and `workers/oktin-bge` (native CUDA XLM-R BGE-M3 embeddings & reranker), routed `/v1/point` and full multimodal payloads through `oktin-edge` over private `0600` Unix sockets, and added slash-qualified model IDs and explicit one-hop `--model-alias` support.
+- **Global speculative decoding controls (#144, thanks `@D4rk4`):** Added `--speculative` / `OKTIN_SPECULATIVE` startup controls across `oktin` and `oktin-edge` (`off`, `ngram`, `draft`, plus `mtp`/`dflash2` worker forwarding).
+- **Qwen3.5 CPU GDN parity & `attn_output_gate` (#146, thanks `@tuwchia`):** Added independent `f64` oracle parity coverage for CPU GDN (single-step + 512-step recurrence) and implemented fused per-head `[Q | gate]` `q_proj` splitting with `sigmoid(gate)` before `o_proj`.
+- **Official Windows CUDA 12.9 Pascal (`sm_61`) release asset (requested in #148 by `@garenk9940`):** Added decoupled `build-windows-cuda-sm61` job in `release-assets.yml` publishing `oktin-windows-x86_64-cuda12.9-sm61.zip` alongside `SHA256SUMS.txt` provenance attestation.
+
+### Fixed
+
+- **Loader inspect & Unigram tokenizer safety (#134, #135, thanks `@D4rk4`):** `inspect_model_headers` now rejects unsupported `model_type` values even when language-model projections are present, and `BpeTokenizer::from_json_str` rejects array (Unigram) vocabularies while daemon/SDK propagate existing `tokenizer.json` load errors.
+- **Resident weight page-cache release on Linux (#143, thanks `@D4rk4`):** Moved interior-page `MADV_DONTNEED` + `POSIX_FADV_DONTNEED` release into shared `WeightMap` for `.oktin`, SafeTensors, and Q4 cache loaders (preserving pages for streaming/sampling reads; opt-out via `OKTIN_RELEASE_WEIGHTS=0`).
+- **Streamed KV prefix reuse after early stops (#147, thanks `@D4rk4`):** Retained only tokens with completed forward passes in every layer, cleared retained state when prefix reuse is disabled, and scoped reuse to `(tenant_id, model_id, layers)` using the active IPC connection ID.
+- **Git Bash pipe hang & `doctor` thread label (`5957de5`, #39, #95):** Redirected `oktin bench` output via temp file in `scripts/verify_hardware.sh` to avoid Git Bash stdout pipe hangs, and clarified `policy budget` vs `cpu pool` in `oktin doctor`.
+- *Binary sizes:* **`1,925,056 B` (`1.836 MiB`)** CUDA+NVRTC (stripped, `sm_86`) — remains under `2.00 MiB`.
+- *SemVer note:* `Cargo.toml` crate version remains `0.1.4` because Cargo/SemVer requires three-component versions (`MAJOR.MINOR.PATCH`); `v0.1.4.5` is the patch release tag.
+
 ## [0.1.4.4] - 2026-12-31
 
 ### Added

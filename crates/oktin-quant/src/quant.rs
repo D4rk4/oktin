@@ -515,6 +515,26 @@ impl Q4Matrix {
         let lane = r & 3;
         let tile_p = tile * (4 * ppr);
         let tile_s = tile * (4 * gpr);
+        #[cfg(target_arch = "aarch64")]
+        if x.len() >= gpr * Q4_GROUP_SIZE
+            && self.packed.len() >= self.out_dim * ppr
+            && self.scales.len() >= self.out_dim * gpr
+            && std::arch::is_aarch64_feature_detected!("dotprod")
+        {
+            // SAFETY: NEON + dotprod runtime-verified; `r < (self.out_dim & !3)` guarantees
+            // `tile_p + (gpr - 1) * 128 + lane * 32 + 31 < self.packed.len()` and
+            // `tile_s + (gpr - 1) * 4 + lane < self.scales.len()`, and `x.len() >= gpr * Q4_GROUP_SIZE`.
+            return unsafe {
+                dot_q4_g64_row_dotprod_strided(
+                    self.packed.as_ptr().add(tile_p + lane * 32),
+                    128,
+                    self.scales.as_ptr().add(tile_s + lane),
+                    4,
+                    gpr,
+                    x,
+                )
+            };
+        }
         let mut total = 0.0f32;
         for g in 0..gpr {
             let scale = self.scales[tile_s + g * 4 + lane];
@@ -648,13 +668,38 @@ pub fn dot_q4_g64_row(packed_row: &[u8], scales_row: &[f32], x: &[f32]) -> f32 {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
 unsafe fn dot_q4_g64_row_dotprod(packed_row: &[u8], scales_row: &[f32], x: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees `packed_row.len() >= scales_row.len() * 32` and
+    // `x.len() >= scales_row.len() * Q4_GROUP_SIZE`.
+    unsafe {
+        dot_q4_g64_row_dotprod_strided(
+            packed_row.as_ptr(),
+            32,
+            scales_row.as_ptr(),
+            1,
+            scales_row.len(),
+            x,
+        )
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q4_g64_row_dotprod_strided(
+    packed_ptr: *const u8,
+    p_stride: usize,
+    scales_ptr: *const f32,
+    s_stride: usize,
+    gpr: usize,
+    x: &[f32],
+) -> f32 {
     use std::arch::aarch64::{vaddvq_s32, vdotq_s32, vdupq_n_s32, vld1q_s8};
 
     let mut total = 0.0f32;
     let mut w_i8 = [0i8; Q4_GROUP_SIZE];
     let mut x_i8 = [0i8; Q4_GROUP_SIZE];
-    for (g, &scale_w) in scales_row.iter().enumerate() {
-        let p_base = g * 32;
+    for g in 0..gpr {
+        let scale_w = unsafe { *scales_ptr.add(g * s_stride) };
+        let pg = unsafe { packed_ptr.add(g * p_stride) };
         let x_base = g * Q4_GROUP_SIZE;
         let mut max_abs = 0.0f32;
         for i in 0..Q4_GROUP_SIZE {
@@ -669,7 +714,7 @@ unsafe fn dot_q4_g64_row_dotprod(packed_row: &[u8], scales_row: &[f32], x: &[f32
         let scale_x = max_abs * (1.0 / 127.0);
         let inv_x = 127.0 / max_abs;
         for pair in 0..32 {
-            let byte = unsafe { *packed_row.get_unchecked(p_base + pair) };
+            let byte = unsafe { *pg.add(pair) };
             w_i8[pair * 2] = (byte & 0x0F) as i8 - 8;
             w_i8[pair * 2 + 1] = ((byte >> 4) & 0x0F) as i8 - 8;
             x_i8[pair * 2] = (unsafe { *x.get_unchecked(x_base + pair * 2) } * inv_x)
@@ -1226,28 +1271,30 @@ mod tests {
                 orig.dequant_row_into(r, &mut d_orig);
                 tiled.dequant_row_into(r, &mut d_tiled);
                 assert_eq!(d_orig, d_tiled, "dequant_row_into mismatch row {r}");
-                if r < full_tiled_rows {
-                    let fp32_ref: f32 = d_orig.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
-                    assert!(
-                        (tiled_out[r] - fp32_ref).abs() <= 1e-4,
-                        "repack fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
-                        tiled_out[r]
-                    );
-                } else {
-                    assert!(
-                        (orig_out[r] - tiled_out[r]).abs() <= 1e-6,
-                        "repack tail mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
-                        orig_out[r],
-                        tiled_out[r]
-                    );
-                }
-                #[cfg(not(target_arch = "aarch64"))]
                 assert!(
-                    (orig_out[r] - tiled_out[r]).abs() <= 1e-6,
+                    (orig_out[r] - tiled_out[r]).abs() <= 1e-4,
                     "repack mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
                     orig_out[r],
                     tiled_out[r]
                 );
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    assert!(
+                        (orig_out[r] - tiled_out[r]).abs() <= 1e-6,
+                        "repack exact mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
+                        orig_out[r],
+                        tiled_out[r]
+                    );
+                    if r < full_tiled_rows {
+                        let fp32_ref: f32 =
+                            d_orig.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
+                        assert!(
+                            (tiled_out[r] - fp32_ref).abs() <= 1e-4,
+                            "repack fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
+                            tiled_out[r]
+                        );
+                    }
+                }
             }
             assert_eq!(orig.scales_to_bf16_bytes(), tiled.scales_to_bf16_bytes());
 
@@ -1272,6 +1319,13 @@ mod tests {
                 restored_rm.dequant_row_into(r, &mut d_rm);
                 restored_t4.dequant_row_into(r, &mut d_t4);
                 assert_eq!(d_rm, d_t4, "restored dequant mismatch row {r}");
+                assert!(
+                    (restored_rm_out[r] - restored_t4_out[r]).abs() <= 1e-4,
+                    "restored mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {}",
+                    restored_rm_out[r],
+                    restored_t4_out[r]
+                );
+                #[cfg(not(target_arch = "aarch64"))]
                 if r < full_tiled_rows {
                     let fp32_ref: f32 = d_rm.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum();
                     assert!(
@@ -1279,15 +1333,11 @@ mod tests {
                         "restored_t4 fp32 mismatch at ({out_dim}x{in_dim}) row {r}: {} vs {fp32_ref}",
                         restored_t4_out[r]
                     );
-                } else {
-                    assert_eq!(
-                        restored_rm_out[r], restored_t4_out[r],
-                        "restored tail mismatch at ({out_dim}x{in_dim}) row {r}"
-                    );
                 }
             }
             #[cfg(not(target_arch = "aarch64"))]
             assert_eq!(restored_rm_out, restored_t4_out);
+            let _ = full_tiled_rows;
         }
     }
 }

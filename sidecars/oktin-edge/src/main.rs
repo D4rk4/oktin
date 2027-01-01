@@ -1,6 +1,6 @@
 use oktin_edge::{CommercialGateway, DEFAULT_MAX_ACTIVE_CONNECTIONS, EdgeServer, TenantProfile};
 use oktin_ipc::default_socket_path;
-use oktin_protocol::{LogLevel, oktin_log};
+use oktin_protocol::{LogLevel, SpeculativeMode, oktin_log};
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,12 +11,13 @@ fn print_usage() {
     println!(
         "Oktin Edge v{} — Commercial IaaS API Gateway Sidecar\n\n\
          USAGE:\n\
-           oktin-edge [--bind <ip:port>] [--socket <path>] [--worker | --worker-bin <program>] [--model-alias <alias=target>] [--key <token:tenant_id:rps:price>] [--max-connections <N>] [--no-auth-loopback]\n\n\
+           oktin-edge [--bind <ip:port>] [--socket <path>] [--worker | --worker-bin <program>] [--speculative <mode>] [--model-alias <alias=target>] [--key <token:tenant_id:rps:price>] [--max-connections <N>] [--no-auth-loopback]\n\n\
          OPTIONS:\n\
            --bind              HTTP listen address (default: 127.0.0.1:8080)\n\
            --socket            Path to Oktin Unix Domain Socket (default: $XDG_RUNTIME_DIR/oktin/oktin.sock)\n\
            --worker            Serve a dedicated JSON worker using --socket (including POST /v1/point)\n\
            --worker-bin        Start the worker executable and pass --socket via OKTIN_WORKER_SOCKET\n\
+           --speculative       Set OKTIN_SPECULATIVE for --worker-bin (off | ngram | draft | mtp | dflash2)\n\
            --check             Check the health of the local listener at --bind and exit\n\
            --model-alias       Map a public name to a daemon model ID (alias=target, repeatable)\n\
            --key               Register API key in format 'TOKEN:TENANT_ID:RPS:PRICE_PER_1M'\n\
@@ -30,6 +31,40 @@ fn print_usage() {
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn worker_command(
+    args: &[String],
+    bin: Option<&str>,
+    socket: &std::path::Path,
+    env: Option<&str>,
+) -> Result<Option<process::Command>, &'static str> {
+    let mode = SpeculativeMode::resolve(
+        args,
+        bin.and(env),
+        &[
+            "--bind",
+            "--socket",
+            "--worker-bin",
+            "--model-alias",
+            "--key",
+            "--max-connections",
+        ],
+    )?;
+    let Some(bin) = bin else {
+        return if mode.is_some() {
+            Err("--speculative requires --worker-bin to start a new worker")
+        } else {
+            Ok(None)
+        };
+    };
+    let mut cmd = process::Command::new(bin);
+    cmd.env("OKTIN_WORKER_SOCKET", socket);
+    if let Some(mode) = mode {
+        cmd.env(SpeculativeMode::ENV, mode.as_str())
+            .env_remove("OKTIN_SPECULATIVE_NGRAM");
+    }
+    Ok(Some(cmd))
 }
 
 fn configure_aliases(
@@ -130,6 +165,16 @@ fn main() {
         );
         process::exit(1)
     }
+    let worker_cmd = worker_command(
+        &args,
+        worker_bin.as_deref(),
+        &socket_path,
+        env::var(SpeculativeMode::ENV).ok().as_deref(),
+    )
+    .unwrap_or_else(|message| {
+        eprintln!("{message}");
+        process::exit(1)
+    });
     let mut gateway = CommercialGateway::new(&socket_path);
     gateway.set_worker(worker);
     if let Err(message) = configure_aliases(&mut gateway, &args, worker) {
@@ -192,18 +237,15 @@ fn main() {
         }
     };
 
-    if let Some(bin) = worker_bin {
+    if let Some(mut cmd) = worker_cmd {
         if socket_path.exists() {
             eprintln!("Refusing to replace an existing worker socket");
             process::exit(1);
         }
-        let mut child = process::Command::new(bin)
-            .env("OKTIN_WORKER_SOCKET", &socket_path)
-            .spawn()
-            .unwrap_or_else(|e| {
-                eprintln!("Cannot start worker: {e}");
-                process::exit(1)
-            });
+        let mut child = cmd.spawn().unwrap_or_else(|e| {
+            eprintln!("Cannot start worker: {e}");
+            process::exit(1)
+        });
         std::thread::spawn(move || {
             let _ = child.wait();
             eprintln!("Worker exited, stopping gateway");
@@ -237,6 +279,42 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_mode_is_forwarded_only_to_workers_we_start() {
+        let socket = std::path::Path::new("worker.sock");
+        let args = ["--speculative", "off"].map(String::from);
+        assert!(worker_command(&args, None, socket, None).is_err());
+        assert!(
+            worker_command(&[], None, socket, Some("mtp"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(worker_command(&[], Some("worker"), socket, Some("bad")).is_err());
+        for (flags, inherited, expected) in [
+            (&args[..], Some("mtp"), Some("off")),
+            (&[][..], Some("dflash2"), Some("dflash2")),
+            (&[][..], None, None),
+        ] {
+            let cmd = worker_command(flags, Some("worker"), socket, inherited)
+                .unwrap()
+                .unwrap();
+            let setting = |key: &str| {
+                cmd.get_envs()
+                    .find(|(k, _)| *k == key)
+                    .and_then(|(_, v)| v)
+                    .and_then(|s| s.to_str())
+            };
+            assert_eq!(setting("OKTIN_WORKER_SOCKET"), Some("worker.sock"));
+            assert_eq!(setting("OKTIN_SPECULATIVE"), expected);
+            if expected.is_some() {
+                assert!(
+                    cmd.get_envs()
+                        .any(|(k, v)| k == "OKTIN_SPECULATIVE_NGRAM" && v.is_none())
+                );
+            }
+        }
+    }
 
     #[test]
     fn aliases_require_daemon_mode_and_explicit_targets() {

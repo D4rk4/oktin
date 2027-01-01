@@ -8,7 +8,7 @@ on:
       tag:
         description: Existing release tag to build and attach pre-built binaries to
         required: false
-        default: v0.1.4.4
+        default: v0.1.4.5
         type: string
 
 permissions:
@@ -154,9 +154,9 @@ jobs:
         run: |
           cd dist
           sha256sum oktin-* > SHA256SUMS.txt
-          # Preserve macOS checksum line if build-macos finished and uploaded first.
+          # Preserve decoupled asset checksum lines if those jobs finished and uploaded first.
           if gh release download "$TAG" -p SHA256SUMS.txt -O prev_SHA256SUMS.txt 2>/dev/null; then
-            grep 'oktin-macos-aarch64\.tar\.gz' prev_SHA256SUMS.txt >> SHA256SUMS.txt || true
+            grep -E 'oktin-(macos-aarch64\.tar\.gz|windows-x86_64-cuda12\.9-sm61\.zip)' prev_SHA256SUMS.txt >> SHA256SUMS.txt || true
             rm -f prev_SHA256SUMS.txt
           fi
           sort -u -k2 SHA256SUMS.txt -o SHA256SUMS.txt
@@ -239,3 +239,73 @@ jobs:
           sort -u -k2 SHA256SUMS.txt -o SHA256SUMS.txt
           cat SHA256SUMS.txt
           gh release upload "$TAG" SHA256SUMS.txt --clobber
+
+  # Decoupled Windows CUDA 12.9 Pascal (sm_61) release asset requested in #148.
+  # Runs independently so standard CPU/Metal assets publish without waiting on CUDA SDK install.
+  build-windows-cuda-sm61:
+    name: Build & Publish (oktin-windows-x86_64-cuda12.9-sm61.zip)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      SOURCE_DATE_EPOCH: "1700000000"
+      OKTIN_CUDA_ARCH: "sm_61"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.101
+      - uses: Swatinem/rust-cache@v2
+      - name: Install CUDA 12.9 toolkit (minimal)
+        uses: Jimver/cuda-toolkit@v0.2.30
+        with:
+          cuda: "12.9.0"
+          method: "network"
+          sub-packages: '["nvcc", "cudart"]'
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Build Windows CUDA sm_61 release binary
+        shell: pwsh
+        env:
+          OKTIN_VERSION: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          cargo build --release --locked -p oktin-daemon --features cuda --bin oktin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked -p oktin-edge --bin oktin-edge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package archive (Windows CUDA 12.9 sm_61)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item target/release/oktin.exe, target/release/oktin-edge.exe, LICENSE, NOTICE stage/
+          Compress-Archive -Path stage/* -DestinationPath "dist/oktin-windows-x86_64-cuda12.9-sm61.zip" -Force
+          Remove-Item -Recurse -Force stage
+      - name: Attest Windows CUDA sm_61 build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/oktin-windows-x86_64-cuda12.9-sm61.zip
+      - name: Upload Windows CUDA sm_61 asset & update SHA256SUMS.txt
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          if (-not $env:TAG) {
+            Write-Error "Error: release tag is empty."
+            exit 1
+          }
+          gh release upload $env:TAG dist/oktin-windows-x86_64-cuda12.9-sm61.zip --clobber
+          Set-Location dist
+          $sum = (Get-FileHash -Algorithm SHA256 "oktin-windows-x86_64-cuda12.9-sm61.zip").Hash.ToLower()
+          $line = "$sum  oktin-windows-x86_64-cuda12.9-sm61.zip"
+          gh release download $env:TAG -p SHA256SUMS.txt -O SHA256SUMS.txt 2>$null
+          if (Test-Path SHA256SUMS.txt) {
+            $lines = Get-Content SHA256SUMS.txt | Where-Object { $_ -notmatch 'oktin-windows-x86_64-cuda12\.9-sm61\.zip' }
+            $lines += $line
+          } else {
+            $lines = @($line)
+          }
+          $lines | Sort-Object -Unique | Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+          gh release upload $env:TAG SHA256SUMS.txt --clobber

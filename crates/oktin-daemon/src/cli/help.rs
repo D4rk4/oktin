@@ -36,6 +36,7 @@ pub fn print_usage() {
            schema        Print JSON Schema for oktin-protocol types\n\
            help          Help about any command\n\n\
          Flags:\n\
+           --speculative <mode> Choose off | ngram | draft for a new daemon (OKTIN_SPECULATIVE)\n\
            -v, --version Show version for oktin\n\
            -h, --help    Show help (use 'oktin <command> --help' for command details)",
         oktin_daemon::DISPLAY_VERSION
@@ -56,7 +57,8 @@ pub fn print_command_help(cmd: &str) -> bool {
                --gpu-layers <n>       Number of transformer layers offloaded to GPU (hybrid)\n\
                --parallel <n>         Max parallel batch slots (1-16, default: 1)\n\
                --mode <governor>      Governor mode: auto | shared | dedicated\n\
-               --draft-model <path>   Optional draft model for speculative decoding\n\
+               --speculative <mode>   off | ngram | draft (overrides OKTIN_SPECULATIVE)\n\
+               --draft-model <path>   Required for explicit draft mode (CUDA only)\n\
                --speculative-k <n>    Draft lookahead token count (1-8, default: 4)\n\
                --speculative-ngram    Opt-in suffix n-gram self-speculation (greedy only)\n\
                --shed-noise           Opt-in pre-tokenize noise shedding\n\
@@ -86,6 +88,9 @@ pub fn print_command_help(cmd: &str) -> bool {
                --gpu-split <auto|50,50>            Layer split ratio across GPUs\n\
                --socket <path>                     Override IPC socket path\n\
                --verify-cache                      Verify full .oktin checksum on open\n\
+               --speculative <mode>                off | ngram | draft for a new daemon (overrides OKTIN_SPECULATIVE)\n\
+               --draft-model <path>                Required for explicit draft mode (CUDA only)\n\
+               --speculative-k <n>                 Draft lookahead (1-8, default: 4)\n\
                --speculative-ngram                 Opt-in suffix n-gram self-speculation (greedy only)\n\
                --shed-noise                        Opt-in pre-tokenize noise shedding\n\
                --zdr-mode <mode>                   ZDR policy: strict | ephemeral | standard\n\
@@ -270,6 +275,9 @@ pub fn print_command_help(cmd: &str) -> bool {
                --device <mode>     auto | gpu | cpu | hybrid (default: auto)\n\
                --quant <tier>      q4 | bf16 (default: q4)\n\
                --kv-quant <mode>   bf16 | q8 | k8v4 | turbo\n\
+               --speculative <mode> off | ngram | draft for a new daemon (overrides OKTIN_SPECULATIVE)\n\
+               --draft-model <path> Required for explicit draft mode (CUDA only)\n\
+               --speculative-k <n> Draft lookahead (1-8, default: 4)\n\
                --max-tokens <n>    Max generated tokens per run (1..=2048)\n\
                --ctx <n>           Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --runs <n>          Number of measured iterations (default: 1)\n\

@@ -279,6 +279,118 @@ impl ResidentPrefixBridge {
     pub fn block_prefix_stats(&self) -> oktin_kv::block_hash::BlockPrefixStats {
         self.block_cache.stats()
     }
+
+    /// Registers an immutable server-configured system prompt in the static ZDR-safe tier.
+    pub fn register_static_system_prompt(&mut self, tokens: &[u32]) -> usize {
+        let block_sz = self.kv.block_size();
+        let mut prefix_hash = None;
+        let mut registered = 0usize;
+        for (idx, chunk) in tokens.chunks_exact(block_sz).enumerate() {
+            if let Some(h) = self
+                .block_cache
+                .register_static_system_block(prefix_hash, chunk, idx)
+            {
+                prefix_hash = Some(h);
+                registered += 1;
+            }
+        }
+        registered
+    }
+
+    /// Looks up consecutive static system prompt blocks (safe even under `ZdrMode::Strict`).
+    pub fn lookup_static_system_prompt(&mut self, tokens: &[u32]) -> usize {
+        self.block_cache
+            .lookup_static_system_prefix(tokens)
+            .matched_blocks
+            .saturating_mul(self.kv.block_size())
+    }
+
+    /// Registers request-local ephemeral prefix blocks scoped strictly to `request_id`.
+    pub fn register_ephemeral_request_blocks(&mut self, request_id: u64, tokens: &[u32]) -> usize {
+        let block_sz = self.kv.block_size();
+        let mut prefix_hash = None;
+        let mut registered = 0usize;
+        for (idx, chunk) in tokens.chunks_exact(block_sz).enumerate() {
+            if let Some(h) =
+                self.block_cache
+                    .register_ephemeral_block(request_id, prefix_hash, chunk, idx)
+            {
+                prefix_hash = Some(h);
+                registered += 1;
+            }
+        }
+        registered
+    }
+
+    /// Looks up request-local ephemeral prefix blocks scoped strictly to `request_id`.
+    pub fn lookup_ephemeral_request_prefix(&mut self, request_id: u64, tokens: &[u32]) -> usize {
+        self.block_cache
+            .lookup_ephemeral_prefix(request_id, tokens)
+            .matched_blocks
+            .saturating_mul(self.kv.block_size())
+    }
+
+    /// Deterministically wipes and volatile-zeroizes all ephemeral blocks for `request_id`.
+    pub fn wipe_ephemeral_request(&mut self, request_id: u64) -> usize {
+        self.block_cache.wipe_ephemeral_request(request_id)
+    }
+}
+
+/// RAII guard binding an in-flight daemon request to `ContinuousScheduler` and
+/// request-local ephemeral prefix teardown. Guarantees zero KV block leaks and
+/// deterministic volatile zeroization on completion, cancellation, error, or panic.
+pub struct ContinuousSeqGuard<'a> {
+    state: &'a DaemonState,
+    seq_id: u64,
+    admitted: bool,
+    completed: bool,
+    selected_bucket: Option<usize>,
+}
+
+impl<'a> ContinuousSeqGuard<'a> {
+    pub fn seq_id(&self) -> u64 {
+        self.seq_id
+    }
+
+    pub fn selected_bucket(&self) -> Option<usize> {
+        self.selected_bucket
+    }
+
+    /// Marks the sequence completed in `ContinuousScheduler` and releases its KV blocks.
+    pub fn mark_completed(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        if self.admitted
+            && let Ok(mut sched) = self.state.continuous_scheduler.lock()
+        {
+            let batch = oktin_scheduler::continuous::StepBatch {
+                is_prefill: false,
+                seq_ids: vec![self.seq_id],
+                scheduled_tokens: vec![0],
+            };
+            let _ = sched.postprocess_step(&batch, &[self.seq_id]);
+        }
+        if let Ok(mut rp) = self.state.resident_prefix.lock() {
+            let _ = rp.wipe_ephemeral_request(self.seq_id);
+        }
+    }
+}
+
+impl Drop for ContinuousSeqGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            if self.admitted
+                && let Ok(mut sched) = self.state.continuous_scheduler.lock()
+            {
+                let _ = sched.cancel_sequence(self.seq_id);
+            }
+            if let Ok(mut rp) = self.state.resident_prefix.lock() {
+                let _ = rp.wipe_ephemeral_request(self.seq_id);
+            }
+        }
+    }
 }
 
 pub struct DaemonState {
@@ -303,6 +415,7 @@ pub struct DaemonState {
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub batch_scheduler: BatchScheduler,
     pub continuous_scheduler: Mutex<oktin_scheduler::continuous::ContinuousScheduler>,
+    pub next_seq_id: AtomicU64,
     pub profiles: Mutex<profiles::ModelProfileRegistry>,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
     pub zdr: ZdrPolicy,
@@ -390,6 +503,7 @@ impl DaemonState {
                     },
                 ),
             ),
+            next_seq_id: AtomicU64::new(1),
             profiles: Mutex::new(profile_registry),
             arch_desc,
             zdr: ZdrPolicy::strict(),
@@ -400,6 +514,36 @@ impl DaemonState {
 
     /// Updates the active ZDR policy. Note that `Strict` and `Ephemeral` unconditionally
     /// block disk KV spill, `runs.jsonl` telemetry, and cross-request prefix cache reuse.
+    /// Admits an inference request into `continuous_scheduler` with an RAII lifecycle guard
+    /// that guarantees KV block reclamation and ephemeral prefix zeroization on exit.
+    pub fn admit_continuous_seq(
+        &self,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+    ) -> ContinuousSeqGuard<'_> {
+        let seq_id = self.next_seq_id.fetch_add(1, Ordering::Relaxed);
+        let mut admitted = false;
+        let mut selected_bucket = None;
+        if let Ok(mut sched) = self.continuous_scheduler.lock()
+            && sched
+                .add_sequence(seq_id, prompt_tokens.max(1), max_new_tokens.max(1))
+                .is_ok()
+        {
+            admitted = true;
+            // Initial admission step; full step-level batching will consume the returned StepBatch.
+            let _ = sched.schedule_step();
+            let active = sched.stats().running.max(1);
+            selected_bucket = [1usize, 2, 4, 8].into_iter().find(|&b| b >= active);
+        }
+        ContinuousSeqGuard {
+            state: self,
+            seq_id,
+            admitted,
+            completed: false,
+            selected_bucket,
+        }
+    }
+
     pub fn set_zdr_policy(&mut self, zdr: ZdrPolicy) {
         if let Ok(mut eng) = self.engine.lock() {
             eng.set_allow_prefix_cache(zdr.allow_prefix_cache);
@@ -1786,5 +1930,68 @@ mod adaptive_kv_guard_tests {
         assert_eq!(select_adaptive_kv_mode(true, 2561, 1900), KvMode::Q8);
         assert_eq!(select_adaptive_kv_mode(false, 0, 6143), KvMode::Q8);
         assert_eq!(select_adaptive_kv_mode(false, 0, 6144), KvMode::Bf16);
+    }
+
+    #[test]
+    fn continuous_seq_guard_reclaims_blocks_and_wipes_ephemeral_prefix_on_complete_and_drop() {
+        let state = DaemonState::new(
+            oktin_hw::HardwareProfile::detect(),
+            None,
+            "test-model".to_string(),
+        );
+        let total_blocks = state
+            .continuous_scheduler
+            .lock()
+            .unwrap()
+            .stats()
+            .total_kv_blocks;
+
+        {
+            let mut guard = state.admit_continuous_seq(32, 8);
+            assert_eq!(guard.selected_bucket(), Some(1));
+            let sid = guard.seq_id();
+            {
+                let mut rp = state.resident_prefix.lock().unwrap();
+                assert_eq!(rp.register_ephemeral_request_blocks(sid, &[9u32; 32]), 2);
+                assert_eq!(rp.lookup_ephemeral_request_prefix(sid, &[9u32; 32]), 32);
+            }
+            guard.mark_completed();
+            let mut rp = state.resident_prefix.lock().unwrap();
+            assert_eq!(rp.lookup_ephemeral_request_prefix(sid, &[9u32; 32]), 0);
+        }
+        let st1 = state.continuous_scheduler.lock().unwrap().stats();
+        assert_eq!(st1.total_completed, 1);
+        assert_eq!(st1.free_kv_blocks, total_blocks);
+
+        let dropped_sid = {
+            let guard = state.admit_continuous_seq(48, 16);
+            let sid = guard.seq_id();
+            let mut rp = state.resident_prefix.lock().unwrap();
+            assert_eq!(rp.register_ephemeral_request_blocks(sid, &[42u32; 32]), 2);
+            sid
+        };
+        let st2 = state.continuous_scheduler.lock().unwrap().stats();
+        assert_eq!(st2.total_cancelled, 1);
+        assert_eq!(st2.free_kv_blocks, total_blocks);
+        assert_eq!(
+            state
+                .resident_prefix
+                .lock()
+                .unwrap()
+                .lookup_ephemeral_request_prefix(dropped_sid, &[42u32; 32]),
+            0
+        );
+    }
+
+    #[test]
+    fn zdr_strict_static_system_prompt_bridge_isolated_from_user_sessions() {
+        let mut bridge = ResidentPrefixBridge::new(16, 1024);
+        let strict = ZdrPolicy::strict();
+        let sys_tokens = [77u32; 32];
+        assert_eq!(bridge.register_static_system_prompt(&sys_tokens), 2);
+        assert_eq!(bridge.lookup_static_system_prompt(&sys_tokens), 32);
+
+        let plan = bridge.prepare(&strict, 1, &sys_tokens);
+        assert_eq!(plan.prefix_reuse_len, 0);
     }
 }

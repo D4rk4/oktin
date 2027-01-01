@@ -5234,11 +5234,43 @@ __global__ void kernel_gqa_attention_kv_hmma_fa2_hd128(
     int start_pos,
     int num_heads,
     int num_kv_heads,
-    float scale
+    float scale,
+    int g_per_cta
 );
 
 template <bool IS_K8V4>
 static bool oktin_hmma_fa2_available();
+
+static inline bool oktin_hmma_fa2_grid(
+    int batch_m,
+    int num_heads,
+    int num_kv_heads,
+    dim3& out_grid,
+    int& out_g_per_cta
+) {
+    int kv_group = num_heads / num_kv_heads;
+    // Keep 1 Q-head/CTA on short contexts (batch_m <= 64) to saturate large-SM GPUs.
+    int g_per_cta = 1;
+    if (batch_m > 64 && kv_group >= 4) {
+        g_per_cta = 4;
+    } else if (batch_m > 64 && kv_group >= 2) {
+        g_per_cta = 2;
+    }
+    int tile_q = (4 / g_per_cta) * 16;
+    int q_tiles = (int)(((unsigned int)batch_m + (unsigned int)(tile_q - 1)) / (unsigned int)tile_q);
+    if (q_tiles > 65535 && g_per_cta > 1) {
+        g_per_cta = 1;
+        tile_q = 64;
+        q_tiles = (int)(((unsigned int)batch_m + 63u) >> 6);
+    }
+    int g_tiles = (kv_group + g_per_cta - 1) / g_per_cta;
+    if (q_tiles <= 0 || q_tiles > 65535 || g_tiles <= 0 || g_tiles > 65535) {
+        return false;
+    }
+    out_grid = dim3((unsigned int)num_kv_heads, (unsigned int)q_tiles, (unsigned int)g_tiles);
+    out_g_per_cta = g_per_cta;
+    return true;
+}
 
 extern "C" {
 
@@ -5261,12 +5293,12 @@ int oktin_gqa_attention_kv_bf16_flash_batch(
                       && (((uintptr_t)d_v_cache_bf16 & 15u) == 0u);
         int q_aligned_8 = (((uintptr_t)d_q & 7u) == 0u) && (((uintptr_t)d_out & 7u) == 0u);
         if (batch_m >= 16 && aligned_16 && q_aligned_8 && oktin_hmma_fa2_available<false>()) {
-            int q_tiles = (int)(((unsigned int)batch_m + 63u) >> 6);
-            if (q_tiles <= 0 || q_tiles > 65535) return -1;
-            dim3 grid(num_heads, q_tiles);
+            dim3 grid;
+            int g_per_cta = 1;
+            if (!oktin_hmma_fa2_grid(batch_m, num_heads, num_kv_heads, grid, g_per_cta)) return -1;
             kernel_gqa_attention_kv_hmma_fa2_hd128<false><<<grid, 128, 0, decode_stream()>>>(
                 d_q, d_k_cache_bf16, d_v_cache_bf16, nullptr, nullptr,
-                d_out, batch_m, start_pos, num_heads, num_kv_heads, scale
+                d_out, batch_m, start_pos, num_heads, num_kv_heads, scale, g_per_cta
             );
             return (int)cudaGetLastError();
         }
@@ -5724,7 +5756,7 @@ int oktin_gqa_attention_kv_k8v4_q8_g(
 // FlashDecoding Split-K single-token decode attention (head_dim == 128, k8v4 & q8)
 // ============================================================================
 
-static constexpr int OKTIN_SPLITK_MAX = 16;
+static constexpr int OKTIN_SPLITK_MAX = 64;
 
 // Stage 1: Each CTA (blockIdx.x = head h, blockIdx.y = split s) scans a tile-aligned
 // KV slice [t_begin, t_end) using 8 warps and writes partial (acc, m, l).
@@ -6834,40 +6866,48 @@ __global__ void kernel_gqa_attention_kv_hmma_fa2_hd128(
     int start_pos,
     int num_heads,
     int num_kv_heads,
-    float scale
+    float scale,
+    int g_per_cta
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int HD = 128;
     constexpr int TILE_KV = 32;
     constexpr int WARPS = 4;
-    constexpr int TILE_Q = WARPS * 16;   // 64 query tokens / block
-    constexpr int K_STRIDE = HD + 8;     // 136 bf16 = 272 B (16B aligned, avoids bank conflicts)
+    constexpr int K_STRIDE = HD + 8;      // 136 bf16 = 272 B (16B aligned, avoids bank conflicts)
     constexpr int V_STRIDE = TILE_KV + 4; // 36 bf16 = 72 B (8B aligned)
     constexpr float LOG2E = 1.4426950408889634f;
 
-    int h = blockIdx.x;
-    int q_block_base = blockIdx.y * TILE_Q;
-    if (h >= num_heads || q_block_base >= batch_m) return;
-
+    int kv_h = blockIdx.x;
     int kv_group = num_heads / num_kv_heads;
-    int kv_h = h / (kv_group > 0 ? kv_group : 1);
+    int g_base = blockIdx.z * g_per_cta;
+    int warps_per_head = WARPS / g_per_cta; // 4 (g=1), 2 (g=2), or 1 (g=4)
+    int tile_q = warps_per_head * 16;       // 64, 32, or 16 query tokens / block
+    int q_block_base = blockIdx.y * tile_q;
+    if (kv_h >= num_kv_heads || q_block_base >= batch_m || g_base >= kv_group) return;
+
     int tid = threadIdx.x;
     int warp_id = tid >> 5;
     int lane = tid & 31;
     int gid = lane >> 2;    // 0..7
     int tid4 = lane & 3;    // 0..3
 
-    int m_warp_base = q_block_base + warp_id * 16;
-    bool warp_active = (m_warp_base < batch_m);
-    int max_seq_in_block = start_pos + min(batch_m, q_block_base + TILE_Q);
+    int head_slot = warp_id / warps_per_head;
+    int m_slot = warp_id - head_slot * warps_per_head;
+    int g_local = g_base + head_slot;
+    bool head_valid = (g_local < kv_group);
+    int h = kv_h * kv_group + g_local;
+
+    int m_warp_base = q_block_base + m_slot * 16;
+    bool warp_active = head_valid && (m_warp_base < batch_m);
+    int max_seq_in_block = start_pos + min(batch_m, q_block_base + tile_q);
     int q_dim = num_heads * HD;
     int kv_stride_k = num_kv_heads * HD;
     int kv_stride_v = IS_K8V4 ? (num_kv_heads * 64) : (num_kv_heads * HD);
 
     int row0 = m_warp_base + gid;
     int row1 = row0 + 8;
-    bool valid0 = (row0 < batch_m);
-    bool valid1 = (row1 < batch_m);
+    bool valid0 = head_valid && (row0 < batch_m);
+    bool valid1 = head_valid && (row1 < batch_m);
     int causal0 = start_pos + row0;
     int causal1 = start_pos + row1;
     float scale_log2 = scale * LOG2E;
@@ -6909,24 +6949,21 @@ __global__ void kernel_gqa_attention_kv_hmma_fa2_hd128(
     float m0 = -INFINITY, m1 = -INFINITY;
     float l0 = 0.0f, l1 = 0.0f;
 
-    // 18,176 B static SMEM (~17.75 KiB)
+    // 18,176 B static SMEM (~17.75 KiB, keeps 2-3 CTAs/SM)
     __shared__ __align__(16) __nv_bfloat16 s_k[TILE_KV][K_STRIDE];
     __shared__ __align__(16) __nv_bfloat16 s_vt[HD][V_STRIDE];
     __shared__ float s_ks[TILE_KV];
     __shared__ float s_vs[TILE_KV];
 
-    for (int t0 = 0; t0 < max_seq_in_block; t0 += TILE_KV) {
-        int tile_len = min(TILE_KV, max_seq_in_block - t0);
-
+    auto load_k_tile = [&](int tile_t0, int tile_len) {
         if constexpr (IS_K8V4) {
-            // Load K (INT8 -> exact BF16): 32 rows * 32 char4 = 1024 char4 / 128 threads = 8/thread
             const int8_t* k_base = (const int8_t*)k_cache;
             for (int i = tid; i < TILE_KV * 32; i += 128) {
                 int r = i >> 5;
                 int c = (i & 31) << 2;
                 if (r < tile_len) {
                     char4 kv = __ldg(reinterpret_cast<const char4*>(
-                        k_base + (size_t)(t0 + r) * kv_stride_k + (size_t)kv_h * HD + c));
+                        k_base + (size_t)(tile_t0 + r) * kv_stride_k + (size_t)kv_h * HD + c));
                     s_k[r][c + 0] = __float2bfloat16_rn((float)kv.x);
                     s_k[r][c + 1] = __float2bfloat16_rn((float)kv.y);
                     s_k[r][c + 2] = __float2bfloat16_rn((float)kv.z);
@@ -6935,15 +6972,42 @@ __global__ void kernel_gqa_attention_kv_hmma_fa2_hd128(
                     *reinterpret_cast<uint64_t*>(&s_k[r][c]) = 0ull;
                 }
             }
-            // Load V (packed UINT4 - 8 -> exact BF16) transposed into s_vt[d][r]:
-            // 32 rows * 64 bytes = 2048 bytes / 128 threads = 16 bytes (4 uint32_t) / thread
+            if (tid < TILE_KV) {
+                if (tid < tile_len) {
+                    size_t si = (size_t)(tile_t0 + tid) * num_kv_heads + (size_t)kv_h;
+                    s_ks[tid] = __ldg(&k_scales[si]);
+                } else {
+                    s_ks[tid] = 0.0f;
+                }
+            }
+        } else {
+            // BF16 K: 32 rows * 16 uint4 (16B) = 512 uint4 / 128 threads = 4 cp.async/thread
+            const __nv_bfloat16* k_base = (const __nv_bfloat16*)k_cache;
+            for (int i = tid; i < TILE_KV * 16; i += 128) {
+                int r = i >> 4;
+                int c = (i & 15) << 3;
+                if (r < tile_len) {
+                    oktin_cp_async_u128(
+                        &s_k[r][c],
+                        k_base + (size_t)(tile_t0 + r) * kv_stride_k + (size_t)kv_h * HD + c
+                    );
+                } else {
+                    *reinterpret_cast<uint4*>(&s_k[r][c]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            oktin_cp_async_commit();
+        }
+    };
+
+    auto load_v_tile = [&](int tile_t0, int tile_len) {
+        if constexpr (IS_K8V4) {
             const uint8_t* v_base = (const uint8_t*)v_cache;
             for (int i = tid; i < TILE_KV * 16; i += 128) {
                 int r = i >> 4;
-                int b_off = (i & 15) << 2; // 0, 4, ..., 60 (covers 4 low + 4 high dims)
+                int b_off = (i & 15) << 2;
                 if (r < tile_len) {
                     uint32_t pk = __ldg(reinterpret_cast<const uint32_t*>(
-                        v_base + (size_t)(t0 + r) * kv_stride_v + (size_t)kv_h * 64 + b_off));
+                        v_base + (size_t)(tile_t0 + r) * kv_stride_v + (size_t)kv_h * 64 + b_off));
                     #pragma unroll
                     for (int byte_i = 0; byte_i < 4; ++byte_i) {
                         uint32_t bv = (pk >> (byte_i * 8)) & 0xFFu;
@@ -6962,43 +7026,55 @@ __global__ void kernel_gqa_attention_kv_hmma_fa2_hd128(
             }
             if (tid < TILE_KV) {
                 if (tid < tile_len) {
-                    size_t si = (size_t)(t0 + tid) * num_kv_heads + (size_t)kv_h;
-                    s_ks[tid] = __ldg(&k_scales[si]);
+                    size_t si = (size_t)(tile_t0 + tid) * num_kv_heads + (size_t)kv_h;
                     s_vs[tid] = __ldg(&v_scales[si]);
                 } else {
-                    s_ks[tid] = 0.0f;
                     s_vs[tid] = 0.0f;
                 }
             }
         } else {
-            // BF16 KV cache: 32 * 128 = 4096 bf16 = 1024 bf16x4 (uint2) / 128 threads = 8/thread
-            const __nv_bfloat16* k_base = (const __nv_bfloat16*)k_cache;
             const __nv_bfloat16* v_base = (const __nv_bfloat16*)v_cache;
             for (int i = tid; i < TILE_KV * 32; i += 128) {
                 int r = i >> 5;
                 int c = (i & 31) << 2;
                 if (r < tile_len) {
-                    uint2 kv = __ldg(reinterpret_cast<const uint2*>(
-                        k_base + (size_t)(t0 + r) * kv_stride_k + (size_t)kv_h * HD + c));
-                    *reinterpret_cast<uint2*>(&s_k[r][c]) = kv;
                     uint2 vv = __ldg(reinterpret_cast<const uint2*>(
-                        v_base + (size_t)(t0 + r) * kv_stride_v + (size_t)kv_h * HD + c));
+                        v_base + (size_t)(tile_t0 + r) * kv_stride_v + (size_t)kv_h * HD + c));
                     const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vv);
                     s_vt[c + 0][r] = vp[0];
                     s_vt[c + 1][r] = vp[1];
                     s_vt[c + 2][r] = vp[2];
                     s_vt[c + 3][r] = vp[3];
                 } else {
-                    *reinterpret_cast<uint2*>(&s_k[r][c]) = make_uint2(0u, 0u);
                     __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
                     s_vt[c + 0][r] = z; s_vt[c + 1][r] = z;
                     s_vt[c + 2][r] = z; s_vt[c + 3][r] = z;
                 }
             }
         }
-        __syncthreads();
+    };
 
-        if (warp_active && t0 <= start_pos + min(batch_m - 1, m_warp_base + 15)) {
+    // Prologue: load first K and V tile into single-buffered SMEM
+    if (max_seq_in_block > 0) {
+        int tile_len0 = min(TILE_KV, max_seq_in_block);
+        load_k_tile(0, tile_len0);
+        load_v_tile(0, tile_len0);
+        if constexpr (!IS_K8V4) {
+            oktin_cp_async_wait_group<0>();
+        }
+        __syncthreads();
+    }
+
+    for (int t0 = 0; t0 < max_seq_in_block; t0 += TILE_KV) {
+        int tile_len = min(TILE_KV, max_seq_in_block - t0);
+        int next_t0 = t0 + TILE_KV;
+        bool has_next = (next_t0 < max_seq_in_block);
+        bool compute_tile = warp_active && (t0 <= start_pos + min(batch_m - 1, m_warp_base + 15));
+
+        uint32_t p_frag[2][4];
+        float vs_max = 1.0f;
+
+        if (compute_tile) {
             // 1) Q @ K^T -> s_tile[4][4] (16 x 32 in FP32)
             float s_tile[4][4];
             #pragma unroll
@@ -7063,7 +7139,6 @@ __global__ void kernel_gqa_attention_kv_hmma_fa2_hd128(
             m1 = nm1;
 
             // Compute P = exp2(S - nm), accumulate l, and pack P * (vs / vs_max) into BF16 A-fragments
-            float vs_max = 1.0f;
             float vs_inv = 1.0f;
             if constexpr (IS_K8V4) {
                 vs_max = 0.0f;
@@ -7075,7 +7150,6 @@ __global__ void kernel_gqa_attention_kv_hmma_fa2_hd128(
             }
 
             float lp0 = 0.0f, lp1 = 0.0f;
-            uint32_t p_frag[2][4];
             #pragma unroll
             for (int kt = 0; kt < 2; ++kt) {
                 #pragma unroll
@@ -7104,7 +7178,16 @@ __global__ void kernel_gqa_attention_kv_hmma_fa2_hd128(
             lp1 += __shfl_xor_sync(0xffffffff, lp1, 2);
             l0 += lp0;
             l1 += lp1;
+        }
 
+        // All warps finished reading s_k / s_ks: overlap K_next staging with P @ V_curr.
+        __syncthreads();
+        if (has_next) {
+            int next_len = min(TILE_KV, max_seq_in_block - next_t0);
+            load_k_tile(next_t0, next_len);
+        }
+
+        if (compute_tile) {
             // 4) P @ V -> accumulate into FP32 acc[16][4] (scale by vs_max outside MMA for K8V4)
             #pragma unroll
             for (int nt = 0; nt < 16; ++nt) {
@@ -7141,7 +7224,17 @@ __global__ void kernel_gqa_attention_kv_hmma_fa2_hd128(
                 }
             }
         }
+
+        // All warps finished reading s_vt / s_vs: stage V_next and sync K_next before next tile.
         __syncthreads();
+        if (has_next) {
+            int next_len = min(TILE_KV, max_seq_in_block - next_t0);
+            load_v_tile(next_t0, next_len);
+            if constexpr (!IS_K8V4) {
+                oktin_cp_async_wait_group<0>();
+            }
+            __syncthreads();
+        }
     }
 
     if (warp_active) {
@@ -7319,12 +7412,12 @@ int oktin_gqa_attention_kv_k8v4_batch(
         (((uintptr_t)d_v_cache_q4 & 15u) == 0) &&
         (((uintptr_t)d_out & 15u) == 0);
     if (flash_aligned && batch_m >= 16 && oktin_hmma_fa2_available<true>()) {
-        int q_tiles = (int)(((unsigned int)batch_m + 63u) >> 6);
-        if (q_tiles <= 0 || q_tiles > 65535) return -1;
-        dim3 fgrid(num_heads, q_tiles);
+        dim3 fgrid;
+        int g_per_cta = 1;
+        if (!oktin_hmma_fa2_grid(batch_m, num_heads, num_kv_heads, fgrid, g_per_cta)) return -1;
         kernel_gqa_attention_kv_hmma_fa2_hd128<true><<<fgrid, 128, 0, decode_stream()>>>(
             d_q, d_k_cache_q8, d_v_cache_q4, d_k_scales, d_v_scales,
-            d_out, batch_m, start_pos, num_heads, num_kv_heads, scale
+            d_out, batch_m, start_pos, num_heads, num_kv_heads, scale, g_per_cta
         );
     } else if (flash_aligned && batch_m >= 2) {
         int q_tiles = (int)(((unsigned int)batch_m + 7u) >> 3);

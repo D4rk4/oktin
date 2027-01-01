@@ -1,5 +1,5 @@
 <p>
-  <img src="assets/oktin-banner.svg?v=0.1.4.4" width="100%" alt="Oktin — Headless LLM Inference Engine in Rust with Native GPU Kernels" />
+  <img src="assets/oktin-banner.svg?v=0.1.4.5" width="100%" alt="Oktin — Headless LLM Inference Engine in Rust with Native GPU Kernels" />
 </p>
 
 # Oktin
@@ -10,7 +10,7 @@ Direct `SafeTensors`. Zero conversion. Zero Python. Zero Docker. Private by defa
 
 <p>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.101%2B-CE422B?style=flat-square&logo=rust&logoColor=white" alt="Rust" height="20" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4.4-0969DA?style=flat-square" alt="Release v0.1.4.4" height="20" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.1.4.5-0969DA?style=flat-square" alt="Release v0.1.4.5" height="20" /></a>
   <a href="https://github.com/oktin-labs/oktin/releases"><img src="https://img.shields.io/github/downloads/oktin-labs/oktin/total?style=flat-square&color=2DA44E&label=Downloads" alt="GitHub Downloads" height="20" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-BF8700?style=flat-square" alt="License" height="20" /></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/cargo--audit-0%20vulns-2DA44E?style=flat-square" alt="Security Audit" height="20" /></a>
@@ -33,7 +33,7 @@ Direct `SafeTensors`. Zero conversion. Zero Python. Zero Docker. Private by defa
 ## Quick Start
 
 ```bash
-# Linux / macOS — installs latest release (v0.1.4.4)
+# Linux / macOS — installs latest release (v0.1.4.5)
 curl -fsSL https://raw.githubusercontent.com/oktin-labs/oktin/main/install.sh | bash
 
 # Check hardware & run a model directly from Hugging Face
@@ -41,7 +41,7 @@ oktin doctor
 oktin run Qwen/Qwen3-1.7B "Explain Rust ownership in two sentences."
 ```
 
-**Windows (PowerShell) — installs latest release (`v0.1.4.4`):**
+**Windows (PowerShell) — installs latest release (`v0.1.4.5`):**
 ```powershell
 irm https://raw.githubusercontent.com/oktin-labs/oktin/main/install.ps1 | iex
 ```
@@ -61,6 +61,20 @@ oktin bench --model qwen3-1.7b --device gpu --runs 2 --json
 echo "Hi" | oktin -q                         # quiet piped stdout for scripts/bots
 echo "Hi" | oktin --json-stream              # NDJSON stream (<think> / <tool_call> parsed)
 ```
+
+### Speculative decoding
+
+Set `OKTIN_SPECULATIVE` for processes you start, or use `--speculative` to override it for one launch. The setting applies to `oktin serve` / `up`, daemons started by `run`, `bench` or piped input, and workers launched by `oktin-edge --worker-bin`. An already running daemon or external worker keeps its own settings.
+
+```bash
+oktin serve --model "$MODEL" --speculative ngram
+oktin run "$MODEL" --speculative off
+oktin serve --device gpu --model "$MODEL" --speculative draft --draft-model "$DRAFT"
+```
+
+The daemon supports `off`, greedy suffix `ngram`, and `draft` with a supplied draft model and CUDA execution. Explicit `off` suppresses both legacy n-gram settings and draft weight loading. Without either new setting, legacy `--speculative-ngram`, `OKTIN_SPECULATIVE_NGRAM=1` and `--draft-model` still apply. No draft is selected automatically.
+
+Edge passes the chosen mode to its child as `OKTIN_SPECULATIVE`. The worker determines which modes it implements, including `mtp` and `dflash2`. The standard daemon rejects those two modes at startup.
 
 ### Local OpenAI / Anthropic Gateway (`oktin-edge`)
 
@@ -98,7 +112,7 @@ Dedicated workers receive a standard IPC request with the original JSON in `prom
 
 The [Qwen4-MoE NVFP4 worker](workers/qwen4/README.md) runs text generation on one CUDA GPU. It uses the worker's own model names, supports streaming chat, and loads packed ModelOpt routed experts directly.
 
-## Measured Benchmarks (`v0.1.4.4`, Q4)
+## Measured Benchmarks (`v0.1.4.5`, Q4)
 
 | Model | Hardware / Backend | Load | TTFT | Decode | Peak RSS / VRAM |
 | :--- | :--- | ---: | ---: | ---: | :---: |

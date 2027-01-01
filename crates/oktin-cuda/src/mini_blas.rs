@@ -75,6 +75,19 @@ mod cuda_impl {
             k: i32,
             stream: *mut c_void,
         ) -> i32;
+
+        fn oktin_mini_blas_q4_w4a16_is_available() -> i32;
+
+        fn oktin_mini_blas_q4_w4a16_prefill(
+            w_q4: *const u8,
+            w_scales_bf16: *const c_void,
+            x: *const f32,
+            out: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 
     #[inline]
@@ -249,6 +262,69 @@ mod cuda_impl {
         }
     }
 
+    /// Returns `true` when the Ampere+ (`sm_80+`) single-kernel W4A16 BF16 Tensor Core
+    /// prefill GEMM is compiled, supported by the active device, and not disabled via
+    /// `OKTIN_CUDA_DISABLE_W4A16=1`.
+    pub fn q4_w4a16_is_available() -> bool {
+        // SAFETY: Pure query with internal atomic caching; takes no pointers.
+        unsafe { oktin_mini_blas_q4_w4a16_is_available() != 0 }
+    }
+
+    /// Device-pointer arguments for [`q4_w4a16_prefill_device`].
+    pub struct Q4W4a16PrefillArgs {
+        pub d_weight_q4: *const u8,
+        pub d_scales_bf16: *const c_void,
+        pub d_x: *const f32,
+        pub d_out: *mut f32,
+        pub m: usize,
+        pub n: usize,
+        pub k: usize,
+        pub stream: *mut c_void,
+    }
+
+    /// Launches the single-kernel Marlin-style W4A16 BF16 Tensor Core Q4_G64 prefill GEMM
+    /// directly on FP32 activations (zero runtime activation quantization) on `args.stream`.
+    ///
+    /// # Safety
+    /// Device pointers must reference valid 16-byte-aligned allocations sized for `w_q4[n, k/2]`,
+    /// `w_scales_bf16[n, k/64]`, `x[m, k]`, and `out[m, n]`, with `k % 64 == 0`. `stream` must
+    /// be null (default stream) or a valid CUDA stream handle.
+    pub unsafe fn q4_w4a16_prefill_device(args: Q4W4a16PrefillArgs) -> i32 {
+        let Q4W4a16PrefillArgs {
+            d_weight_q4,
+            d_scales_bf16,
+            d_x,
+            d_out,
+            m,
+            n,
+            k,
+            stream,
+        } = args;
+        if m == 0 || n == 0 || k == 0 {
+            return 0;
+        }
+        if !k.is_multiple_of(64) {
+            return 1;
+        }
+        let (Ok(mi), Ok(ni), Ok(ki)) = (checked_i32(m), checked_i32(n), checked_i32(k)) else {
+            return 1;
+        };
+        // SAFETY: Caller guarantees device pointers and `stream` are valid for the given
+        // dimensions with `k % 64 == 0`.
+        unsafe {
+            oktin_mini_blas_q4_w4a16_prefill(
+                d_weight_q4,
+                d_scales_bf16,
+                d_x,
+                d_out,
+                mi,
+                ni,
+                ki,
+                stream,
+            )
+        }
+    }
+
     /// Safe host wrapper for BF16 Mini-LLM-BLAS GEMM (`out[m, n] = x[m, k] * w[n, k]^T`).
     pub fn bf16_gemm(
         weight_bf16: &[u16],
@@ -362,8 +438,9 @@ mod cuda_impl {
 
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
-    Q4Dp4aPrefillArgs, bf16_gemm, bf16_gemm_device, bf16_gemm_device_on_stream,
-    q4_dp4a_prefill_device, q4_gemm, q4_gemm_device,
+    Q4Dp4aPrefillArgs, Q4W4a16PrefillArgs, bf16_gemm, bf16_gemm_device, bf16_gemm_device_on_stream,
+    q4_dp4a_prefill_device, q4_gemm, q4_gemm_device, q4_w4a16_is_available,
+    q4_w4a16_prefill_device,
 };
 
 #[cfg(test)]

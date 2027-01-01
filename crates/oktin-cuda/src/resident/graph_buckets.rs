@@ -9,6 +9,93 @@ use std::ffi::c_void;
 /// Default batch-size buckets for resident decode CUDA graph capture.
 pub const DEFAULT_GRAPH_BUCKETS: &[usize] = &[1, 2, 4, 8];
 
+/// Upper bound (4 KiB) for per-step async H2D metadata updates into fixed-address graph slots.
+pub const FIXED_GRAPH_METADATA_BUDGET_BYTES: usize = 4096;
+
+/// Default maximum paged KV blocks tracked per sequence in fixed-address graph metadata.
+/// At `max_bs = 8`, `8 * (64 * 4 + 4 + 4) = 2,112 B <= 4,096 B`.
+pub const DEFAULT_FIXED_MAX_BLOCKS_PER_SEQ: usize = 64;
+
+/// Fixed-address device metadata layout for zero-recapture CUDA graph replay.
+///
+/// Each captured bucket graph binds fixed device pointers for `block_table`, `seq_lens`, and
+/// `token_ids`. At decode step time, only this compact payload (<= 4 KiB) is updated via async
+/// H2D copy; inactive slots point to `zero_page_block_id` (a read-only zero page) so padded
+/// warps never perform out-of-bounds reads or force graph recapture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedGraphSlotLayout {
+    pub max_bs: usize,
+    pub max_blocks_per_seq: usize,
+    pub zero_page_block_id: i32,
+}
+
+impl FixedGraphSlotLayout {
+    pub fn new(max_bs: usize, max_blocks_per_seq: usize, zero_page_block_id: i32) -> Self {
+        Self {
+            max_bs: max_bs.max(1),
+            max_blocks_per_seq: max_blocks_per_seq.max(1),
+            zero_page_block_id,
+        }
+    }
+
+    pub fn block_table_bytes(&self, bucket_bs: usize) -> usize {
+        bucket_bs
+            .saturating_mul(self.max_blocks_per_seq)
+            .saturating_mul(std::mem::size_of::<i32>())
+    }
+
+    pub fn seq_lens_bytes(&self, bucket_bs: usize) -> usize {
+        bucket_bs.saturating_mul(std::mem::size_of::<i32>())
+    }
+
+    pub fn token_ids_bytes(&self, bucket_bs: usize) -> usize {
+        bucket_bs.saturating_mul(std::mem::size_of::<u32>())
+    }
+
+    /// Total H2D metadata bytes required to update a bucket of size `bucket_bs`.
+    pub fn total_h2d_bytes(&self, bucket_bs: usize) -> usize {
+        self.block_table_bytes(bucket_bs)
+            .saturating_add(self.seq_lens_bytes(bucket_bs))
+            .saturating_add(self.token_ids_bytes(bucket_bs))
+    }
+
+    /// Returns `true` when the worst-case `max_bs` metadata payload fits within the 4 KiB budget.
+    pub fn within_h2d_budget(&self) -> bool {
+        self.total_h2d_bytes(self.max_bs) <= FIXED_GRAPH_METADATA_BUDGET_BYTES
+    }
+}
+
+/// Packed per-step host metadata ready for a single async H2D update into fixed GPU pointers
+/// without recapturing the active bucket CUDA graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedGraphStepMetadata {
+    pub bucket_bs: usize,
+    pub active_bs: usize,
+    pub max_blocks_per_seq: usize,
+    pub block_table: Vec<i32>,
+    pub seq_lens: Vec<i32>,
+    pub token_ids: Vec<u32>,
+}
+
+impl FixedGraphStepMetadata {
+    /// Total payload bytes for async H2D transfer into fixed device metadata buffers.
+    pub fn h2d_bytes(&self) -> usize {
+        self.block_table
+            .len()
+            .saturating_mul(std::mem::size_of::<i32>())
+            .saturating_add(
+                self.seq_lens
+                    .len()
+                    .saturating_mul(std::mem::size_of::<i32>()),
+            )
+            .saturating_add(
+                self.token_ids
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+    }
+}
+
 /// Normalized, sorted set of positive batch-size buckets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphBucketPlan {
@@ -94,6 +181,9 @@ pub struct GraphBucketPoolStats {
     pub shared_scratch_bytes: usize,
     pub replays: u64,
     pub fallback_eager: u64,
+    pub metadata_updates: u64,
+    pub recaptures: u64,
+    pub last_h2d_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -127,8 +217,12 @@ pub struct BatchedGraphBucketRegistry {
     plan: GraphBucketPlan,
     entries: Vec<BucketEntry>,
     shared_scratch_bytes: usize,
+    slot_layout: FixedGraphSlotLayout,
     replays: u64,
     fallback_eager: u64,
+    metadata_updates: u64,
+    recaptures: u64,
+    last_h2d_bytes: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -146,12 +240,18 @@ impl BatchedGraphBucketRegistry {
             .map(BucketEntry::new)
             .collect();
         let shared_scratch_bytes = plan.max_bs().saturating_mul(elem_bytes_per_seq);
+        let slot_layout =
+            FixedGraphSlotLayout::new(plan.max_bs(), DEFAULT_FIXED_MAX_BLOCKS_PER_SEQ, 0);
         Self {
             plan,
             entries,
             shared_scratch_bytes,
+            slot_layout,
             replays: 0,
             fallback_eager: 0,
+            metadata_updates: 0,
+            recaptures: 0,
+            last_h2d_bytes: 0,
         }
     }
 
@@ -247,6 +347,63 @@ impl BatchedGraphBucketRegistry {
             .map(|e| (e.graph, e.exec))
     }
 
+    /// Returns the fixed-address metadata slot layout for zero-recapture graph replay.
+    pub fn slot_layout(&self) -> FixedGraphSlotLayout {
+        self.slot_layout
+    }
+
+    /// Packs `{block_table, seq_lens, token_ids}` into the smallest bucket `>= active_bs`
+    /// using `zero_page_block_id` padding for inactive slots, advancing `metadata_updates`
+    /// with zero graph recaptures. Returns `None` (recording an eager fallback) when
+    /// `active_bs == 0`, `active_bs > max_bs`, or slice lengths disagree.
+    pub fn stage_step_metadata(
+        &mut self,
+        active_token_ids: &[u32],
+        active_seq_lens: &[i32],
+        active_block_tables: &[&[i32]],
+    ) -> Option<FixedGraphStepMetadata> {
+        let active_bs = active_token_ids.len();
+        if active_bs == 0
+            || active_seq_lens.len() != active_bs
+            || active_block_tables.len() != active_bs
+        {
+            self.fallback_eager = self.fallback_eager.saturating_add(1);
+            return None;
+        }
+        let max_blocks = self.slot_layout.max_blocks_per_seq;
+        if active_block_tables.iter().any(|b| b.len() > max_blocks) {
+            self.fallback_eager = self.fallback_eager.saturating_add(1);
+            return None;
+        }
+        let bucket_bs = self.select_or_fallback(active_bs)?;
+        if self.slot_layout.total_h2d_bytes(bucket_bs) > FIXED_GRAPH_METADATA_BUDGET_BYTES {
+            self.fallback_eager = self.fallback_eager.saturating_add(1);
+            return None;
+        }
+        let zero_page = self.slot_layout.zero_page_block_id;
+
+        let mut block_table = vec![zero_page; bucket_bs.saturating_mul(max_blocks)];
+        for (row, blocks) in active_block_tables.iter().enumerate() {
+            let dst_start = row * max_blocks;
+            block_table[dst_start..dst_start + blocks.len()].copy_from_slice(blocks);
+        }
+
+        let seq_lens = pad_batch_positions(active_seq_lens, bucket_bs);
+        let token_ids = pad_batch_tokens(active_token_ids, bucket_bs);
+
+        let staged = FixedGraphStepMetadata {
+            bucket_bs,
+            active_bs,
+            max_blocks_per_seq: max_blocks,
+            block_table,
+            seq_lens,
+            token_ids,
+        };
+        self.metadata_updates = self.metadata_updates.saturating_add(1);
+        self.last_h2d_bytes = staged.h2d_bytes();
+        Some(staged)
+    }
+
     /// Returns a snapshot of bucket pool sizing and execution counters.
     pub fn stats(&self) -> GraphBucketPoolStats {
         GraphBucketPoolStats {
@@ -256,6 +413,9 @@ impl BatchedGraphBucketRegistry {
             shared_scratch_bytes: self.shared_scratch_bytes,
             replays: self.replays,
             fallback_eager: self.fallback_eager,
+            metadata_updates: self.metadata_updates,
+            recaptures: self.recaptures,
+            last_h2d_bytes: self.last_h2d_bytes,
         }
     }
 }
@@ -366,6 +526,9 @@ mod tests {
                 shared_scratch_bytes: 8 * 256,
                 replays: 0,
                 fallback_eager: 0,
+                metadata_updates: 0,
+                recaptures: 0,
+                last_h2d_bytes: 0,
             }
         );
 
@@ -398,6 +561,9 @@ mod tests {
                 shared_scratch_bytes: 8 * 256,
                 replays: 2,
                 fallback_eager: 3,
+                metadata_updates: 0,
+                recaptures: 0,
+                last_h2d_bytes: 0,
             }
         );
     }
@@ -412,5 +578,91 @@ mod tests {
             Some((std::ptr::null_mut(), std::ptr::null_mut()))
         );
         drop(reg);
+    }
+
+    #[test]
+    fn fixed_slot_layout_within_4kib_h2d_budget() {
+        let reg = BatchedGraphBucketRegistry::new(GraphBucketPlan::default_plan(), 512);
+        let layout = reg.slot_layout();
+        assert_eq!(layout.max_bs, 8);
+        assert_eq!(layout.max_blocks_per_seq, DEFAULT_FIXED_MAX_BLOCKS_PER_SEQ);
+        assert!(layout.within_h2d_budget());
+        assert!(layout.total_h2d_bytes(8) <= FIXED_GRAPH_METADATA_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn zero_recapture_step_metadata_staging_across_all_4_buckets() {
+        let mut reg = BatchedGraphBucketRegistry::new(GraphBucketPlan::default_plan(), 512);
+        for bs in reg.capture_order_descending() {
+            assert!(reg.record_captured(bs));
+        }
+
+        let s1 = reg
+            .stage_step_metadata(&[101], &[32], &[&[3, 7]])
+            .expect("bucket 1");
+        assert_eq!(s1.bucket_bs, 1);
+        assert_eq!(s1.active_bs, 1);
+        assert_eq!(s1.block_table[0], 3);
+        assert_eq!(s1.block_table[1], 7);
+        assert_eq!(s1.block_table[2], 0);
+        assert!(s1.h2d_bytes() <= FIXED_GRAPH_METADATA_BUDGET_BYTES);
+        assert!(reg.record_replay(s1.bucket_bs));
+
+        let s3 = reg
+            .stage_step_metadata(&[10, 20, 30], &[16, 48, 64], &[&[1], &[2, 3], &[4, 5, 6]])
+            .expect("bucket 4");
+        assert_eq!(s3.bucket_bs, 4);
+        assert_eq!(s3.active_bs, 3);
+        assert_eq!(s3.seq_lens, vec![16, 48, 64, 0]);
+        assert_eq!(s3.token_ids, vec![10, 20, 30, 0]);
+        let row3_start = 3 * s3.max_blocks_per_seq;
+        assert!(
+            s3.block_table[row3_start..row3_start + s3.max_blocks_per_seq]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert!(s3.h2d_bytes() <= FIXED_GRAPH_METADATA_BUDGET_BYTES);
+        assert!(reg.record_replay(s3.bucket_bs));
+
+        let b5_rows: [&[i32]; 5] = [&[1], &[2], &[3], &[4], &[5]];
+        let s5 = reg
+            .stage_step_metadata(&[1, 2, 3, 4, 5], &[8, 9, 10, 11, 12], &b5_rows)
+            .expect("bucket 8");
+        assert_eq!(s5.bucket_bs, 8);
+        assert!(s5.h2d_bytes() <= FIXED_GRAPH_METADATA_BUDGET_BYTES);
+        assert!(reg.record_replay(s5.bucket_bs));
+
+        assert!(
+            reg.stage_step_metadata(&[1, 2], &[8], &[&[1], &[2]])
+                .is_none()
+        );
+
+        let st = reg.stats();
+        assert_eq!(st.captured_buckets, 4);
+        assert_eq!(st.replays, 3);
+        assert_eq!(st.metadata_updates, 3);
+        assert_eq!(st.recaptures, 0);
+        assert_eq!(st.fallback_eager, 1);
+        assert!(st.last_h2d_bytes <= FIXED_GRAPH_METADATA_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn stage_step_metadata_rejects_block_overflow_and_over_4kib_budget() {
+        let mut reg = BatchedGraphBucketRegistry::new(GraphBucketPlan::default_plan(), 512);
+        let too_many_blocks = vec![1i32; DEFAULT_FIXED_MAX_BLOCKS_PER_SEQ + 1];
+        assert!(
+            reg.stage_step_metadata(&[7], &[1024], &[too_many_blocks.as_slice()])
+                .is_none()
+        );
+        assert_eq!(reg.stats().fallback_eager, 1);
+
+        let mut big = BatchedGraphBucketRegistry::new(GraphBucketPlan::new(vec![1, 16]), 512);
+        assert!(!big.slot_layout().within_h2d_budget());
+        let toks = vec![1u32; 9];
+        let lens = vec![16i32; 9];
+        let row = [1i32];
+        let tables = vec![row.as_slice(); 9];
+        assert!(big.stage_step_metadata(&toks, &lens, &tables).is_none());
+        assert_eq!(big.stats().fallback_eager, 1);
     }
 }

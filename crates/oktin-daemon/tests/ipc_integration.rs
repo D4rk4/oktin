@@ -271,3 +271,59 @@ fn test_abrupt_client_disconnect_keeps_daemon_healthy() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn loader_prefix_reuse_follows_the_ipc_connection() {
+    use oktin_ipc::{IpcStream, extract_json_f64};
+    use oktin_protocol::{ZdrMode, ZdrPolicy};
+    use std::io::{BufRead, BufReader, Write};
+
+    const REQUEST: &[u8] =
+        br#"{"id":"cfg","method":"session.config","target_id":"q","prompt":"max_tokens=1"}
+{"id":"q","method":"infer.stream","prompt":"one two three"}
+"#;
+    let path = write_tiny_safetensors("prefix");
+    let mut state = DaemonState::with_loader(
+        HardwareProfile::detect(),
+        Some(open_model_auto(&path).unwrap()),
+        None,
+        "tiny-test-bf16".to_string(),
+    );
+    state.set_zdr_policy(ZdrPolicy::from_flags(
+        ZdrMode::Standard,
+        false,
+        false,
+        true,
+        false,
+        false,
+    ));
+    let state = Arc::new(state);
+    for _ in 0..2 {
+        let (client, server) = IpcStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let shared = Arc::clone(&state);
+        let handler = thread::spawn(move || oktin_daemon::handle_connection(server, shared));
+        let mut reader = BufReader::new(client);
+        for expected in [0.0, 2.0] {
+            reader.get_mut().write_all(REQUEST).unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                match extract_json_string(&line, "event").as_deref() {
+                    Some("pong" | "delta") => continue,
+                    Some("done") => break,
+                    _ => panic!("unexpected response {line}"),
+                }
+            }
+            assert_eq!(extract_json_f64(&line, "cached_tokens"), Some(expected));
+        }
+        drop(reader);
+        handler.join().unwrap();
+    }
+    drop(state);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

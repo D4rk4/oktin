@@ -1592,6 +1592,7 @@ mod tests {
                 down_w: make_w(hidden, inter_dim, 7),
                 down_b: None,
                 has_gate: true,
+                attn_output_gate: false,
                 moe: None,
                 linear_attn: None,
                 kv: HeadMajorKv::default(),

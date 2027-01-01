@@ -1,6 +1,6 @@
 {
   "brand": "Oktin",
-  "version": "0.1.4.4",
+  "version": "0.1.4.5",
   "mascot": "Minimalist flat 2D pangolin (trenggiling) with Rust-orange & amber scales",
   "colors": {
     "primary": "#F97316",

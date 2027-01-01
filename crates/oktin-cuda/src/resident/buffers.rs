@@ -700,11 +700,12 @@ impl DeviceWeight {
         unsafe {
             match self {
                 Self::Bf16(b) => {
-                    if batch_m > 64 && out_dim > 0 && in_dim > 0 {
+                    if batch_m >= 16 && out_dim > 0 && in_dim > 0 {
                         // SAFETY: Caller guarantees `d_x` holds at least `batch_m * in_dim` valid f32
                         // elements, `d_out` holds at least `batch_m * out_dim` writable f32 elements,
                         // and `b` holds the BF16 weight matrix `[out_dim, in_dim]`.
-                        // Benchmarked 1.45x-1.73x faster than `oktin_bf16_gemv_matmul` on RTX 3050 for M > 64.
+                        // Route M >= 16 directly through `select_regime` -> `PrefillTiled` (WMMA Tensor Core)
+                        // so short prompts (e.g. M=30 on A100/L4) avoid falling back to GEMV.
                         crate::mini_blas::bf16_gemm_device(
                             b.as_ptr(),
                             d_x,
@@ -804,6 +805,128 @@ impl DeviceWeight {
         }
         // SAFETY: Caller satisfies all `gemm_batch_dp4a` preconditions.
         unsafe { self.gemm_batch_dp4a(args) }
+    }
+
+    /// Launches the Ampere+ single-kernel W4A16 BF16 Tensor Core prefill GEMM directly on
+    /// FP32 activations (skipping runtime Q8 activation quantization) for `Q4` weights when
+    /// `batch_m >= 64` and `in_dim % 64 == 0`, or the matching BF16 prefill GEMM for `Bf16`
+    /// weights.
+    ///
+    /// # Safety
+    /// Caller must ensure `d_x` (`[batch_m, in_dim]`) and `d_out` (`[batch_m, out_dim]`) are
+    /// valid 16-byte-aligned device buffers, `stream` is the active CUDA stream, and
+    /// `crate::mini_blas::q4_w4a16_is_available()` was verified true for `Q4` weights.
+    #[inline]
+    pub unsafe fn gemm_batch_w4a16_on_stream(
+        &self,
+        d_x: *const f32,
+        d_out: *mut f32,
+        batch_m: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32 {
+        // SAFETY: Caller satisfies all `gemm_batch_w4a16_min_m_on_stream` preconditions.
+        unsafe {
+            self.gemm_batch_w4a16_min_m_on_stream(d_x, d_out, batch_m, out_dim, in_dim, 64, stream)
+        }
+    }
+
+    /// Speculative-verification variant of [`Self::gemm_batch_w4a16_on_stream`] that routes
+    /// small verification batches (`batch_m >= 2`, e.g. `K+1 = 2..=9`) through the Ampere+
+    /// W4A16 BF16 Tensor Core kernel directly on FP32 activations, skipping runtime Q8
+    /// activation quantization and reusing the single Phase 3 W4A16 kernel without binary bloat.
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Self::gemm_batch_w4a16_on_stream`]. Additionally, `stream`
+    /// must match the thread-local active CUDA stream (`oktin_cuda_set_active_stream`) so
+    /// `Bf16` (`batch_m <= 64`) and non-W4A16 fallbacks stay ordered on the same stream.
+    #[inline]
+    pub unsafe fn gemm_batch_w4a16_speculative_on_stream(
+        &self,
+        d_x: *const f32,
+        d_out: *mut f32,
+        batch_m: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32 {
+        // SAFETY: Caller satisfies all `gemm_batch_w4a16_min_m_on_stream` preconditions.
+        unsafe {
+            self.gemm_batch_w4a16_min_m_on_stream(d_x, d_out, batch_m, out_dim, in_dim, 2, stream)
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemm_batch_w4a16_min_m_on_stream(
+        &self,
+        d_x: *const f32,
+        d_out: *mut f32,
+        batch_m: i32,
+        out_dim: i32,
+        in_dim: i32,
+        min_m: i32,
+        stream: *mut c_void,
+    ) -> i32 {
+        if batch_m <= 0 || out_dim <= 0 || in_dim <= 0 {
+            return 0;
+        }
+        match self {
+            Self::Bf16(b) => {
+                if batch_m > 64 {
+                    // SAFETY: Caller guarantees valid device buffers and active `stream`.
+                    unsafe {
+                        crate::mini_blas::bf16_gemm_device_on_stream(
+                            b.as_ptr(),
+                            d_x,
+                            d_out,
+                            batch_m as usize,
+                            out_dim as usize,
+                            in_dim as usize,
+                            stream,
+                        )
+                    }
+                } else {
+                    // SAFETY: Caller guarantees valid device buffers for `batch_m`, `out_dim`, `in_dim`.
+                    unsafe {
+                        oktin_bf16_gemv_matmul(b.as_ptr(), d_x, d_out, batch_m, out_dim, in_dim)
+                    }
+                }
+            }
+            Self::Q4 { data, scales } => {
+                if batch_m >= min_m && (in_dim % 64) == 0 {
+                    // SAFETY: Caller guarantees 16B-aligned buffers, `in_dim % 64 == 0`, and W4A16 support.
+                    unsafe {
+                        crate::mini_blas::q4_w4a16_prefill_device(
+                            crate::mini_blas::Q4W4a16PrefillArgs {
+                                d_weight_q4: data.as_ptr() as *const u8,
+                                d_scales_bf16: scales.as_ptr() as *const c_void,
+                                d_x,
+                                d_out,
+                                m: batch_m as usize,
+                                n: out_dim as usize,
+                                k: in_dim as usize,
+                                stream,
+                            },
+                        )
+                    }
+                } else {
+                    // SAFETY: Caller guarantees valid Q4 weight, scale, input, and output device buffers.
+                    unsafe {
+                        oktin_q4_gemm_prefill(
+                            data.as_ptr() as *const u8,
+                            scales.as_ptr() as *const c_void,
+                            d_x,
+                            d_out,
+                            batch_m,
+                            out_dim,
+                            in_dim,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     #[inline]

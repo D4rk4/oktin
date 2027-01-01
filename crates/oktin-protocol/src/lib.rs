@@ -2,6 +2,8 @@
 //! Zero dependencies on UI, daemon, or execution backends.
 
 pub mod modality;
+mod speculative;
+pub use speculative::SpeculativeMode;
 pub mod structured;
 
 pub use modality::{

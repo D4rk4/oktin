@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
     --allow-unverified) ALLOW_UNVERIFIED="1"; shift ;;
     --version)
       if [[ $# -lt 2 ]]; then
-        echo "Error: --version requires a tag (e.g. v0.1.4.4 or latest)." >&2
+        echo "Error: --version requires a tag (e.g. v0.1.4.5 or latest)." >&2
         exit 1
       fi
       VERSION="$2"
@@ -54,7 +54,7 @@ Options:
   --cpu               Install CPU-only build
   --from-source       Force building from source instead of downloading a pre-built release binary
   --allow-unverified  Allow pre-built binary install without SHA256SUMS.txt verification (insecure)
-  --version TAG       Install a specific release tag (e.g. v0.1.4.4) or 'latest' [default: latest]
+  --version TAG       Install a specific release tag (e.g. v0.1.4.5) or 'latest' [default: latest]
 
 Environment:
   OKTIN_INSTALL_DIR        Destination directory (default: $HOME/.local/bin)

@@ -6,7 +6,7 @@ use oktin_daemon::{
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{IpcClient, IpcServer, Method, Request, default_socket_path, extract_json_string};
 use oktin_loader::open_model_auto;
-use oktin_protocol::{LogLevel, clean_debug_tags, oktin_log};
+use oktin_protocol::{LogLevel, SpeculativeMode, clean_debug_tags, oktin_log};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -24,6 +24,7 @@ use cli::launch::cmd_launch;
 use cli::ops::{cmd_health, cmd_metrics, cmd_monitor, cmd_runs, cmd_schema};
 use cli::parity::cmd_parity;
 use cli::parse_flag_value;
+use cli::speculative::Speculation;
 use cli::zdr::cmd_zdr;
 
 use cli::doctor::{cmd_doctor, cmd_profile, parse_zdr_policy};
@@ -129,12 +130,6 @@ fn cmd_up(args: &[String]) {
         .unwrap_or(oktin_hw::governor::GovernorMode::Auto);
     #[cfg(feature = "cuda")]
     let use_q4_cache = !args.iter().any(|a| a == "--no-cache");
-    #[cfg(feature = "cuda")]
-    let draft_model_path = parse_flag_value(args, "--draft-model").map(PathBuf::from);
-    let speculative_k = parse_flag_value(args, "--speculative-k")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(4);
-    let speculative_ngram = args.iter().any(|a| a == "--speculative-ngram");
     let shed_noise = args.iter().any(|a| a == "--shed-noise")
         || env::var("OKTIN_SHED_NOISE").ok().as_deref() == Some("1");
     let serve_value_flags = [
@@ -148,11 +143,19 @@ fn cmd_up(args: &[String]) {
         "--mode",
         "--memory-guard",
         "--draft-model",
+        "--ctx",
+        "--speculative",
         "--speculative-k",
         "--zdr-mode",
         "--devices",
         "--gpu-split",
     ];
+    let speculation = Speculation::from_args(args, &serve_value_flags);
+    if speculation.mode == Some(SpeculativeMode::Draft) && device_mode == DeviceMode::Cpu {
+        eprintln!("--speculative draft requires CUDA execution");
+        process::exit(1);
+    }
+    let speculative_k = speculation.lookahead.unwrap_or(4).clamp(1, 8);
     let explicit_ctx = match oktin_daemon::parse_ctx_flag(args, &serve_value_flags) {
         Ok(c) => c,
         Err(msg) => {
@@ -333,11 +336,10 @@ fn cmd_up(args: &[String]) {
     raw_state.shed_noise = shed_noise;
     raw_state
         .speculative_ngram
-        .store(speculative_ngram, std::sync::atomic::Ordering::SeqCst);
-    raw_state.speculative_k.store(
-        speculative_k.clamp(1, 8),
-        std::sync::atomic::Ordering::SeqCst,
-    );
+        .store(speculation.ngram, std::sync::atomic::Ordering::SeqCst);
+    raw_state
+        .speculative_k
+        .store(speculative_k, std::sync::atomic::Ordering::SeqCst);
     let state = Arc::new(raw_state);
     state.set_governor_mode(governor_mode);
     state.start_governor_monitor();
@@ -594,7 +596,7 @@ fn cmd_up(args: &[String]) {
                 );
                 state.set_cuda_engine(ce);
                 loaded_max_seq = Some(max_seq);
-                if let Some(ref dpath) = draft_model_path {
+                if let Some(dpath) = speculation.draft.as_deref().map(Path::new) {
                     match load_optional_model_auto(Some(dpath)) {
                         Ok((Some(dloader), _, dname)) => {
                             let dtag = if use_q4 && use_q4_cache {
@@ -623,7 +625,7 @@ fn cmd_up(args: &[String]) {
                                         LogLevel::Warn,
                                         "oktin-daemon",
                                         "draft_cuda_load_failed",
-                                        "draft CUDA load failed ({err}); continuing without speculative decoding."
+                                        "draft CUDA load failed ({err})."
                                     );
                                 }
                             }
@@ -658,6 +660,18 @@ fn cmd_up(args: &[String]) {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    if speculation.mode == Some(SpeculativeMode::Draft)
+        && !state
+            .cuda
+            .draft_engine
+            .lock()
+            .is_ok_and(|draft| draft.is_some())
+    {
+        eprintln!("--speculative draft was requested but no draft engine could be loaded");
+        process::exit(1);
     }
 
     #[cfg(feature = "rocm")]
@@ -982,7 +996,14 @@ fn ensure_daemon_for_task(
         #[cfg(windows)]
         thread::sleep(Duration::from_millis(250));
     }
-    ensure_daemon_running(socket_path, model_arg, device_opt, quant_opt, None)
+    ensure_daemon_running(
+        socket_path,
+        model_arg,
+        device_opt,
+        quant_opt,
+        None,
+        &Speculation::default(),
+    )
 }
 
 fn ensure_daemon_running(
@@ -991,8 +1012,10 @@ fn ensure_daemon_running(
     device_opt: &str,
     quant_opt: &str,
     ctx_opt: Option<usize>,
+    speculation: &Speculation,
 ) -> Result<IpcClient, String> {
     if let Ok(client) = IpcClient::connect_at(socket_path) {
+        speculation.reused();
         return Ok(client);
     }
 
@@ -1027,9 +1050,7 @@ fn ensure_daemon_running(
     if env::var("OKTIN_VERIFY_CACHE").ok().as_deref() == Some("1") {
         cmd.arg("--verify-cache");
     }
-    if env::var("OKTIN_SPECULATIVE_NGRAM").ok().as_deref() == Some("1") {
-        cmd.arg("--speculative-ngram");
-    }
+    speculation.configure(&mut cmd);
     if env::var("OKTIN_SHED_NOISE").ok().as_deref() == Some("1") {
         cmd.arg("--shed-noise");
     }
@@ -1357,17 +1378,29 @@ fn cmd_run(args: &[String]) {
 
     let mut device_override: Option<&str> = None;
     let mut quant_override: Option<&str> = None;
+    let run_value_flags = [
+        "--speculative",
+        "--speculative-k",
+        "--draft-model",
+        "--ctx",
+        "--socket",
+        "--device",
+        "--quant",
+        "--zdr-mode",
+        "--system",
+        "--devices",
+        "--gpu-split",
+    ];
     let mut positional = Vec::new();
-    let mut skip_next = false;
-    for arg in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        match arg.as_str() {
-            "--socket" | "--device" | "--quant" | "--ctx" | "--zdr-mode" | "--system"
-            | "--devices" | "--gpu-split" => {
-                skip_next = true;
+    let mut remaining = args.iter().map(String::as_str);
+    while let Some(arg) = remaining.next() {
+        match arg {
+            "--" => {
+                positional.extend(remaining);
+                break;
+            }
+            flag if run_value_flags.contains(&flag) => {
+                remaining.next();
                 continue;
             }
             "--allow-kv-spill"
@@ -1408,32 +1441,20 @@ fn cmd_run(args: &[String]) {
                 unsafe { std::env::set_var("OKTIN_VERIFY_CACHE", "1") };
                 continue;
             }
-            "--speculative-ngram" => {
-                // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
-                unsafe { std::env::set_var("OKTIN_SPECULATIVE_NGRAM", "1") };
-                continue;
-            }
+            "--speculative-ngram" => continue,
             "--shed-noise" => {
                 // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
                 unsafe { std::env::set_var("OKTIN_SHED_NOISE", "1") };
                 continue;
             }
-            _ if arg.starts_with("--ctx=") => {
+            _ if arg.starts_with("--ctx=") || arg.starts_with("--speculative=") => {
                 continue;
             }
-            _ => positional.push(arg.as_str()),
+            _ => positional.push(arg),
         }
     }
 
-    let run_value_flags = [
-        "--socket",
-        "--device",
-        "--quant",
-        "--zdr-mode",
-        "--system",
-        "--devices",
-        "--gpu-split",
-    ];
+    let speculation = Speculation::from_args(args, &run_value_flags);
     let explicit_ctx = match oktin_daemon::parse_ctx_flag(args, &run_value_flags) {
         Ok(c) => c,
         Err(msg) => {
@@ -1558,6 +1579,7 @@ fn cmd_run(args: &[String]) {
     }
 
     let mut client = if let Some(c) = existing_client {
+        speculation.reused();
         c
     } else {
         let (gpu_avail, gpu_name, gpu_free_mb) = detect_active_gpu_banner();
@@ -1621,6 +1643,7 @@ fn cmd_run(args: &[String]) {
             effective_device,
             chosen_quant,
             explicit_ctx,
+            &speculation,
         ) {
             Ok(c) => c,
             Err(err) => {
@@ -1684,6 +1707,10 @@ fn cmd_run(args: &[String]) {
 }
 
 fn cmd_default(args: &[String]) {
+    let speculation = Speculation::from_args(
+        args,
+        &["--socket", "--system", "--draft-model", "--speculative-k"],
+    );
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
@@ -1716,13 +1743,14 @@ fn cmd_default(args: &[String]) {
             } else {
                 ("cpu", "q4")
             };
-            let mut client = match ensure_daemon_running(&socket_path, &model, dev, quant, None) {
-                Ok(c) => c,
-                Err(err) => {
-                    oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{err}");
-                    process::exit(1);
-                }
-            };
+            let mut client =
+                match ensure_daemon_running(&socket_path, &model, dev, quant, None, &speculation) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        oktin_log!(LogLevel::Error, "oktin-cli", "daemon_start_failed", "{err}");
+                        process::exit(1);
+                    }
+                };
             if !stream_prompt(&mut client, "piped-1", &model, buf.trim(), out_opts) {
                 process::exit(1);
             }
