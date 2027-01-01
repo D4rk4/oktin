@@ -40,7 +40,10 @@ def check_gdn(weights, prefix, c, api, x):
     v = v.reshape(len(x), hv, dv)
     dt = F.softplus(project("a").float() + weight("dt_bias").float())
     decay = (-weight("A_log").float().exp() * dt).exp()
-    beta = project("b").sigmoid().float()
+    b = project("b")
+    beta = torch.special.expit(b.double()).float()
+    if not api.fp32_gates:
+        beta = beta.bfloat16().float()
     state = torch.zeros(hv, dv, dk, device=x.device, dtype=torch.float32)
     outputs = []
     for t in range(len(x)):
@@ -50,7 +53,9 @@ def check_gdn(weights, prefix, c, api, x):
         outputs.append((state * q[t, :, None, :]).sum(-1))
 
     y = torch.stack(outputs).to(x.dtype)
-    y = F.rms_norm(y.float(), (dv,), eps=c.rms_norm_eps).to(x.dtype)
+    y = F.rms_norm(y.float(), (dv,), eps=c.rms_norm_eps)
+    if not api.fp32_gates:
+        y = y.to(x.dtype)
     y = (y * weight("norm.weight")).flatten(1)
     z = project("z").float()
     proj = weight("out_proj.weight")
@@ -100,10 +105,16 @@ def check_gate(delta):
         z[2, 1::2] = -50
         value = y.float()
         inv = torch.rsqrt(value.square().mean(-1, keepdim=True) + delta.eps)
-        normed = (value * inv).bfloat16() * gain
+        unit = value * inv
+        normed = (unit if delta.fp32_gates else unit.bfloat16()) * gain
         expected = (normed.flatten(1) * z.float().sigmoid()).bfloat16()
         actual = delta._gated(y, z)
-        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), n
+        if delta.fp32_gates:
+            # Independent reduction and sigmoid implementations can straddle a BF16 midpoint.
+            torch.testing.assert_close(actual, expected, rtol=.008, atol=1e-9)
+            assert (actual != expected).float().mean() < 1e-4
+        else:
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), n
     print("PASS strided GDN RMSNorm, BF16 gain and sigmoid")
 
 

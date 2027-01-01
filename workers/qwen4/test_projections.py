@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import torch
 import torch.nn.functional as F
 
-from attention import Attention
+from attention import Attention, Positions, index_rotary, rotary
 from model import Mixer, MoE
 from projections import CheckedFP8, output_projection, fixed_panel
 from weights import _gather_order, native
@@ -99,9 +99,72 @@ class ErrorBudget(unittest.TestCase):
             self.assertIs(second.fused_topk, second.oktin_q4_index_topk)
             self.assertEqual(len(second.fused_topk.argtypes), 8)
 
+    def test_qsa_rope_precision_and_tail(self):
+        arange = torch.arange
+        cfg = SimpleNamespace(rope_parameters={"rope_theta": 10000000, "partial_rotary_factor": 0.25},
+                              head_dim=256, indexer_head_dim=128, context=131072, indexer_compress_ratio=4)
+        positions = torch.tensor([0, 3, 65535, 131071])
+        steps = arange(0, 64, 2).float() / 64
+        for precise in (False, True):
+            with (patch.dict(os.environ, OKTIN_Q4_THOR_ROPE=str(int(precise))),
+                  patch("torch.arange", side_effect=lambda *a, device, **kw: arange(*a, **kw))):
+                p = Positions(cfg)
+            freq = 1.0 / (10000000 ** steps) if precise else 10000000 ** -steps
+            self.assertTrue(torch.equal(p.inv_freq, freq))
+            phase = positions.float()[:, None, None] * freq
+            cs = phase.cos().bfloat16(), phase.sin().bfloat16()
+            angles = p.angles(positions)
+            for d in (128, 256):
+                x = torch.linspace(-1, 1, 8 * d).view(4, 2, d).bfloat16()
+                a, b = x[..., :32], x[..., 32:64]
+                if precise:
+                    a, b = a.float(), b.float()
+                cos, sin = cs
+                y = rotary(x, angles)
+                self.assertEqual(y.dtype, x.dtype)
+                self.assertTrue(torch.equal(y[..., :32], (a * cos - b * sin).bfloat16()))
+                self.assertTrue(torch.equal(y[..., 32:64], (b * cos + a * sin).bfloat16()))
+                self.assertTrue(torch.equal(y[..., 64:], x[..., 64:]))
+                if d == 128:
+                    for key in (False, True):
+                        actual = index_rotary(x, angles, key=key)
+                        r = a * cos - (b * sin).bfloat16()
+                        i = (b * cos).bfloat16() + a * sin if key else b * cos + (a * sin).bfloat16()
+                        expected = torch.cat((r.bfloat16(), i.bfloat16(), x[..., 64:]), -1)
+                        self.assertTrue(torch.equal(actual, expected))
+                        self.assertEqual(actual.dtype, x.dtype)
+
+    def test_index_rotation_operands(self):
+        a = Attention.__new__(Attention)
+        a.r, a.i, a.j, a.budget = 4, 4, 128, 4
+        a.raw = torch.zeros(16, 128, dtype=torch.bfloat16)
+        a.pool = torch.zeros(4, 128)
+        a.gains = [None] * 4
+        a._head_norm = lambda x, gain: x
+        a._select = Mock(return_value=torch.zeros(8, 1, dtype=torch.long))
+        angle = torch.linspace(0.1, 1.5, 32).view(1, 1, -1)
+        cs = angle.cos().bfloat16().float(), angle.sin().bfloat16().float()
+        a.positions = SimpleNamespace(ids=torch.arange(16), angles=lambda _: cs)
+        iq = torch.linspace(-1, 1, 4096).view(8, -1).bfloat16()
+        ik = torch.linspace(-1, 1, 1024).view(8, -1).bfloat16()
+        with patch("attention.index_rotary", wraps=index_rotary) as rotate:
+            a._index(iq, ik, torch.arange(8), cs, 8)
+        self.assertEqual([call.kwargs["key"] for call in rotate.call_args_list], [True, False])
+        self.assertEqual(a._select.call_args.args[0].shape, (8, 4, 128))
+        pooled = ik.view(2, 4, 128).float().mean(1).bfloat16()
+        self.assertTrue(torch.equal(a.pool[:2], index_rotary(pooled[:, None], cs, key=True)[:, 0]))
+
+    def test_split_router_requires_thor_and_explicit_opt_in(self):
+        for arch, flag, wanted in (((11, 0), "0", False), ((11, 0), "1", True), ((9, 0), "1", False)):
+            with (patch.dict(os.environ, {"OKTIN_Q4_SPLIT_ROUTER": flag}, clear=True),
+                  patch("weights.C.CDLL", return_value=Mock()),
+                  patch("torch.cuda.get_device_capability", return_value=arch)):
+                self.assertIs(native("stub").split_router, wanted)
+
     def test_mixer_stream_count_scales_each_projection(self):
         mixer = Mixer.__new__(Mixer)
         mixer.n, mixer.h, mixer.eps = 2, 4, 1e-6
+        mixer.fp32_gates = False
         mixer.api = SimpleNamespace(fixed_hc=False, thor=False, oktin_q4_hc_mix=Mock(return_value=0))
         mixer.gain, mixer.inject = 1, True
         mixer.down = torch.eye(8, dtype=torch.bfloat16)
@@ -124,6 +187,29 @@ class ErrorBudget(unittest.TestCase):
             mixer.api.fixed_hc = False
             self.assertTrue(torch.equal(mixer._project(x, weight), x))
             self.assertEqual(panel.call_count, 2)
+
+    def test_router_geometry_and_shared_gate(self):
+        x = torch.eye(4).repeat(3, 1)
+        router = torch.arange(257).float().view(-1, 1).expand(-1, 4).contiguous()
+        router[-1] = -2
+        cfg = SimpleNamespace(num_experts_per_tok=8)
+        for split in (None, False, True):
+            weights = Mock()
+            weights.linear.side_effect = [router, torch.ones(4, 4), torch.ones(4, 2)]
+            experts = Mock(prefill=True, side_effect=lambda rows, ids, probs: rows)
+            api = SimpleNamespace(moe_tail=False)
+            if split is not None:
+                api.split_router = split
+            layer = MoE(weights, "", cfg, api, experts)
+            for n in (1, 7, 12):
+                with patch("model.F.linear", wraps=F.linear) as linear:
+                    out = layer(x[:n])
+                self.assertEqual(len(linear.call_args_list[0].args[1]), 256 if split else 257)
+                _, ids, probs = experts.call_args.args
+                self.assertTrue(torch.equal(ids, torch.arange(255, 247, -1).expand(n, -1)))
+                torch.testing.assert_close(probs.sum(1), torch.ones(n))
+                shared = 2 * F.silu(torch.tensor(1.0)) * torch.tensor(-2.0).sigmoid()
+                torch.testing.assert_close(out, x[:n] + shared)
 
     def test_moe_tail_routing_and_short_path(self):
         # The experts receive real rows first. Padding must not leak into the output.

@@ -69,6 +69,16 @@ def _optional_kernel(api, flag, symbol, pointers):
     return fn
 
 
+def block_fp8_modes(thor):
+    shared = enabled("OKTIN_Q4_FP8_SHARED")
+    gdn = enabled("OKTIN_Q4_FP8_GDN_OUT")
+    if (shared or gdn) and not thor:
+        raise ValueError("block FP8 projections require the Thor vLLM build")
+    if gdn and enabled("OKTIN_Q4_FP8_OUT"):
+        raise ValueError("OKTIN_Q4_FP8_GDN_OUT conflicts with OKTIN_Q4_FP8_OUT")
+    return shared, gdn
+
+
 def native(lib):
     api = C.CDLL(str(lib))
     ptr, integer = C.c_void_p, C.c_int
@@ -103,8 +113,16 @@ def native(lib):
         api.oktin_q4_draft_scores.argtypes = [ptr] * 5 + [integer, integer, ptr]
         api.oktin_q4_draft_scores.restype = integer
     api.thor = torch.cuda.get_device_capability() == (11, 0)
+    api.fp8_shared, api.fp8_gdn_out = block_fp8_modes(api.thor)
     api.fixed_hc = enabled("OKTIN_Q4_FIXED_HC") and api.thor
     api.moe_tail = enabled("OKTIN_Q4_MOE_TAIL") and api.thor
+    api.split_router = enabled("OKTIN_Q4_SPLIT_ROUTER") and api.thor
+    api.fp32_gates = enabled("OKTIN_Q4_FP32_GATES")
+    api.split_gdn = enabled("OKTIN_Q4_SPLIT_GDN") and api.thor
+    api.pad_hc = enabled("OKTIN_Q4_PAD_HC") and api.thor
+    api.fp8_hc = enabled("OKTIN_Q4_FP8_HC")
+    if api.fp8_hc and (not api.pad_hc or not api.fp32_gates or api.fixed_hc):
+        raise ValueError("FP8 HC requires padded HC and FP32 gates on Thor without fixed panels")
     api.batched_pv = enabled("OKTIN_Q4_BATCHED_PV") and api.thor
     api.indexed_fp32_head = enabled("OKTIN_Q4_INDEXED_FP32_HEAD")
     if api.indexed_fp32_head:
@@ -116,6 +134,15 @@ def native(lib):
         api.oktin_q4_screened.argtypes = [ptr] * 4 + [integer] * 3 + [ptr]
         api.oktin_q4_screened.restype = integer
     api.bulk = api.thor and int(os.getenv("OKTIN_PREFILL_CHUNK", "128")) >= 512
+    api.hc_step = enabled("OKTIN_Q4_HC_STEP")
+    if api.hc_step and not (api.bulk and api.fp8_hc):
+        raise ValueError("OKTIN_Q4_HC_STEP requires bulk Thor prefill and FP8 HC")
+    api.prefill_io = enabled("OKTIN_Q4_PREFILL_IO")
+    if api.prefill_io and not (api.bulk and api.fp32_gates and api.fp8_gdn_out):
+        raise ValueError("OKTIN_Q4_PREFILL_IO requires Thor bulk, FP32 gates and block FP8 GDN output")
+    api.fast_index = enabled("OKTIN_Q4_FAST_INDEX") and api.bulk
+    api.fast_qsa = enabled("OKTIN_Q4_FAST_QSA") and api.bulk
+    api.qk_prep = enabled("OKTIN_Q4_QK_PREP") and api.bulk
     api.prefill = api.bulk and hasattr(api, "oktin_q4_has_prefill") and api.oktin_q4_has_prefill()
     if api.prefill:
         api.oktin_q4_prefill.argtypes = api.oktin_q4_moe.argtypes
@@ -132,8 +159,10 @@ def native(lib):
     api.fused_qsa = _optional_kernel(api, "OKTIN_Q4_FUSED_QSA", "oktin_q4_qsa_fused", 6)
     api.verify_qsa = _optional_kernel(api, "OKTIN_Q4_VERIFY_QSA", "oktin_q4_qsa_fused", 6)
     api.fused_topk = _optional_kernel(api, "OKTIN_Q4_FUSED_TOPK", "oktin_q4_index_topk", 5)
-    if api.fused_topk is not None and not _gather_order():
+    if (api.fused_topk is not None or api.fast_index) and not _gather_order():
         api.fused_topk = None
+        api.fast_index = False
+    api.paired_index = enabled("OKTIN_Q4_PAIRED_INDEX") and api.fast_index
     mode = os.getenv("OKTIN_CUDA_NVFP4_MOE", "w4a32")
     if mode not in ("w4a32", "w4a16", "w4a4"):
         raise ValueError("OKTIN_CUDA_NVFP4_MOE must be w4a32, w4a16 or w4a4")

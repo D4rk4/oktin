@@ -70,7 +70,7 @@ class Mtp:
         pos = self.positions.ids[start:end]
         mixed, scale = self.a(x)
         y = self.attn(mixed, pos, self.positions.angles(pos), end, indexed=False)
-        return x[-1:] + y[-1:, None, :] * scale[-1:]
+        return self.a.combine(x[-1:], y[-1:], scale[-1:])
 
     def propose(self, hidden, ids, start):
         """Pair target rows with shifted accepted IDs ending in the anchor token.
@@ -92,6 +92,6 @@ class Mtp:
             rows = slice(offset, offset + 128)
             x = self._attention(hidden[rows], ids[rows], start + offset)
         mixed, scale = self.b(x)
-        x = x + self.mlp(mixed)[:, None, :] * scale
+        x = self.b.combine(x, self.mlp(mixed), scale)
         mixed, _ = self.mixer(x)
         return project(self.api, mixed, self.head).argmax(dim=-1)

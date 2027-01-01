@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from numerics import enabled
-from projections import CheckedFP8, output_projection
+from projections import BlockFP8, CheckedFP8, output_projection
 from weights import attention_tiles, project
 
 
@@ -85,12 +85,39 @@ class Delta:
         self.eps = c.rms_norm_eps
         self.state = torch.zeros(self.hv, self.dv, self.dk, device="cuda", dtype=torch.float32)
         self.inp = weights.linear(prefix, "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")
-        self.tiles = attention_tiles(api, self.inp)
+        self.split_gdn = getattr(api, "split_gdn", False)
+        self.fp32_gates = getattr(api, "fp32_gates", False)
+        self.tiles = attention_tiles(api, self.inp[:-2 * self.hv] if self.split_gdn else self.inp)
+        self.fp8_in = None
+        if enabled("OKTIN_Q4_FP8_QKVZ") and api.bulk:
+            if not self.split_gdn or self.inp.shape != (12352, 2048):
+                raise ValueError("FP8 QKVZ requires split GDN for Qwen4 35B")
+            from gate_math import RowFP8
+            self.fp8_in = RowFP8(self.inp[:-2 * self.hv])
         self.proj = weights.linear(prefix, "out_proj")
-        self.fp8_out = CheckedFP8.prepare(api, self.proj)
+        if getattr(api, "fp8_gdn_out", False):
+            self.fp8_out = BlockFP8(self.proj)
+            self.proj = None
+        else:
+            self.fp8_out = CheckedFP8.prepare(api, self.proj)
         self.conv = Conv(weights.cuda(prefix + "conv1d.weight"), api=api)
         self.rate = -weights.cuda(prefix + "A_log").float().exp()
         self.bias = weights.cuda(prefix + "dt_bias").float()
+        self.fla = None
+        cute = enabled("OKTIN_Q4_CUTE_GDN")
+        if (enabled("OKTIN_Q4_FLA_GDN") or cute) and api.bulk:
+            if self.chunk_gdn is not None or not self.fp32_gates:
+                raise ValueError("FLA requires FP32 gates and replaces CHUNK_GDN")
+            if (self.hk, self.hv, self.dk, self.dv) != (16, 32, 128, 128):
+                raise ValueError("unsupported FLA prefill geometry")
+            if cute:
+                from gate_math import cute_chunk as chunk_gated_delta_rule
+            else:
+                from vllm.third_party.flash_linear_attention.ops.chunk import chunk_gated_delta_rule
+            from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import fused_post_conv_prep
+            self.fla = fused_post_conv_prep, chunk_gated_delta_rule
+            self.a_log = weights.cuda(prefix + "A_log")
+            self.dt_bias = weights.cuda(prefix + "dt_bias")
         self.gain = weights.cuda(prefix + "norm.weight")
         self.gate = {"sigmoid": torch.sigmoid, "silu": F.silu}[c.output_gate_type]
         self.norm_gate = (getattr(api, "oktin_q4_norm_gate", None)
@@ -106,12 +133,50 @@ class Delta:
         self.state.zero_()
         self.conv.history.zero_()
 
+    def _inputs(self, x):
+        if not self.split_gdn:
+            return project(self.api, x, self.inp, self.tiles).split(self.parts, -1)
+        # Checkpoint order in this buffer is A,B. Preserve it when separating
+        # the narrow projection. Use the same GEMM at every verification width.
+        width = sum(self.parts[:2])
+        if (getattr(self, "fp8_in", None) is not None and 128 <= len(x) <= 4096
+                and len(x) % 16 == 0 and x.is_contiguous()):
+            qkvz = self.fp8_in(x)
+        else:
+            qkvz = project(self.api, x, self.inp[:width], self.tiles)
+        rows = F.pad(x, (0, 0, 0, 8 - len(x))) if len(x) < 8 else x
+        ab = F.linear(rows, self.inp[width:])[:len(x)]
+        return qkvz.split(self.parts[:2], -1) + ab.split(self.parts[2:], -1)
+
+    def _beta(self, b):
+        return (b.float().sigmoid() if self.fp32_gates else b.sigmoid().float()).contiguous()
+
+    def _prefill(self, qkv, a, b):
+        prepare, chunk = self.fla
+        q, k, v, log_decay, beta = prepare(qkv, a.contiguous(), b.contiguous(), self.a_log,
+                                            self.dt_bias, self.hk, self.dk, self.dv)
+        # FLA expects log decay and a batch axis. The persistent worker state
+        # stays in [value head, value dim, key dim] across the decode boundary.
+        out, end = chunk(q[None], k[None], v[None], log_decay[None], beta[None],
+                         initial_state=self.state[None], output_final_state=True)
+        self.state.copy_(end[0])
+        return out[0]
+
     def __call__(self, x, *_, rewind=None):
         n = len(x)
-        raw, z, a, b = project(self.api, x, self.inp, self.tiles).split(self.parts, -1)
+        raw, z, a, b = self._inputs(x)
         qkv = self.conv(raw, rewind).contiguous()
+        # A 3968 + 128 split must use the same chunk recurrence throughout.
+        # Swapping to the recurrent decode kernel changes the saved prefix.
+        if self.fla is not None and rewind is None and 128 <= n <= 4096:
+            out = self._prefill(qkv, a, b)
+            if (getattr(self.api, "prefill_io", False) and n >= 512 and n % 16 == 0
+                    and out.is_contiguous() and z.stride(1) == 1 and self.gain.is_contiguous()):
+                from prefill_io import gated_fp8
+                return self.fp8_out.from_packed(*gated_fp8(out, z, self.gain, self.eps, self.gate is F.silu))
+            return output_projection(self.api, self._gated(out, z), self.proj, self.fp8_out)
         decay = (self.rate * F.softplus(a.float() + self.bias)).exp().contiguous()
-        beta = b.sigmoid().float().contiguous()
+        beta = self._beta(b)
         out = x.new_empty((n, self.hv, self.dv))
 
         def advance(count):
@@ -139,6 +204,13 @@ class Delta:
         return output_projection(self.api, self._gated(out, z), self.proj, self.fp8_out)
 
     def _gated(self, out, z):
+        if getattr(self, "fp32_gates", False):
+            if (out.is_cuda and out.shape[1:] == (32, 128) and out.is_contiguous()
+                    and z.stride(1) == 1 and self.gain.is_contiguous()):
+                from gate_math import norm_gate
+                return norm_gate(out, z, self.gain, self.eps, self.gate is F.silu)
+            y = F.rms_norm(out.float(), (out.size(-1),), self.gain.float(), self.eps)
+            return (y.flatten(1) * self.gate(z.float())).to(out.dtype)
         if (self.norm_gate and 512 <= len(out) <= 4096 and out.dtype == z.dtype == torch.bfloat16
                 and out.is_contiguous() and z.stride(1) == 1 and 4096 <= z.stride(0) <= 32768):
             result = z.new_empty(z.shape)
@@ -154,7 +226,21 @@ class Delta:
 def rotary(x, angles):
     cos, sin = angles
     a, b, tail = x.split([cos.size(-1), cos.size(-1), x.size(-1) - 2 * cos.size(-1)], -1)
-    return torch.cat((a * cos - b * sin, b * cos + a * sin, tail), -1)
+    return torch.cat(((a * cos - b * sin).to(x.dtype), (b * cos + a * sin).to(x.dtype), tail), -1)
+
+
+def index_rotary(x, angles, *, key):
+    """Reproduce the observed BF16 product boundaries of QSA prepare on Thor."""
+    cos, sin = angles
+    if cos.dtype == x.dtype:
+        return rotary(x, angles)
+    d = cos.size(-1)
+    a, b, tail = x.split([d, d, x.size(-1) - 2 * d], -1)
+    # One product is materialized before the multiply-add. The compressed
+    # key kernel rounds the cosine product for the imaginary component.
+    real = a * cos - (b * sin).to(x.dtype)
+    imag = (b * cos).to(x.dtype) + a * sin if key else b * cos + (a * sin).to(x.dtype)
+    return torch.cat((real.to(x.dtype), imag.to(x.dtype), tail), -1)
 
 
 class Positions:
@@ -164,12 +250,16 @@ class Positions:
         if width % 2 or width > min(c.head_dim, c.indexer_head_dim):
             raise ValueError("invalid rotary width")
         steps = torch.arange(0, width, 2, device="cuda", dtype=torch.float32) / width
-        self.inv_freq = p["rope_theta"] ** -steps
+        self.thor_rope = enabled("OKTIN_Q4_THOR_ROPE")
+        self.inv_freq = 1.0 / (p["rope_theta"] ** steps) if self.thor_rope else p["rope_theta"] ** -steps
         self.ids = torch.arange(c.context + c.indexer_compress_ratio, device="cuda")
 
     def angles(self, positions):
         phase = positions.float()[:, None, None] * self.inv_freq
-        return phase.cos().bfloat16(), phase.sin().bfloat16()
+        cos, sin = phase.cos().bfloat16(), phase.sin().bfloat16()
+        # Share the rounded table across layers. Widen it once so the
+        # main Q/K rotation can accumulate before converting back to BF16.
+        return (cos.float(), sin.float()) if self.thor_rope else (cos, sin)
 
 
 class Attention:
@@ -200,7 +290,7 @@ class Attention:
         # All accessible slots are overwritten before reading, even after cancellation.
         pass
 
-    def _index(self, iq, ik, pos, angles, limit):
+    def _append_groups(self, ik, pos):
         r = self.r
         self.raw.index_copy_(0, pos, ik)
         offsets = self.positions.ids[:r]
@@ -214,12 +304,19 @@ class Attention:
         rows = (starts[:, None] + offsets).flatten()
         means = self.raw.index_select(0, rows).view(-1, r, self.j).float().mean(1).to(ik.dtype)
         pooled = self._head_norm(means[:, None], self.gains[3])
-        keys = rotary(pooled, self.positions.angles(starts))[:, 0]
+        keys = index_rotary(pooled, self.positions.angles(starts), key=True)[:, 0]
         self.pool.index_copy_(0, blocks, keys.to(self.pool.dtype))
+        return offsets, complete
+
+    def _index(self, iq, ik, pos, angles, limit, compact=False):
+        offsets, complete = self._append_groups(ik, pos)
+        r = self.r
         if limit <= self.budget:
             return None
-        q = rotary(self._head_norm(iq.view(-1, self.i, self.j), self.gains[2]), angles)
+        q = index_rotary(self._head_norm(iq.view(-1, self.i, self.j), self.gains[2]), angles, key=False)
         chosen = self._select(q, complete, limit // r)
+        if compact:
+            return chosen
         rows = (chosen[..., None] * r + offsets).flatten(1)
         # Unfilled top-k slots and the trailing partial block are disjoint.
         tail = complete[:, None] * r + offsets[:-1]
@@ -230,10 +327,15 @@ class Attention:
     def _select(self, q, complete, count):
         n = len(q)
         fn = getattr(self.api, "fused_topk", None)
-        if (fn is not None and 2048 <= n <= 4096 and 512 <= count <= 65536
+        paired = getattr(self.api, "paired_index", False)
+        fast = getattr(self.api, "fast_index", False) and (paired or count > 4096 or fn is None or n < 2048)
+        if ((fast or (fn is not None and n >= 2048)) and 512 <= n <= 4096 and 512 <= count <= 65536
                 and (self.r, self.budget, self.i, self.j) == (4, 2048, 4, 128)
                 and q.dtype == torch.bfloat16 and q.is_contiguous()
                 and complete.dtype == torch.long and complete.is_contiguous()):
+            if fast:
+                from fast_qsa import select
+                return select(q, self.pool[:count], complete, paired=paired)
             keys = self.pool[:count].bfloat16()
             chosen = complete.new_empty((n, 512))
             parts = (count + 4095) // 4096
@@ -273,6 +375,16 @@ class Attention:
         if self.api.thor and self.d == 256 and n < 8:
             x = F.pad(x, (0, 0, 0, 0, 0, 8 - n))
         return norm(x, gain, self.c.rms_norm_eps)[:n]
+
+    def _rotate(self, x, gain, angles):
+        if (getattr(self.api, "qk_prep", False) and 512 <= len(x) <= 4096
+                and x.size(2) == 256 and x.stride(-1) == 1 and x.dtype == torch.bfloat16
+                and gain.numel() == 256 and gain.is_contiguous()
+                and all(angle.shape == (len(x), 1, 32) and angle.is_contiguous()
+                        and angle.dtype == torch.float32 for angle in angles)):
+            from fast_qsa import prepare
+            return prepare(x, gain, angles, self.c.rms_norm_eps)
+        return rotary(self._head_norm(x, gain), angles)
 
     def _sparse(self, q, rows, valid):
         n, width = rows.shape
@@ -332,28 +444,46 @@ class Attention:
         values = gather(self.values, direct or batched_pv)
         return (prob @ values if batched_pv else product(prob, values)).reshape(n, -1)
 
+    def _store_kv(self, k, v, pos, angles):
+        k = self._rotate(k.view(len(pos), self.k, self.d), self.gains[1], angles)
+        self.keys.index_copy_(0, pos, k)
+        self.values.index_copy_(0, pos, v.view(len(pos), self.k, self.d))
+
+    def append_only(self, x, pos, angles):
+        # Same projection geometry, RoPE and pooling as a full call. Only
+        # the last layer is eligible. No later layer needs its attention output.
+        _, k, v, _, ik = project(self.api, x, self.inp, self.tiles).split(self.parts, -1)
+        self._append_groups(ik, pos)
+        self._store_kv(k, v, pos, angles)
+
     def __call__(self, x, pos, angles, limit, indexed=True, rewind=None):
         n = len(x)
         if indexed:
             qg, k, v, iq, ik = project(self.api, x, self.inp, self.tiles).split(self.parts, -1)
-            selection = self._index(iq, ik, pos, angles, limit)
+            compact = (getattr(self.api, "fast_qsa", False) and 512 <= n <= 4096
+                       and (self.h, self.k, self.d, self.r, self.budget) == (16, 2, 256, 4, 2048)
+                       and len(self.keys) <= 1048576)
+            selection = self._index(iq, ik, pos, angles, limit, compact)
         else:
             if limit > self.budget:
                 raise ValueError("dense request exceeds index budget")
+            compact = False
             parts = self.parts[:3]
             qg, k, v = project(self.api, x, self.inp[:sum(parts)], self.tiles).split(parts, -1)
             selection = None
         q, gate = qg.view(n, self.h, 2 * self.d).chunk(2, -1)
-        q = rotary(self._head_norm(q, self.gains[0]), angles)
-        k = rotary(self._head_norm(k.view(n, self.k, self.d), self.gains[1]), angles)
-        self.keys.index_copy_(0, pos, k)
-        self.values.index_copy_(0, pos, v.view(n, self.k, self.d))
+        q = self._rotate(q, self.gains[0], angles)
+        self._store_kv(k, v, pos, angles)
         if selection is None:
             mask = self.positions.ids[:limit] <= pos[:, None]
             y = F.scaled_dot_product_attention(
                 q.transpose(0, 1)[None], self.keys[:limit].transpose(0, 1)[None],
                 self.values[:limit].transpose(0, 1)[None], attn_mask=mask, enable_gqa=True)
             y = y[0].transpose(0, 1).reshape(n, -1)
+        elif compact:
+            from fast_qsa import prefill
+            y = prefill(q, gate, self.keys, self.values, selection, pos)
+            return output_projection(self.api, y, self.proj, self.fp8_out)
         else:
             y = self._sparse(q, *selection)
         return output_projection(self.api, y * gate.reshape(n, -1).sigmoid(), self.proj, self.fp8_out)

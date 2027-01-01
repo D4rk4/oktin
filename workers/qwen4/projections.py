@@ -1,4 +1,4 @@
-"""Opt-in E4M3 prefill, with the original BF16 weight retained for decode."""
+"""Optional E4M3 projections for Qwen4 and fixed-size HC panels."""
 import torch
 import torch.nn.functional as F
 
@@ -22,6 +22,31 @@ def fixed_panel(x, weight):
 def _quantize(x):
     scale = x.abs().amax().float().clamp_min(1e-12) / 448
     return (x.float() / scale).clamp_(-448, 448).to(torch.float8_e4m3fn), scale
+
+
+class BlockFP8:
+    """Qwen4Exp side projections. Pack once and reuse for prefill and decode."""
+    def __init__(self, weight):
+        if (weight.ndim != 2 or weight.dtype != torch.bfloat16
+                or weight.size(0) % 128 or weight.size(1) % 128):
+            raise ValueError("block FP8 requires a BF16 matrix aligned to 128 x 128")
+        from vllm._custom_ops import cutlass_scaled_mm
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import per_token_group_quant_fp8
+        from vllm.utils.deep_gemm import per_block_cast_to_fp8
+
+        w, scales = per_block_cast_to_fp8(weight, block_size=[128, 128], use_ue8m0=False)
+        self.weight, self.scales = w.T, scales.T
+        self.quantize = per_token_group_quant_fp8
+        self.mm = cutlass_scaled_mm
+
+    def __call__(self, x):
+        if x.ndim != 2 or x.dtype != torch.bfloat16 or x.size(1) != self.weight.size(0):
+            raise ValueError("unexpected block FP8 activation shape or dtype")
+        q, scales = self.quantize(x.contiguous(), 128, column_major_scales=True, use_ue8m0=False)
+        return self.from_packed(q, scales)
+
+    def from_packed(self, q, scales):
+        return self.mm(q, self.weight, scale_a=scales, scale_b=self.scales, out_dtype=torch.bfloat16)
 
 
 class CheckedFP8:
@@ -65,6 +90,8 @@ class CheckedFP8:
 
 
 def output_projection(api, x, weight, packed):
+    if isinstance(packed, BlockFP8):
+        return packed(x)
     if (packed is not None and 512 <= len(x) <= 4096 and len(x) % 16 == 0
             and x.is_contiguous() and not torch.cuda.is_current_stream_capturing()):
         return packed.apply(x, weight)

@@ -48,6 +48,10 @@ class Engine:
 
     def warmup(self):
         # Warm up both SDPA and sparse attention outside graph capture.
+        api = self.model.api
+        if (api.fast_index or api.fast_qsa or api.qk_prep
+                or any(getattr(layer.attn, "fla", None) for layer in self.model.layers)):
+            self._warm_prefill()
         self.ids.fill_(0)
         for limit in {min(256, self.c.context), self.c.context}:
             for _ in range(2):
@@ -57,6 +61,38 @@ class Engine:
             self.decode(0, 0)
         self.model.reset()
         torch.cuda.synchronize()
+
+    def _warm_prefill(self):
+        """Compile bulk kernels before serving. Never save a prefix or use request data."""
+        p = self.model.positions
+        n = min(self.chunk, self.c.context)
+        pos = p.ids[:n]
+        x = torch.zeros(n, self.c.hidden_size, dtype=torch.bfloat16, device=pos.device)
+        seen = set()
+        for layer in self.model.layers:
+            attn = layer.attn
+            if type(attn) in seen:
+                continue
+            seen.add(type(attn))
+            attn(x, pos, p.angles(pos), n)
+            if self.model.api.fast_index and hasattr(attn, "_select") and self.c.context >= 4 * 512:
+                width = self.c.context // attn.r
+                q = x.new_zeros(n, attn.i, attn.j)
+                attn._select(q, (pos + 1) // attn.r, width)
+        first = self.model.layers[0]
+        if getattr(self.model.api, "hc_step", False) and n >= 512 and n % 16 == 0:
+            streams, block, scale = first.a.bulk(x[:, None].expand(-1, 4, -1))
+            first.b.bulk(streams, block, scale)
+            dense = streams.contiguous()
+            first.a.bulk(dense, block, scale)
+            first.a.bulk(dense)  # Restart after PLE.
+            if self.model.api.prefill_io:
+                for layer in self.model.layers:
+                    if layer.ple is not None:
+                        layer.ple(dense, torch.zeros_like(pos))
+                        break
+        first.mlp(x)
+        self.model.reset()
 
     def decode(self, token, position):
         self.ids.fill_(token)

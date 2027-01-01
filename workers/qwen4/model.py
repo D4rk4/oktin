@@ -5,13 +5,21 @@ import torch
 import torch.nn.functional as F
 
 from attention import Attention, Conv, Delta, Positions, append_history, stream_norm
-from projections import fixed_panel
+from projections import BlockFP8, fixed_panel
 from weights import Experts, Weights, project
 
 
-def select_experts(logits, k, renorm):
+def select_experts(logits, k, renorm, *, stable=False):
     # Keep checkpoint precision for logits and FP32 for the softmax and expert sum.
-    values, ids = logits.float().softmax(-1).topk(k)
+    if stable and logits.is_cuda and logits.stride(-1) == 1 and (logits.size(1), k) == (256, 8):
+        from gate_math import route
+        return route(logits, renorm)
+    probs = logits.float().softmax(-1)
+    if stable:
+        ids = logits.argsort(dim=-1, descending=True, stable=True)[:, :k]
+        values = probs.gather(-1, ids)
+    else:
+        values, ids = probs.topk(k)
     if renorm:
         values = values / values.sum(-1, keepdim=True)
     return values, ids
@@ -21,33 +29,95 @@ class Mixer:
     def __init__(self, weights, prefix, c, api, inject=True):
         self.api = api
         self.h, self.n, self.eps = c.hidden_size, c.hc_count, c.rms_norm_eps
-        self.gain = (1 + weights.cuda(prefix + "hc_norm.weight").float()).view(self.n, self.h).contiguous()
+        self.fp32_gates = getattr(api, "fp32_gates", False)
+        weight = weights.cuda(prefix + "hc_norm.weight").view(self.n, self.h).contiguous()
+        self.gain = weight if self.fp32_gates else 1 + weight.float()
         names = ["input_mix_weight_down"]
         if inject:
             names.append("block_inject_weight")
         self.down = weights.linear(prefix, *names)
+        self.padded = None
+        if getattr(api, "pad_hc", False) and len(self.down) % 16:
+            self.padded = F.pad(self.down, (0, 0, 0, -len(self.down) % 16))
         self.up = weights.linear(prefix, "input_mix_weight_up")
         if self.up.size(0) != self.n * self.h:
             raise ValueError("invalid hyper-connection output width")
         self.inject = inject
+        self.quantized = None
+        if (getattr(api, "hc_step", False) and inject
+                and (self.n, self.h, len(self.down), self.up.size(1)) != (4, 2048, 260, 256)):
+            raise ValueError("HC step requires 4 x 2048 streams and a 256 + 4 down projection")
+        if getattr(api, "fp8_hc", False):
+            from gate_math import QuantizedHC
+            self.quantized = QuantizedHC(self.down if self.padded is None else self.padded, self.up)
+            # Only the row count and projection identity are used after packing.
+            # Keep views of the packed matrices instead of three BF16 allocations.
+            self.down = self.quantized.w[:len(self.down)]
+            self.padded = self.quantized.w if self.padded is not None else None
+            self.up = self.quantized.u
+
+    def bulk(self, x, block=None, scale=None):
+        from gate_math import activate
+        from hc_step import prepare, reduce_streams
+        from vllm._custom_ops import cutlass_scaled_mm
+
+        x, norm, q, scales = prepare(x, self.gain, self.eps, block, scale)
+        p = self.quantized
+        raw = cutlass_scaled_mm(q, p.w.T, scale_a=scales, scale_b=p.ws.T, out_dtype=x.dtype)
+        low, injection = activate(raw[:, :260])
+        gate = p.up(low)
+        return x, reduce_streams(x, self.gain, norm, gate), injection
 
     def _project(self, x, weight):
+        if getattr(self, "quantized", None) is not None:
+            return self.quantized.up(x) if weight is self.up else self.quantized.down(x)
         if self.api.fixed_hc and len(x) > 8:
             return fixed_panel(x, weight)
         if weight is self.up:
             return F.linear(x, weight)
         return project(self.api, x, weight)
 
-    def __call__(self, x):
-        if x.shape[1:] != (self.n, self.h) or x.dtype != torch.bfloat16:
-            raise ValueError("expected BF16 hyper-connection streams")
-        streams = stream_norm(self.api, x, self.gain, self.eps)
-        low = self._project(streams.flatten(1), self.down) / self.n
+    def normalize(self, x):
+        if not self.fp32_gates:
+            return stream_norm(self.api, x, self.gain, self.eps)
+        if x.is_cuda and self.h == 2048:
+            from gate_math import stream_rms
+            return stream_rms(x.contiguous(), self.gain, self.eps)
+        y = F.rms_norm(x.float(), (self.h,), eps=self.eps)
+        return torch.addcmul(y, y, self.gain.float()).to(x.dtype)
+
+    def combine(self, x, block, scale):
+        if not self.fp32_gates:
+            return x + block.unsqueeze(1) * scale
+        if x.is_cuda and self.h == 2048:
+            from gate_math import combine
+            return combine(x.contiguous(), block.contiguous(), scale)
+        return torch.addcmul(x.float(), block[:, None].float(), scale).to(x.dtype)
+
+    def activate(self, low):
+        if self.fp32_gates and low.is_cuda and self.inject and (self.n, low.size(1)) == (4, 260):
+            from gate_math import activate
+            return activate(low)
+        dtype = low.dtype
+        low = (low.float() if self.fp32_gates else low) / self.n
         scale = None
         if self.inject:
             low, scale = low.split([self.up.size(1), self.n], -1)
             scale = (2 * scale.sigmoid()).unsqueeze(-1)
-        gate = self._project(F.silu(low), self.up).contiguous()
+        return F.silu(low).to(dtype), scale
+
+    def __call__(self, x):
+        if x.shape[1:] != (self.n, self.h) or x.dtype != torch.bfloat16:
+            raise ValueError("expected BF16 hyper-connection streams")
+        streams = self.normalize(x)
+        down = self.padded if len(x) > 8 and getattr(self, "padded", None) is not None else self.down
+        low, scale = self.activate(self._project(streams.flatten(1), down)[:, :len(self.down)])
+        gate = self._project(low, self.up).contiguous()
+        if self.fp32_gates:
+            if x.is_cuda and (self.n, self.h) == (4, 2048):
+                from gate_math import mix
+                return mix(streams, gate), scale
+            return (streams.float() * gate.float().sigmoid().view_as(x)).mean(1).to(x.dtype), scale
         mixed = x.new_empty((len(x), self.h))
         rc = self.api.oktin_q4_hc_mix(streams.data_ptr(), gate.data_ptr(), mixed.data_ptr(),
                                      len(x), self.n, self.h, torch.cuda.current_stream().cuda_stream)
@@ -117,7 +187,13 @@ class Lexical:
         q = stream_norm(self.api, x, self.gain[1], c.rms_norm_eps)
         dot = (k * q).sum(-1, keepdim=True) / math.sqrt(c.hidden_size)
         gated = (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid() * val
-        conv = self.conv(stream_norm(self.api, gated, self.gain[2], c.rms_norm_eps).flatten(1), rewind)
+        source = stream_norm(self.api, gated, self.gain[2], c.rms_norm_eps).flatten(1)
+        if (getattr(self.api, "prefill_io", False) and rewind is None and 512 <= len(x) <= 4096
+                and self.conv.step == 3 and self.conv.w.shape == (4, 8192)
+                and self.conv.w.dtype == x.dtype and x.is_contiguous() and gated.is_contiguous()):
+            from prefill_io import ple_update
+            return ple_update(x, gated, source, self.conv)
+        conv = self.conv(source, rewind)
         return x + (gated + conv.view_as(gated))
 
 
@@ -129,8 +205,23 @@ class MoE:
         self.align_tail = api.moe_tail and getattr(self.experts, "prefill", False) and self.k == 8
         self.renorm = getattr(c, "norm_topk_prob", True)
         self.router = weights.linear(prefix, "gate", "shared_expert_gate")
+        self.prefill_io = experts is None and getattr(api, "prefill_io", False)
+        self.split_router = getattr(api, "split_router", False)
+        self.fp32_gates = getattr(api, "fp32_gates", False)
         self.up = weights.linear(prefix + "shared_expert.", "gate_proj", "up_proj")
         self.down = weights.linear(prefix + "shared_expert.", "down_proj")
+        if experts is None and getattr(api, "fp8_shared", False):
+            self.up = BlockFP8(self.up)
+            self.down = BlockFP8(self.down)
+
+    def _activation(self, both):
+        if self.fp32_gates and both.is_cuda and both.is_contiguous() and both.size(1) % 256 == 0:
+            from gate_math import swiglu
+            return swiglu(both)
+        gate, up = both.chunk(2, -1)
+        if self.fp32_gates:
+            return (F.silu(gate.float()) * up.float()).to(both.dtype)
+        return F.silu(gate) * up
 
     def __call__(self, x):
         n = len(x)
@@ -143,12 +234,26 @@ class MoE:
         else:
             # Use the same projection geometry for every short verification width.
             rows = F.pad(x, (0, 0, 0, 8 - n)) if n < 8 else x
-        logits = F.linear(rows, self.router)[:len(x)]
-        probs, ids = select_experts(logits[:, :-1], self.k, self.renorm)
+        if self.split_router:
+            # On Thor the extra output column changes the BF16 reduction
+            # for the entire router, including the eighth expert's logit.
+            logits = F.linear(rows, self.router[:-1])[:len(x)]
+            shared_gate = F.linear(rows, self.router[-1:])[:len(x)]
+        else:
+            both = F.linear(rows, self.router)[:len(x)]
+            logits, shared_gate = both[:, :-1], both[:, -1:]
+        probs, ids = select_experts(logits, self.k, self.renorm, stable=self.fp32_gates)
         routed = self.experts(x, ids, probs)
-        gate, up = F.linear(x, self.up).chunk(2, -1)
-        shared = F.linear(F.silu(gate) * up, self.down)
-        out = routed + logits[:, -1:].sigmoid() * shared
+        if isinstance(self.up, BlockFP8):
+            shared = self.down(self._activation(self.up(x)))
+        else:
+            shared = F.linear(self._activation(F.linear(x, self.up)), self.down)
+        if (self.prefill_io and 512 <= n <= 4096 and routed.size(1) == 2048
+                and routed.is_contiguous() and shared.is_contiguous() and routed.dtype == torch.bfloat16):
+            from prefill_io import add_shared
+            out = add_shared(routed, shared, shared_gate.sigmoid())
+        else:
+            out = routed + shared_gate.sigmoid() * shared
         return out[:n] if n < len(x) else out
 
 
@@ -169,15 +274,34 @@ class Layer:
         if self.ple:
             self.ple.reset()
 
+    def bulk(self, carry, ids, pos, angles, limit, indexed, capture, kv_only=False):
+        # Combine at the *next* mixer so that its RMS and quantization can use
+        # the rounded residual while it is still in registers. PLE consumes it first.
+        x, block, scale = carry
+        if self.ple:
+            if block is not None:
+                x = self.a.combine(x, block, scale)
+            x = self.ple(x, ids, None)
+            block = scale = None
+        x, mixed, scale = self.a.bulk(x, block, scale)
+        if kv_only:
+            self.attn.append_only(mixed, pos, angles)
+            return None
+        if capture is not None:
+            capture.append(mixed)
+        out = self.attn(mixed, pos, angles, limit, indexed)
+        x, mixed, scale = self.b.bulk(x, out, scale)
+        return x, self.mlp(mixed), scale
+
     def __call__(self, x, ids, pos, angles, limit, indexed=True, capture=None, rewind=None):
         if self.ple:
             x = self.ple(x, ids, rewind)
         mixed, scale = self.a(x)
         if capture is not None:
             capture.append(mixed)
-        x = x + self.attn(mixed, pos, angles, limit, indexed, rewind=rewind).unsqueeze(1) * scale
+        x = self.a.combine(x, self.attn(mixed, pos, angles, limit, indexed, rewind=rewind), scale)
         mixed, scale = self.b(x)
-        return x + self.mlp(mixed).unsqueeze(1) * scale
+        return self.b.combine(x, self.mlp(mixed), scale)
 
 
 class Model:
@@ -197,6 +321,8 @@ class Model:
                 self.layers.append(Layer(w, c, i, api, self.positions))
                 if i % 4 == 3:
                     print(f"loaded {i + 1}/{c.num_hidden_layers} layers", flush=True)
+        self.cache_only = (getattr(api, "prefill_io", False) and api.hc_step
+                           and isinstance(self.layers[-1].attn, Attention))
 
     def reset(self):
         for layer in self.layers:
@@ -217,13 +343,27 @@ class Model:
             if isinstance(layer.attn, Delta):
                 yield layer.attn.state
 
-    def __call__(self, ids, pos, limit, indexed=True, layers=None, verify=False, rewind=None):
+    def __call__(self, ids, pos, limit, indexed=True, layers=None, verify=False, rewind=None, *, kv_only=False):
+        if kv_only and (not self.cache_only or not indexed or verify or rewind is not None or layers is not None):
+            raise ValueError("state-only calls require indexed prefill without layer capture")
         angles = self.positions.angles(pos)
         x = self.embed.index_select(0, ids)[:, None].expand(-1, self.c.hc_count, -1)
         aux = []
+        bulk = (getattr(self.api, "hc_step", False) and rewind is None and 512 <= len(ids) <= 4096
+                and len(ids) % 16 == 0)
+        if bulk:
+            carry = x, None, None
         for i, layer in enumerate(self.layers):
             capture = aux if layers and i in layers else None
-            x = layer(x, ids, pos, angles, limit, indexed, capture, rewind)
+            if bulk:
+                carry = layer.bulk(carry, ids, pos, angles, limit, indexed, capture,
+                                   kv_only=kv_only and i == len(self.layers) - 1)
+            else:
+                x = layer(x, ids, pos, angles, limit, indexed, capture, rewind)
+        if kv_only:
+            return None
+        if bulk:
+            x = self.layers[-1].b.combine(*carry)
         mixed, _ = self.mixer(x if verify else x[-1:])
         fp32 = indexed and self.api.indexed_fp32_head
         if layers is not None and self.screened_head is not None:

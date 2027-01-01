@@ -63,10 +63,25 @@ Check [synthetic results and limits](LONG_CONTEXT.md#fused-sparse-prefill-on-tho
 
 ### Thor experiments on the 35B-A3B checkpoint
 
-The controls below are independent. Each defaults to off. Use the SM_110a bridge and bulk settings above for the measured paths. See [measurements and limitations](LONG_CONTEXT.md#thor-experiments-with-4096-token-chunks) before choosing a configuration. The programming gate is 320 passing cases in a single 400-case run.
+Each control defaults to off. The table lists dependencies. Use the SM_110a bridge and bulk settings above for the measured paths. See [measurements and limitations](LONG_CONTEXT.md#thor-experiments-with-4096-token-chunks) before choosing a configuration. The programming gate is 320 passing cases in a single 400-case run.
 
 | Setting | Scope | Arithmetic and requirements |
 | --- | --- | --- |
+| `OKTIN_Q4_SPLIT_ROUTER=1` | MoE on Thor | Run the shared gate separately from the expert projection. Keep the same weights, BF16 output and FP32 softmax. This changes rounding and selected experts. |
+| `OKTIN_Q4_FP32_GATES=1` | HC, GDN and MoE | Use Triton for FP32 gate math on the 35B shapes. Round the mixed streams, residual sum, gated RMS result and shared SwiGLU once each. Route ties to the lower expert ID. |
+| `OKTIN_Q4_PAD_HC=1` | HC on Thor | Pad the 260-column down projection to 272 above eight rows. Discard padding before splitting off the four injection logits. |
+| `OKTIN_Q4_SPLIT_GDN=1` | GDN on Thor | Project QKVZ and the two 32-column gates separately. Use the checkpoint's A and B semantics and eight-row gate GEMM for short verification. |
+| `OKTIN_Q4_FLA_GDN=1` | GDN bulk | Use the installed Qwen4Exp build's FLA operators. Requires FP32 gates. Rewind and decode still use the native recurrent kernel. |
+| `OKTIN_Q4_CUTE_GDN=1` | GDN bulk | Use the same preparation followed by the CuTe DSL chunk operator. Takes precedence over FLA. Both modes require the same installed build and reject `OKTIN_Q4_CHUNK_GDN=1`. |
+| `OKTIN_Q4_FP8_HC=1` | Hyper-connection mixers | Opt into 128 × 128 block FP8 down and MXFP8 up on the Qwen4Exp Thor build. Requires its mjolnir, FlashInfer and vLLM operators, FP32 gates, padded HC and no fixed panels. Leaves GDN QKVZ precision unchanged. |
+| `OKTIN_Q4_HC_STEP=1` | Thor prefill, 512–4096 rows aligned to 16 | Combine the residual update, stream RMS and block FP8 packing. Requires FP8 HC. Verification and rewind keep their existing paths. |
+| `OKTIN_Q4_PREFILL_IO=1` | Thor prefill, 512–4096 rows | Fuse GDN output packing, shared-expert addition and the dilated PLE convolution with their adjacent operations. Requires FP32 gates and block FP8 GDN output. With HC step, skip unused last-layer outputs outside snapshots and draft history. See the [AGX1 measurements](LONG_CONTEXT.md#agx1-prefill-with-fewer-intermediate-tensors). |
+| `OKTIN_Q4_FP8_QKVZ=1` | GDN bulk | Requires split GDN. Use E4M3 per row and per output channel for 128–4096 QKVZ rows aligned to 16. Keep A, B and small inputs in BF16. Requires extra weight memory. |
+| `OKTIN_Q4_FAST_INDEX=1` | QSA index, 512–4096 rows | Triton scores, the installed vLLM persistent top-k operator, group ID ordering above the cutoff and a scan for the earliest ties. Up to 512 MiB of score storage. Keeps the native fused path for small indexes when possible. |
+| `OKTIN_Q4_PAIRED_INDEX=1` | Fast index only | Diagnostic for a different sum over the four heads. May change the selected groups. Leave off for native equivalence. |
+| `OKTIN_Q4_FAST_QSA=1` | QSA bulk | Use compact group IDs, online softmax, BF16 probability tiles and the FP32 output gate. No expanded table of token IDs. Requires Triton. |
+| `OKTIN_Q4_QK_PREP=1` | Main QSA Q and K | Fuse RMS normalization and rotation on 256-wide heads with `OKTIN_Q4_THOR_ROPE=1`. The rotated prefix has 64 features. |
+| `OKTIN_Q4_THOR_ROPE=1` | Target and any draft sharing its QSA positions | Use reciprocal frequencies and a BF16 trig table with FP32 products. Reproduce the distinct product rounding seen in the Thor QSA index queries and compressed keys. This experimental arithmetic is specific to the measured reference. |
 | `OKTIN_Q4_FIXED_HC=1` | Hyper-Connection projections above eight rows | Pad the final panel to 128 rows and accumulate both matrix products into FP32. Keep BF16 rounding at the mixer boundaries. Short blocks still use their original reductions. |
 | `OKTIN_Q4_STRICT_GEMM=1` | Worker process | Prefer cuBLASLt. Disable both reduced-precision BF16 reductions and split-K before graph capture. This also changes GEMMs outside the mixer. Requires the tuple setter tested on PyTorch 2.14. |
 | `OKTIN_Q4_MOE_TAIL=1` | Grouped W4A32 prefill, 9–1023 rows, top-8 | Pad router input to 1024 rows and compute at least 512 expert rows. Discard padding before returning the layer output. Adds work on short suffixes. |
@@ -74,6 +89,8 @@ The controls below are independent. Each defaults to off. Use the SM_110a bridge
 | `OKTIN_CUDA_NVFP4_MOE=w4a4` | Routed experts, all widths | Use FlashInfer 0.7.4 and NVIDIA CUTLASS DSL 4.8.0 with a writable JIT cache. Replaces W4A32. Changes activation precision. |
 | `OKTIN_Q4_CHUNK_GDN=1` | 512–4096 prefill rows | Use a Triton WY solve with 32-token chunks and FP32 state. Requires a writable Triton cache. Rewind and decode use the native recurrence. |
 | `OKTIN_Q4_FP8_OUT=1` | GDN and sparse-attention output projections | Quantize input and weight to E4M3 for aligned bulk calls outside graph capture. Fall back to BF16 if a sampled row exceeds 5% relative L2 error. |
+| `OKTIN_Q4_FP8_SHARED=1` | Target MoE shared expert | Use vLLM block E4M3 for the combined gate/up and the down matrix at every width on Thor. Leaves router, shared gate, routed experts and draft unchanged. |
+| `OKTIN_Q4_FP8_GDN_OUT=1` | GDN output only | Use vLLM block E4M3 for prefill, verification and decode on Thor. Independent of QKVZ. Incompatible with `OKTIN_Q4_FP8_OUT=1`. |
 | `OKTIN_Q4_BATCHED_PV=1` | Indexed attention, 2–8 rows | Keep QK per token. Gather V by KV head, then batch the value product across tokens. When both options are enabled, a successful fused verification kernel takes priority. |
 | `OKTIN_Q4_VERIFY_QSA=1` | Indexed attention, 1–8 rows | Fuse gather, QK, softmax and PV with BF16 QK rounding before scaling. The anchor uses the same kernel at every verification width. |
 

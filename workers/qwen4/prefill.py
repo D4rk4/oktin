@@ -86,13 +86,20 @@ def prefill(model, prompt, chunk, indexed, draft=None, cache=None, tenant=None):
         end = min(i + chunk, length)
         pos = model.positions.ids[i:end]
         tokens = ids[i-start:end-start]
+        # A non-snapshot chunk outside the sliding draft window only supplies
+        # state to later tokens. Keep both cache snapshots and the entire tail.
+        snapshot = end == length or (cache is not None and end == boundary)
+        if (not snapshot and indexed and (draft is None or end <= left)
+                and getattr(model, "cache_only", False)):
+            model(tokens, pos, end, indexed, kv_only=True)
+            continue
         if draft is None:
             result = model(tokens, pos, end, indexed)
         else:
             result, features = model(tokens, pos, end, indexed, layers, False)
             if end > left:
                 parts.append(features)
-        if end == length or (cache is not None and end == boundary):
+        if snapshot:
             hidden = None
             if parts:
                 hidden = torch.cat(parts)

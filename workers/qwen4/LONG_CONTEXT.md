@@ -1,8 +1,231 @@
 # Qwen4 MoE on Jetson AGX Thor at 128K
 
+The [AGX1 prefill measurements](#agx1-prefill-with-fewer-intermediate-tensors) include a single run with **326/400** and **22.7618 s** to first content on a cold 131072-token prompt. Earlier experiments below isolate precision and performance changes.
+
+## Gate arithmetic and compact attention on AGX1
+
+The January 2027 experiments use a single client, the RadixArk NVFP4 35B-A3B checkpoint, context 262144, DFlash2 up to seven proposals, greedy decoding and thinking disabled. The benchmark checks the token IDs of 14 prompts, runs three short requests and measures the time to the first nonempty HTTP response fragment of a 131072-token prompt with zero cached tokens. Four generated programs have 100 checks each. The two thresholds apply to one configuration.
+
+| HTTP run | Cold TTFT (s) | Repeat (s) | Paint | Deps | Log | Limit | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Archived vLLM | 24.8681 | — | 23 | 97 | 100 | 100 | 320 |
+| W4A4, FP32 gates and FLA | 30.5990 | 0.0710 | 24 | 100 | 15 | 100 | 239 |
+| W4A4, FP32 gates, CuTe DSL, E4M3 QKVZ and fused main Q/K | 27.9437 | 0.0722 | 7 | 81 | 15 | 100 | 203 |
+
+Neither run passed the quality floor or the cold TTFT threshold. Both had six exact document answers. Median code generation was 104.94 and 102.26 tokens/s respectively. These are individual runs. The faster combination lost 36 checks. Its dependency program started with the targets only and omitted the transitive closure of prerequisites.
+
+Use the served worker's ordinary checkpoint and tokenizer settings, single-tenant prefix cache and the following environment for the first Oktin row. Warmup compiles bulk operators on zero rows and resets the recurrent states before accepting traffic. These runs keep the worker's existing chunk boundaries. No question-specific suffix optimization is used.
+
+```sh
+export OKTIN_CONTEXT=262144 OKTIN_PREFILL_CHUNK=4096 OKTIN_SPECULATIVE=dflash2
+export OKTIN_CUDA_NVFP4_MOE=w4a4 OKTIN_Q4_VERIFY_QSA=1 OKTIN_Q4_SCREENED_HEAD=1
+export OKTIN_Q4_FUSED_QSA=1 OKTIN_Q4_FUSED_TOPK=1 OKTIN_Q4_INDEXED_FP32_HEAD=1
+export OKTIN_Q4_SPLIT_ROUTER=1 OKTIN_Q4_SPLIT_GDN=1 OKTIN_Q4_FP32_GATES=1
+export OKTIN_Q4_PAD_HC=1 OKTIN_Q4_THOR_ROPE=1 OKTIN_Q4_FAST_QSA=1 OKTIN_Q4_FAST_INDEX=1
+export OKTIN_Q4_FLA_GDN=1 VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=512
+```
+
+For the second row, replace the GDN backend and enable the two prefill changes.
+
+```sh
+unset OKTIN_Q4_FLA_GDN
+export OKTIN_Q4_CUTE_GDN=1 OKTIN_Q4_FP8_QKVZ=1 OKTIN_Q4_QK_PREP=1
+```
+
+On the second profile the prepared main Q matched the reference on the last block. The input projections and caches still differ from the vLLM setup. In particular, both Oktin runs keep the main KV cache in BF16. The second profile quantizes QKVZ with a scale per activation row and per output channel. It leaves the small A/B projection, HC projections and shared expert weights in BF16. The live test does not isolate those effects.
+
+### What the arithmetic checks establish
+
+The differential check below uses the default W4A32 expert implementation, the gate, index and projection switches above and the installed low-level reference operators. Every comparison uses identical local inputs on both sides. A full HTTP request can diverge upstream of these operations.
+
+* **Routing.** On the last 4096 rows of layer zero, 2166 rows had equal eighth and ninth logits with the joined projection. Compared with FP64 GEMM rounded through FP32 to BF16, joining the shared gate changed expert sets on 714 rows. Splitting it reduced this to two. The stable router matched the ordered top eight from the reference on all rows of the split projection.
+* **GDN.** Widening B before sigmoid reduced mean absolute error against the FP32 reference from 0.000828826 to 9.76e-9. A gated RMS test on the convolution's V slice gave zero differing BF16 elements. The reference overwrites its input, so it receives a private copy. This comparison isolates normalization and the gate from differences between recurrent and chunked evaluation.
+* **HC.** Per-stream normalization, gated mixing and residual injection matched the three reference operators element for element on these rows. The normalized projection output and the updated residual are still BF16. Sigmoids, the four products and their sum, and the residual multiply-add use FP32.
+* **Indexer.** With identical prepared Q and compressed K, all 2097152 slots matched the original CUDA selector, including order. In one run the new selector took 10.94 ms, the old one 26.28 ms and the reference 5.63 ms. These are isolated timings. Compact attention took 18.56 ms including the output gate, versus 35.78 ms for the previous sparse core alone and 15.64 ms for the BF16 reference with gating. Relative L2 error against the latter was 1.48e-5.
+
+One selection differed from vLLM in the first profile. At row 1061 group 25543 beat 2419 by one FP32 step under the native left-to-right reduction. The FP64 scores on the same inputs favored 2419 by about 1.07e-6. Pairing heads 0+2 and 1+3 produced a tie, resolved to 2419. This removed that discrepancy but changed one slot against the native selector. On the CuTe DSL and E4M3 input variant, a different row (1794) still differed under both summation orders. Keep `OKTIN_Q4_PAIRED_INDEX` off when preserving the native order.
+
+The new sparse path applies tiled online softmax from Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra and Christopher Ré, [FlashAttention](https://arxiv.org/abs/2205.14135). The index uses the installed persistent top-k operator only for the threshold. A scan reconstructs the native order above the threshold and takes the earliest tied IDs. It still materializes transient score tiles up to 512 MiB. No claim about total DRAM traffic follows from these latency measurements.
+
+### Isolating the GDN changes
+
+The second profile's `bench_parity.py` run saves the incoming layer-zero convolution history and state, then restores both before each variant. The table compares each output with BF16 QKVZ and FLA on the same last block, even though the incoming state came from the second profile. The router sees the new output after HC injection and the next mix.
+
+| Change on 4096 rows | Relative L2, output | Relative L2, state | Changed expert sets |
+|---|---:|---:|---:|
+| CuTe DSL only | 0.00364 | 0.00278 | 345 |
+| E4M3 QKVZ only | 0.01497 | 0.02501 | 815 |
+| Both | 0.01503 | 0.02504 | 805 |
+
+These are local sensitivity measurements. The errors interact, so the two individual counts do not add up to the joint count.
+
+### Chunk boundary regression
+
+`bench_mixer.py --mode strict --first-layer` compares 4096 rows with the same rows split into 3968 and 128. Use W4A32, `OKTIN_Q4_MOE_TAIL=1`, the FP32 gate settings above and either chunk backend. The old 512-row cutoff silently switched the last 128 rows back to the recurrent decode implementation. With FLA this changed 362789 of 1048576 final stream elements and 524278 of 524288 state entries. The projection's convolution history still matched. Keeping the same chunk backend from 128 rows, and preserving E4M3 on aligned tails when enabled, removed all differences in that test for FLA and CuTe DSL. Rewind and one-to-eight-row verification retain the native recurrence.
+
+This boundary fix was tested separately after the two HTTP measurements. It is not a new end-to-end score. In particular, the strict W4A32 test establishes first-layer parity at that specific split, without a guarantee about arbitrary block sizes or W4A4 routing.
+
+### BF16 QKVZ with the corrected GDN boundary
+
+The HTTP runs below kept the split QKVZ projection in BF16. They used CuTe DSL prefill, FP32 gates, W4A4, the compact index and sparse attention and fused main Q/K preparation. The code suffixes have 105, 95, 103 and 108 tokens after the last complete chunk. None exercises the 128-row cutoff, so these numbers cannot measure that fix in isolation.
+
+| HC projections | Cold TTFT (s) | Repeat (s) | Paint | Deps | Log | Limit | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 27.3862 | 0.0714 | 8 | 52 | 6 | 26 | 92 |
+| Block FP8 down, MXFP8 up, original split-K | 29.6966 | 0.0389 | 7 | 41 | 4 | 0 | 52 |
+| Block FP8 down, MXFP8 up, aligned split-K | 28.5145 | 0.0716 | 8 | 52 | 14 | 100 | 174 |
+
+All three configurations missed both thresholds. The four programs are separate generations with 100 checks each. The 400 checks do not represent 400 independent generations. Changing the first HC mixer to match the reference is insufficient to predict the score.
+
+For BF16 HC the stored logits agreed on **243/256** top choices. All 13 disagreements occurred at a top-two margin of at most 1.125 in vLLM. The first different token in each task also matched the first difference seen when re-encoding the served Oktin answer. On identical final hidden rows the indexed FP32 head agreed with 254/256 reference winners. Projecting those same rows with a single-row BF16 linear layer reproduced all 256 reference vectors exactly. The screened head agreed with the full FP32 head on all 256 candidate rows. Rounding the candidate logits to BF16 gave 242/256 matches.
+
+| Task | Top-1 matches | First difference (zero-based) | Rank of vLLM token in Oktin | KL (nats) |
+|---|---:|---:|---:|---:|
+| paint | 61/64 | 15 | 2 | 0.02158 |
+| deps | 59/64 | 12 | 4 | 0.05146 |
+| log | 61/64 | 35 | 9 | 0.12450 |
+| limit | 62/64 | 18 | 2 | 0.02401 |
+
+### Replaying the same token IDs
+
+Use separate processes and fresh directories. Set `CK` to the same pinned RadixArk snapshot with its tokenizer-compat directory. For Oktin set `Q4_ENCODER_SHA256` and `OKTIN_NATIVE` as for the worker. Start with the first HTTP profile above. Change only the following options for the BF16 QKVZ comparison. Keep the 14 HTTP prompts unchanged.
+
+```sh
+export OKTIN_Q4_CUTE_GDN=1 OKTIN_Q4_FLA_GDN=0 OKTIN_Q4_FP8_QKVZ=0
+export OKTIN_Q4_QK_PREP=1 OKTIN_Q4_FP8_HC=0
+python3 bench_logits.py ids.json
+```
+
+Capture the reference in the Qwen4Exp vLLM image with its usual Thor FP8 settings. This uses a single offline sequence, eager execution, no speculative sampling, a 10 GiB KV allocation, 8192-token prefill chunks and full unmasked BF16 logits. The served vLLM benchmark used DFlash2, a screened head and a larger KV allocation. The diagnostic sequence has its own greedy continuation and provides no HTTP timing or new sandbox score.
+
+```sh
+export VLLM_ENABLE_V1_MULTIPROCESSING=0 QWEN4EXP_LM_HEAD_SCREENED=0
+export QWEN4EXP_SIDE_FP8=1 QWEN4EXP_SIDE_FP8_SKIP=self_attn.indexer.index_qk_proj
+export QWEN4EXP_HC_FP8=1 QWEN4EXP_SKINNY_GEMM=hc_down,hc_up
+export MJOLNIR_MXFP8_TACTIC=256:8 VLLM_MOE_SKIP_PADDING=1
+export VLLM_DISABLED_KERNELS=CutlassFP8ScaledMMLinearKernel
+python3 bench_reference.py ids.json ref --steps 64
+```
+
+Return to the Oktin environment. Keep the same `ref` files for both comparisons.
+
+```sh
+python3 bench_logits.py bfrows --reference ref
+python3 bench_isolate.py ref bfrows --hc-only
+python3 bench_isolate.py ref bfrows
+OKTIN_Q4_FP8_HC=1 MJOLNIR_MXFP8_TACTIC=256:8 python3 bench_logits.py hcrows --reference ref
+```
+
+Each saved reference prompt must match the pinned HTTP token IDs. The hook discards incomplete prefill rows and verifies that all retained argmaxes exactly reproduce vLLM's sampler output. At position i Oktin consumes the prompt and the first i vLLM tokens, even if an earlier prediction differed. KL is computed from full-vocabulary softmax distributions in the reference-to-Oktin direction. The head control replaces only the input to the final vocabulary projection with vLLM's hidden vector. The layer controls use positions 1–63 because position zero is a prefill row with a different GEMM shape. Route changes count two runs of the **Oktin** router on the two recorded inputs, without assuming that either recorded the actual vLLM route IDs. Retain the local tensor files for debugging only.
+
+### Layer and width controls
+
+The layer-zero attention input already differs before GDN. On the 252 decode rows, the relative L2 distance was 1.1113% in BF16. Substituting only FP8 down gave 1.0791%, only MXFP8 up gave 0.7316% and both gave exactly zero. With these same inputs and BF16 QKVZ the first GDN output differed by 3.0668% for CuTe and 3.0664% for FLA. Replacing just the GDN output projection with a block FP8 product reduced those errors to 2.4200% and 2.4184%. Rounding the state to BF16 at chunk and decode boundaries gave 3.0554% and 3.0513% with the regular BF16 output projection. These are isolated replay controls.
+
+On 10080 pairs of layer and decode step the recorded Oktin MoE outputs replayed exactly. Feeding the reference inputs instead changed the selected expert set of the Oktin router on 6011 pairs. Median per-layer relative L2 fell from 40.54% to 1.619%. Replacing the two shared expert GEMMs with block FP8 on those same fixed inputs reduced the median to 0.641%, with a decrease on all 40 layers. The worker keeps the shared expert in BF16 by default.
+
+| GDN | HC | Top-1 out of 256 | Mean KL (nats) | Top-5 overlap |
+|---|---|---:|---:|---:|
+| CuTe | BF16 | 243 | 0.05539 | 81.33% |
+| CuTe | FP8 | 246 | 0.05621 | 82.11% |
+| FLA | BF16 | 243 | 0.05676 | 82.34% |
+| FLA | FP8 | 245 | 0.05188 | 82.03% |
+
+For the two FLA controls disable CuTe and enable FLA, leaving all other options unchanged. Run the following in the FP8 HC profile for the layer-zero GDN and verification-width probes. The latter reconstructs the residual streams from saved inputs and outputs, seeds the lexical token history and skips rows still affected by missing convolution history. Its columns are the layer, boundary, valid rows, self-replay mismatches, old width-dependent changes and current changes.
+
+```sh
+export OKTIN_Q4_FP8_HC=1 MJOLNIR_MXFP8_TACTIC=256:8
+python3 bench_gdn_replay.py ref hcrows
+python3 bench_hc_width.py ref hcrows
+python3 -m unittest test_hc_precision test_logits
+```
+
+The original HC down kernel picked four splits for one token and eight for a verification block. This changed 12 of 17568 valid rows across ten mixers, including differences in the injection coefficients or the mixed stream. The FP8 HC option now uses the single-token reduction for all one-to-eight-row projections. The local width check compares exactly, with no tolerance. Neither diagnostic alters QKVZ.
+
+In the synthetic width regression the old two-row case already differed from running each anchor alone at 50 output elements of the 256-column down projection. The new test compares every width 2–8 with one-row projections, for both 256 and 272 columns. The captured 81-mixer replay went from 12 to zero changed rows. This addresses a distinct width dependency in the optional FP8 HC profile. It cannot explain the earlier BF16 HC losses.
+
+After fixing the reduction, the first differences with vLLM in the served answers agreed with the single-token control in all four cases over the 64-token window. For deps the previous server chose a seventh-ranked token at position 12. For limit it chose a second-ranked token at position 25 even though all 64 single-token choices matched vLLM. The new limit program retained the first decision on duplicate requests and passed 100/100. The overall run still missed both thresholds. The measurements are individual runs and the change in short-block arithmetic does not establish a prefill speedup.
+
+### Independent block FP8 side projections
+
+These opt-in paths use the installed Qwen4Exp vLLM operators on Thor. Pack the BF16 matrix once with a floating-point scale per 128 × 128 block. Quantize contiguous activations to E4M3 per token and group of 128 features with column-major scales. Use CUTLASS scaled matrix multiplication with BF16 output. Neither scale is rounded to a power of two. Both paths apply to prefill, speculative verification and decode. They do not use the older, sampled per-tensor prefill mode.
+
+* `OKTIN_Q4_FP8_SHARED` changes the shared gate/up and down matrices on the 40 target MoE layers. Routing, the scalar shared gate, activation, W4A4 experts and draft stay unchanged.
+* `OKTIN_Q4_FP8_GDN_OUT` changes only the output matrix in the 30 GDN layers. It does not change the recurrent state, QKVZ, A/B or the sparse attention output. Combining this switch with `OKTIN_Q4_FP8_OUT=1` is an error.
+
+Start with the first HTTP environment above and apply these common overrides. Start a fresh worker for each row and replay all 14 HTTP requests in their original order. Check ID digests before each run. Leave the two switches off for the baseline.
+
+```sh
+export OKTIN_Q4_FLA_GDN=0 OKTIN_Q4_CUTE_GDN=1 OKTIN_Q4_QK_PREP=1
+export OKTIN_Q4_FP8_HC=1 MJOLNIR_MXFP8_TACTIC=256:8
+export OKTIN_Q4_FP8_QKVZ=0 OKTIN_Q4_FP8_OUT=0
+export OKTIN_Q4_FP8_SHARED=0 OKTIN_Q4_FP8_GDN_OUT=0
+```
+
+| Shared | GDN out | Cold (s) | Repeat (s) | Paint | Deps | Log | Limit | Total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | BF16 | 28.5285 | 0.0717 | 8 | 52 | 14 | 100 | 174 |
+| FP8 | BF16 | 28.3468 | 0.0368 | 7 | 99 | 13 | 26 | 145 |
+| BF16 | FP8 | 28.2098 | 0.0531 | 100 | 100 | 26 | 100 | **326** |
+| FP8 | FP8 | 28.3462 | 0.0721 | 36 | 99 | 13 | 100 | 248 |
+
+Only the GDN-only change cleared the 320/400 quality floor. It still missed the archived 24.8681 s vLLM cold TTFT by 3.3417 s. Its records program treated a trailing backslash as a literal at a chunk boundary. Both runs with the shared option reached the 1536-token limit on paint. The scorer evaluated the first fenced program in every response, using the same sandbox and the unchanged [400 checks](bench_cases.py). All four runs had six exact document answers. No speedup is inferred from differences of a few tenths of a second in a single series.
+
+Use `python3 -m unittest test_block_fp8` for the switch, shape and graph checks. For the matched-input controls use `bench_isolate.py` and `bench_gdn_replay.py` with both switches off and the corresponding BF16 side-projection rows. Set the switches as in each row before running `python3 bench_logits.py OUTPUT --reference ref` in a fresh process. Each continuation consumes the reference tokens regardless of the previous prediction.
+
+The replay uses four continuations of 64 positions. The baseline uses the saved FP8 HC, BF16 QKVZ rows from the earlier single-token control. The three new runs replay the same vLLM tokens in separate processes. Agreement counts compare the greedy ID over all 248320 scores. KL is the mean in nats, reference to candidate.
+
+| Profile | Paint | Deps | Log | Limit | Total / 256 | Mean KL | Top-5 overlap |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BF16 sides | 62 | 59 | 61 | 64 | 246 | 0.056210 | 82.11% |
+| Shared FP8 | 62 | 60 | 58 | 62 | 242 | 0.051467 | 83.12% |
+| GDN out FP8 | 63 | 60 | 59 | 62 | 244 | 0.054841 | 82.19% |
+| Both FP8 | 62 | 59 | 61 | 61 | 243 | 0.057195 | 81.48% |
+
+Top-1 agreement is not a pass criterion. Of the 16 task and profile pairs, 15 had a different first token somewhere in the 64-step window. In each case the HTTP response and the single-step target first departed from the vLLM continuation at the same position, with the same selected ID. The remaining case, baseline limit, kept the whole reference prefix.
+
+For each MoE layer, feed 252 recorded decode activations from each run to the same one-token split router. Compare the sets of eight IDs, ignoring order. Switching on shared FP8 alongside GDN FP8 changes no set at layer 0, 53 at layer 1 and 5698 of 10080 across the model. The relative L2 distance of layer-zero MoE output to vLLM drops from 3.94% to 3.77%, yet the final hidden distance rises from 35.64% to 36.54%. This replay observes the sensitivity of the Oktin router to upstream arithmetic. It does not expose vLLM's internal IDs.
+
+A separate CUDA event profile of the GDN-only replay averaged 902.79 ms per full model block of 4096 tokens over blocks 5–31 (zero-based). The first block and the first large-index block at index 4 have substantial initialization costs. QSA took 278.07 ms including 177.99 ms for compact attention and 65.45 ms for selection. HC mixing and residual updates took 237.03 ms. GDN took 194.34 ms including 16.80 ms for the output. MoE took 162.49 ms including 136.10 ms for the routed experts. The profile includes instrumentation overhead. Use HTTP to measure TTFT.
+
+### AGX1 prefill with fewer intermediate tensors
+
+Keep the common overrides from the block FP8 comparison above, including BF16 QKVZ and BF16 shared experts. Enable only the GDN output among the two side projections. Keep the native index reduction order. The middle row below uses the new index, sparse attention and HC step. The final row also enables the GDN, shared addition, PLE and last-layer changes.
+
+```sh
+export OKTIN_Q4_FP8_GDN_OUT=1 OKTIN_Q4_FP8_SHARED=0 OKTIN_Q4_FP8_QKVZ=0
+export OKTIN_Q4_PAIRED_INDEX=0 OKTIN_Q4_HC_STEP=1 OKTIN_Q4_PREFILL_IO=1
+```
+
+| AGX1 HTTP profile | Cold TTFT (s) | Repeat (s) | Median code tok/s | Paint | Deps | Log | Limit | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| vLLM, archived | 24.8681 | 0.3549 | 128.36 | 23 | 97 | 100 | 100 | 320 |
+| Previous GDN output FP8 run | 28.2098 | 0.0531 | — | 100 | 100 | 26 | 100 | 326 |
+| HC step and compact QSA changes | 25.4646 | 0.0530 | 102.72 | 100 | 100 | 26 | 100 | 326 |
+| Also enable `OKTIN_Q4_PREFILL_IO` | **22.7618** | 0.0553 | 105.36 | 100 | 100 | 26 | 100 | **326** |
+
+Both new workers passed the token ID check on all 14 inputs. Each produced the same 14 response texts and cache hit counts as the previous GDN output FP8 run, including six exact document answers. The first long input had zero cached tokens and the repeat had 131072. The final cold TTFT was 2.1063 s below the archived reference. Each row represents one HTTP series. These numbers do not estimate run-to-run variance. Code decoding remains slower than vLLM and the records task still fails 74 checks.
+
+The following isolated CUDA measurements compare the previous implementation with each change on 4096 rows. HC and QSA use checkpoint data. The other three use synthetic inputs. Times are in milliseconds.
+
+| Operation | Previous | New | What changed |
+|---|---:|---:|---|
+| HC update and mixing | 3.747 | 2.623 | Carry the residual into the next mixer, save four FP32 inverse RMS values per token and reconstruct the rounded normalized streams during mixing. |
+| Index, 32768 groups | 10.794 | 9.330 | Order the returned IDs above the cutoff and stop scanning once the earliest ties fill the remaining slots. |
+| Sparse attention | 17.616 | 13.870 | Pipeline three stages and omit the extra K/V tile when the last group is complete. |
+| GDN norm, gate and packing | 0.646 | 0.343 | Feed the rounded gate output directly to E4M3 packing. |
+| Shared expert addition | 0.376 | 0.202 | Keep BF16 product rounding before adding to the routed output. |
+| Dilated PLE | 17.446 | 1.148 | Read four taps from history and source directly and combine both residual additions before storing. |
+
+For 32 chunks of 4096 tokens the 80 HC mixers each avoid a 64 MiB normalized BF16 write and a 64 MiB read for packing. This accounts for 160 GiB of writes and 160 GiB of reads. Combining the residual with the next RMS avoids another 156 GiB of reads across 78 boundaries per chunk. Mixing reads the residual in place of the old normalized tensor. The inverse RMS array costs 64 KiB per mixer per chunk. These are tensor byte counts before caching and kernel overhead. No hardware DRAM counter was used. Releasing redundant BF16 HC weights after packing freed 993 MiB by shape. Worker allocation at startup fell from 50.73 to 49.76 GiB.
+
+The index still stores up to 512 MiB of scores. On the measured final slice of layer 3, the tie scan visited 323.1 MiB of that matrix. All 2097152 selected IDs, their order and the BF16 attention output matched the preceding compact path. For the early chunks, the last target layer writes K/V and both index caches before returning. With a 2048-token sliding draft window and prefix caching, 30 chunks can skip the last attention result and MLP. The boundary and endpoint chunks still produce complete snapshots. Smaller chunks and arbitrary suffixes use the actual window and snapshot boundaries.
+
+For focused checks on Thor with the checkpoint and native bridge available, run `python3 -m unittest test_hc_step test_fast_qsa test_prefill_io test_prefix` from this directory. The tests cover exact low-precision boundaries, ties, partial groups, convolution history and the first visible suffix after a cache-only append.
+
 ## Reducing memory traffic on AGX1
 
-The quality floor for the four long-context programs is **320/400** in one run. Each program gets 100 checks. Only the vLLM reference clears the floor in this HTTP comparison. No experimental mode below qualifies for rollout.
+This earlier comparison predates the precision and prefill changes above. Each of the four long-context programs gets 100 checks. Only the vLLM reference in the following table reached **320/400**.
 
 The target is RadixArk/Qwen4-35B-A3B-NVFP4 with RadixArk/Qwen4-35B-A3B-Dflash2, up to seven proposals, greedy decoding, thinking off, one client and 262144 context slots. We replayed the same 14 HTTP bodies and checked all token ID digests against [bench_long.py](bench_long.py). Each cold prompt had 131072 tokens and zero cache hits. These are first-content times with weights loaded. Cold input rate is prompt length divided by TTFT. Code rate is the median decode rate over the four programs. Changes in their lengths and draft acceptance affect that rate.
 
@@ -200,6 +423,27 @@ The first run reproduced all 11 long outputs from the 294/400 replay. It retaine
 In the last two runs the cache reused 126976 versus 130944 tokens on four requests. The two schedules produced identical text, token counts, finish reasons and speculation counts for all 14 requests, including 765 of 1023 proposals accepted on code. The first-token time for the painting task fell from 2.5778 s to 0.5228 s with the longer reuse. Equality of decoded text does not establish equality of all logits. Each row represents a single run on a shared device. The two aligned schedules agreed on this fixture and scored below the earlier strict-only run at 255/400. These comparisons change several options at once. No setting met the 320/400 deployment floor.
 
 The expanded worker suite passed 78 tests, including a BF16 MTP fallback check. The HTTP measurements used DFlash2. The only subsequent runtime change protects the MTP draft, which has no grouped-prefill capability flag. CPU tests detected 39 of 41 mutations in the changed runtime lines. The two survivors selected axis 2 instead of −2 on a rank-four tensor and returned a full-length view instead of the original tensor.
+
+## Comparing the arithmetic on identical inputs
+
+The standalone `bench_parity.py` compares the last 4096 rows of the first 131072 tokens of the fixed dependency prompt. It needs the installed Qwen4Exp build of vLLM (0.34.0rc1.dev1133+g647a76866), Triton, the CUDA bridge and the checkpoint. The default worker is independent of vLLM. The experimental fast index, FLA and CuTe DSL prefill options import low-level operators from this build.
+
+Run in a fresh process with `CK`, `Q4_ENCODER_SHA256` and `OKTIN_NATIVE` set. Leave the other numerical options at their defaults.
+
+```sh
+OKTIN_PREFILL_CHUNK=4096 OKTIN_Q4_FUSED_TOPK=1 OKTIN_Q4_FUSED_QSA=1 \
+  VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=512 python3 bench_parity.py
+```
+
+On AGX1 the joined 257-output router and separate 256-output router selected different expert sets on 656 rows. Scoring the same logits with PyTorch and vLLM changed zero sets, including 2170 ties across the cutoff. The joined and separate projections differed from a double-precision product rounded through FP32 to BF16 on 655 and 3 rows respectively. A split-router replay scored 177/400. Leave it disabled.
+
+On layer 3, identical prepared index tensors yielded identical sets. Starting from the same projections, the original preparation displaced 5266 groups across 3417 rows. The order of rounding at rotation matters. For the real component round the sine product first. For the imaginary component round the sine product on queries and the cosine product on compressed keys. The probe reports the two components separately, in the order neither product, left only, right only, both. These boundaries were observed on this compiler and device. Check them again when changing either.
+
+The Thor option reproduced all 4096 sets after passing through the worker's streaming index. One index query component outside the rotated prefix still differed. Against a double-precision rotation and score on every 16th row, the reference displaced 354 groups, the default 394 and fully widened rotation 306. This check starts at the BF16-normalized input and covers only rotation and scoring. It does not measure generated answer quality.
+
+The control from the earlier W4A4, screened-head, short-QSA and stable-suffix experiment scored 230 (22/100/8/100) in 45.8799 s to first token. Adding only `OKTIN_Q4_THOR_ROPE=1` to that configuration scored 248 (38/100/10/100) in 48.9511 s on AGX1. We checked all 14 HTTP prompt digests. The first 131072-token request reused zero tokens. The repeat reused the entire prompt and took 71.6 ms to first token. The code generation median was 94.61 tokens/s. These are single runs. Neither configuration meets the joint quality and latency requirements.
+
+On the identical final block in the differential test, scoring and selecting took 26.25 ms in Oktin and 5.84 ms in vLLM. Sparse BF16 attention with the same indices took 34.43 ms versus 15.56 ms. The latter includes the output gate. An FP8 KV microbenchmark with unit scales took 13.69 ms in vLLM. These timings exclude projections, key preparation and all HTTP overhead.
 
 ## Earlier SM_110a bulk prefill experiments
 

@@ -10,9 +10,8 @@ import os
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 
-from attention import Positions, stream_norm
+from attention import Positions
 from bench_long import cases
 from codec import Codec
 from model import Layer, Mixer
@@ -21,10 +20,11 @@ from weights import Weights, config, native
 
 
 def stages(mixer, x):
-    normalized = stream_norm(mixer.api, x, mixer.gain, mixer.eps)
-    down = mixer._project(normalized.flatten(1), mixer.down) / mixer.n
-    low, _ = down.split([mixer.up.size(1), mixer.n], -1)
-    activation = F.silu(low)
+    normalized = mixer.normalize(x)
+    proj = mixer.padded if mixer.padded is not None and len(x) > 8 else mixer.down
+    raw = mixer._project(normalized.flatten(1), proj)[:, :len(mixer.down)]
+    down = (raw.float() if mixer.fp32_gates else raw) / mixer.n
+    activation, _ = mixer.activate(raw)
     mixed, _ = mixer(x)
     return {"norm": normalized, "down": down, "silu": activation, "mix": mixed}
 

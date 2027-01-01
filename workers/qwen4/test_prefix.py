@@ -81,6 +81,39 @@ class PrefixTest(unittest.TestCase):
             torch.testing.assert_close(hidden.flatten(), expected)
         return self.cache.hit
 
+    def test_dead_outputs_exclude_both_snapshots_and_draft_window(self):
+        class ShortTail(IndexedTarget):
+            cache_only = True
+
+            def __call__(self, *args, kv_only=False, **kwargs):
+                result = super().__call__(*args, **kwargs)
+                if kv_only:
+                    skipped.append(args[2])
+                    return None
+                return result
+
+        skipped = []
+        self.model = ShortTail()
+        self.run_prompt(self.prompt, draft=Sliding(1))
+        # Boundary 16 needs features 11..15, so chunks ending at 12 and 16 survive.
+        self.assertEqual(skipped, [4, 8])
+        self.assertEqual(self.run_prompt(self.prompt, draft=Sliding(1)), 20)
+        self.assertEqual(self.run_prompt(self.prompt[:16], draft=Sliding(1)), 16)
+        self.assertEqual(self.run_prompt(self.prompt[:17], draft=Sliding(1)), 16)
+        self.assertEqual(skipped, [4, 8])
+        self.run_prompt(self.prompt, tenant="new")
+        self.assertEqual(skipped[2:], [4, 8, 12])
+        self.assertEqual([p.end for p in self.cache.points], [16, 20])
+        # A chunk ending exactly at the left edge contributes no draft rows.
+        draft = Sliding(1)
+        draft.window = 5
+        skipped.clear()
+        self.run_prompt(self.prompt, tenant="edge", draft=draft)
+        self.assertEqual(skipped, [4, 8, 12])
+        skipped.clear()
+        self.run_prompt(self.prompt, indexed=False, draft=draft)
+        self.assertEqual(skipped, [])
+
     def test_exact_aligned_tail_and_rejection(self):
         draft = Sliding(1)
         self.assertEqual(self.run_prompt(self.prompt, draft=draft), 0)
