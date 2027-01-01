@@ -2232,6 +2232,19 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_retains_history_when_a_one_byte_budget_is_increased() {
+        let mut engine = make_test_engine();
+        attach_test_moe(&mut engine);
+        engine.configure_moe_prewarm(1, oktin_protocol::ZdrMode::Standard);
+        engine.forward_logits(&[1], 0);
+
+        // A one-byte budget cannot fit this expert, but its activation still
+        // becomes useful as soon as the caller increases the budget.
+        engine.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Standard);
+        assert!(engine.prewarm_hot_experts(8192) > 0);
+    }
+
+    #[test]
     fn warm_start_profiles_are_memory_only_validated_and_disabled_by_strict_zdr() {
         let mut engine = make_test_engine();
         attach_test_moe(&mut engine);
