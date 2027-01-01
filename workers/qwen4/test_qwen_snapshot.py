@@ -326,7 +326,9 @@ class SnapshotTest(unittest.TestCase):
         for end, changed, layers, window in ((0, saved, (1,), 5), (33, saved, (1,), 5),
                                              (7, {**saved, "unexpected": torch.zeros(1)}, (1,), 5),
                                              (7, saved, (1, 2), 5), (7, saved, (1,), 4),
-                                             (7, saved, None, None)):
+                                             (7, saved, None, None),
+                                             (7, saved, (1,), 0), (7, saved, (1, 1), 5),
+                                             (7, saved, (3,), 5), (7, saved, None, 5)):
             with self.subTest(end=end, layers=layers, window=window):
                 target = Target()
                 before = [t.clone() for t in buffers(target)]

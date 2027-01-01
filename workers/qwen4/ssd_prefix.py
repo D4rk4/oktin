@@ -16,7 +16,7 @@ from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 
 from weight_memo import sha256_file as _digest, weight_digests
-from qwen_snapshot import restore_tensors, snapshot_tensors
+from qwen_snapshot import host_snapshot, restore_tensors, snapshot_tensors
 
 
 _VERSION = "oktin-qwen4-v1"
@@ -211,7 +211,7 @@ class DiskPrefixes:
             views = snapshot_tensors(model, point, indexed=key[1])
             if sum(t.nbytes for t in views.values()) > self.quota:
                 return
-            tensors = {k: t.detach().contiguous().cpu() for k, t in views.items()}
+            tensors = {k: host_snapshot(t) for k, t in views.items()}
             key_hash = _key(self.profile, key, tokens[:point.end])
             with self._lock() as directory:
                 self._cleanup()
