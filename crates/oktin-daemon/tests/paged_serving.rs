@@ -439,6 +439,71 @@ fn real_daemon_mixed_streams_cancel_and_context_limits() {
         Some(2.0),
         "{stats}"
     );
+    assert_eq!(
+        extract_json_f64(&stats, "inference_completed_requests"),
+        Some(3.0),
+        "{stats}"
+    );
+    assert_eq!(
+        extract_json_f64(&stats, "inference_cached_tokens"),
+        Some(0.0),
+        "{stats}"
+    );
+    assert_eq!(
+        extract_json_f64(&stats, "inference_output_tokens"),
+        Some(10.0),
+        "{stats}"
+    );
+    assert_eq!(
+        extract_json_f64(&stats, "inference_ttft_samples"),
+        Some(3.0),
+        "{stats}"
+    );
+    assert_eq!(
+        extract_json_f64(&stats, "inference_active_requests"),
+        Some(0.0),
+        "{stats}"
+    );
+    assert_eq!(
+        extract_json_f64(&stats, "inference_queued_requests"),
+        Some(0.0),
+        "{stats}"
+    );
+    assert_eq!(
+        extract_json_f64(&stats, "inference_kv_blocks_occupied"),
+        Some(0.0),
+        "{stats}"
+    );
+    assert!(!stats.contains("a b c d"));
+
+    for format in ["json", "prometheus"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_oktin"))
+            .args(["metrics", "--format", format, "--socket"])
+            .arg(&daemon.socket)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        if format == "json" {
+            assert_eq!(
+                extract_json_f64(&text, "oktin_inference_available"),
+                Some(1.0),
+                "{text}"
+            );
+            assert_eq!(
+                extract_json_f64(&text, "oktin_inference_completed_requests"),
+                Some(3.0),
+                "{text}"
+            );
+        } else {
+            assert!(text.contains("oktin_inference_available 1\n"), "{text}");
+            assert!(
+                text.contains("oktin_inference_completed_requests 3\n"),
+                "{text}"
+            );
+        }
+        assert!(!text.contains("a b c d"));
+    }
 }
 
 #[cfg(feature = "kv-ssd")]
@@ -486,7 +551,18 @@ fn ssd_restore_survives_process_restart_and_respects_scope() {
             "--kv-cache-scope",
             scope,
         ]);
-        cached_turn(&mut client, "test", ch)
+        let result = cached_turn(&mut client, "test", ch);
+        send(
+            &mut client,
+            request("metrics", Method::MemoryStats, None, None),
+        );
+        let metrics = read(&mut client);
+        assert_eq!(
+            extract_json_f64(&metrics, "inference_cached_tokens"),
+            Some(result.0 as f64),
+            "{metrics}"
+        );
+        result
     };
     let cold = run("a", "a");
     assert_eq!(cold.0, 0);

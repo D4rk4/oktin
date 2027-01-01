@@ -9,6 +9,7 @@ pub mod noise_shed;
 pub mod profiles;
 pub mod progress;
 pub mod rocm_loader;
+pub mod telemetry;
 
 use oktin_core::{CoreError, TransformerEngine};
 use oktin_hw::HardwareProfile;
@@ -409,6 +410,7 @@ pub struct DaemonState {
     pub json_mode: AtomicBool,
     pub speculative_ngram: AtomicBool,
     pub speculative_adaptive: AtomicBool,
+    pub(crate) inference: telemetry::InferenceTelemetry,
     pub speculative_k: AtomicUsize,
     pending_session_configs: Mutex<HashMap<(u64, String), String>>,
     pub governor_mode: Mutex<oktin_hw::governor::GovernorMode>,
@@ -484,6 +486,7 @@ impl DaemonState {
             json_mode: AtomicBool::new(false),
             speculative_ngram: AtomicBool::new(false),
             speculative_adaptive: AtomicBool::new(false),
+            inference: telemetry::InferenceTelemetry::default(),
             speculative_k: AtomicUsize::new(4),
             pending_session_configs: Mutex::new(HashMap::new()),
             governor_mode: Mutex::new(initial_mode),

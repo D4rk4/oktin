@@ -5,6 +5,7 @@ struct Probe {
     seen: Vec<Vec<u32>>,
     cleared: Vec<usize>,
     fail: bool,
+    free_during_forward: Option<(Arc<Inbox>, Arc<AtomicUsize>)>,
     repeat: bool,
     cancel_during_forward: Option<Arc<AtomicBool>>,
 }
@@ -34,6 +35,9 @@ impl PagedBackend for Probe {
         }
         if self.repeat {
             return Ok(batch.logits_rows.iter().map(|_| vec![0., 1.]).collect());
+        }
+        if let Some((inbox, observed)) = &self.free_during_forward {
+            observed.store(inbox.free.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         if self.fail {
             return Err("probe error".into());
@@ -296,6 +300,44 @@ fn independent_rng_matches_solo_and_eos_is_not_emitted() {
         .unwrap();
     runner.step().unwrap();
     assert!(collect(eos).is_empty());
+}
+
+#[test]
+fn occupancy_is_published_before_forward_and_cleared_on_shutdown() {
+    let (service, mut runner) = BatchService::pair(config(), Probe::default()).unwrap();
+    let observed = Arc::new(AtomicUsize::new(usize::MAX));
+    runner.backend.free_during_forward = Some((Arc::clone(&service.inbox), Arc::clone(&observed)));
+    let _stream = submit(&service, &[1; 8], 4);
+    runner.step().unwrap();
+    assert!(
+        observed.load(Ordering::Relaxed) < 12,
+        "newly allocated pages must be visible during forward"
+    );
+    assert!(oktin_ipc::extract_json_f64(&service.metrics(), "occupied_kv_blocks").unwrap() > 0.0);
+    runner.backend.fail = true;
+    runner.run();
+    let metrics = service.metrics();
+    assert_eq!(oktin_ipc::extract_json_f64(&metrics, "running"), Some(0.0));
+    assert_eq!(
+        oktin_ipc::extract_json_f64(&metrics, "occupied_kv_blocks"),
+        Some(0.0)
+    );
+}
+
+#[test]
+fn metrics_report_live_queue_and_physically_occupied_pages() {
+    let (service, mut runner) = BatchService::pair(config(), Probe::default()).unwrap();
+    let _a = submit(&service, &[1; 8], 4);
+    let _b = submit(&service, &[2; 8], 4);
+    runner.step().unwrap();
+    let _c = submit(&service, &[3], 1);
+    let json = service.metrics();
+    assert_eq!(oktin_ipc::extract_json_f64(&json, "running"), Some(2.0));
+    assert_eq!(oktin_ipc::extract_json_f64(&json, "waiting"), Some(1.0));
+    let occupied = oktin_ipc::extract_json_f64(&json, "occupied_kv_blocks").unwrap();
+    let free = oktin_ipc::extract_json_f64(&json, "free_kv_blocks").unwrap();
+    assert!(occupied > 0.0);
+    assert_eq!(occupied + free, 12.0);
 }
 
 #[test]
