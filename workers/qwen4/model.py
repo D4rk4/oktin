@@ -44,11 +44,14 @@ class Mixer:
             raise ValueError("invalid hyper-connection output width")
         self.inject = inject
         self.quantized = None
+        self.up_mix = False
         if (getattr(api, "hc_step", False) and inject
                 and (self.n, self.h, len(self.down), self.up.size(1)) != (4, 2048, 260, 256)):
             raise ValueError("HC step requires 4 x 2048 streams and a 256 + 4 down projection")
         if getattr(api, "fp8_hc", False):
             from gate_math import QuantizedHC
+            from numerics import enabled
+            self.up_mix = enabled("OKTIN_Q4_HC_UP_MIX")
             self.quantized = QuantizedHC(self.down if self.padded is None else self.padded, self.up)
             # Only the row count and projection identity are used after packing.
             # Keep views of the packed matrices instead of three BF16 allocations.
@@ -65,6 +68,9 @@ class Mixer:
         p = self.quantized
         raw = cutlass_scaled_mm(q, p.w.T, scale_a=scales, scale_b=p.ws.T, out_dtype=x.dtype)
         low, injection = activate(raw[:, :260])
+        if self.up_mix:
+            from hc_step import project_streams
+            return x, project_streams(x, self.gain, norm, low, p), injection
         gate = p.up(low)
         return x, reduce_streams(x, self.gain, norm, gate), injection
 

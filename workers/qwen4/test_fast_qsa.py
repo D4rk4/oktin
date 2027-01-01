@@ -89,6 +89,31 @@ class FastQSA(unittest.TestCase):
                 self.assertEqual(actual.dtype, torch.int64)
                 self.assertTrue(torch.equal(actual, expected))
 
+    @unittest.skipUnless(importlib.util.find_spec("vllm"), "requires the persistent top-k operator")
+    def test_pooling_preserves_partial_ranges_and_cutoff_ties(self):
+        from pooled_index import select_pooled
+
+        n = 515
+        q = torch.zeros(n, 4, 128, device="cuda", dtype=torch.bfloat16)
+        q[:, :, 0] = 1
+        q[::3].zero_()
+        for width in (4097, 32768, 65536):
+            ids = torch.arange(width, device=q.device)
+            pool = q.new_zeros(width, 128)
+            # Multiple winners can come from the same range. The isolated
+            # last key can only enter after the final group closes.
+            pool[:240, 0] = 4
+            pool[512::7, 0] = 2
+            pool[-1, 0] = 8
+            end = ids.new_full((n,), width)
+            end[:6] = ids.new_tensor([0, 511, 512, 513, 2047, width - 1])
+            scores = q[:, :, 0].float().sum(1, keepdim=True) * pool[:, 0].float()
+            scores.masked_fill_(ids[None, :] >= end[:, None], -torch.inf)
+            expected = scores.topk(512, sorted=False).indices
+            for fold in (2, 4, 8):
+                actual = select_pooled(q, pool.float(), end, fold=fold)
+                self.assertTrue(torch.equal(actual, expected), (width, fold))
+
     def test_order_finds_earlier_ties_across_tiles(self):
         from fast_qsa import _order
 

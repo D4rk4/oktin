@@ -4,6 +4,7 @@ from pathlib import Path
 
 import torch
 
+from numerics import enabled
 from prefill import prefill
 
 
@@ -38,7 +39,14 @@ def indexed_limit(end, capacity):
         # only 40,960 index rows need scoring instead of 65,536. Both the
         # verifier and one-token decode use the same upper bound.
         step = limit // 8
-        limit = ((end + step - 1) // step) * step
+        # Add just one graph family per doubling, for requests that barely
+        # exceed the previous power of two. At 128K + 1 the verifier scores
+        # 33792 groups. Sharing this bucket with decode preserves the anchor.
+        first = limit // 2 + limit // 64
+        if end <= first and enabled("OKTIN_Q4_SHORT_BUCKET"):
+            limit = first
+        else:
+            limit = ((end + step - 1) // step) * step
     return min(capacity, limit)
 
 
@@ -152,6 +160,9 @@ class Greedy:
         start = len(prompt) - len(hidden)
         ids = self.ids.new_tensor(prompt[start + 1:])
         shifted = torch.cat((ids, first))
+        recent = getattr(self.draft, "recent", None)
+        if recent is not None:
+            recent.observe(prompt[-recent.slots:])
         remain = limit - 1
         while remain:
             block = shifted[-1:]
@@ -162,3 +173,5 @@ class Greedy:
             shifted, hidden, committed = self._verify(block, start)
             remain -= len(committed)
             yield from committed
+            if recent is not None and remain > 1:
+                recent.observe(committed)

@@ -64,6 +64,7 @@ class LayoutTest(unittest.TestCase):
                 a = torch.tensor([.25 * (i + 1) * (4 if j == 2 else 1)])
                 self.moe.load(i, j, w, s, g, a)
         self.fi, self.fused = Mock(), Mock()
+        self.fused.CuteDslMoEWrapper.return_value.get_valid_tactics.return_value = ()
 
     def upload(self, runner=None):
         with (patch.dict("sys.modules", {"flashinfer": self.fi, "flashinfer.fused_moe": self.fused}),
@@ -86,6 +87,39 @@ class LayoutTest(unittest.TestCase):
         self.assertIsNot(runner.run.call_args.kwargs["w1_weight"], other.w1)
         for call in runner.run.call_args_list:
             self.assertTrue((call.kwargs["token_final_scales"] == .5).all())
+
+    def test_two_cta_only_for_supported_verification_widths(self):
+        tile = ((256, 128), (2, 1), False)
+        tactic = (256, tile, tile)
+        runner = self.fused.CuteDslMoEWrapper.return_value
+        bulk = (256, tile, ((256, 128), (2, 2), False))
+        runner.get_valid_tactics.return_value = [tactic, bulk]
+        self.fi.fp4_quantize.side_effect = lambda x, *a, **kw: (
+            torch.zeros(len(x), 128, dtype=torch.uint8), torch.zeros(len(x), 16, dtype=torch.uint8))
+        with patch.dict(os.environ, OKTIN_Q4_VERIFY_MOE="1", OKTIN_Q4_PREFILL_MOE="1"):
+            self.upload()
+        for n in (1, 2, 3, 4, 5, 6, 7, 8, 9, 512, 4095, 4096):
+            self.moe(torch.zeros(n, 256, dtype=torch.bfloat16), torch.zeros(n, 2, dtype=torch.int32),
+                     torch.full((n, 2), 0.5))
+            expected = bulk if n == 4096 else tactic if 4 <= n <= 8 else None
+            self.assertEqual(runner.run.call_args.kwargs.get("tactic"), expected)
+
+    def test_tactics_are_independently_optional_and_validated(self):
+        from copy import deepcopy
+        tile = ((256, 128), (2, 1), False)
+        short = (256, tile, tile)
+        bulk = (256, tile, ((256, 128), (2, 2), False))
+        runner = self.fused.CuteDslMoEWrapper.return_value
+        original = self.moe
+        for v, p, supported, expected in (
+                ("1", "0", [short, bulk], (short, None)),
+                ("0", "1", [short, bulk], (None, bulk)),
+                ("1", "1", [], (None, None))):
+            self.moe = deepcopy(original)
+            runner.get_valid_tactics.return_value = supported
+            with patch.dict(os.environ, OKTIN_Q4_VERIFY_MOE=v, OKTIN_Q4_PREFILL_MOE=p):
+                self.upload()
+            self.assertEqual((self.moe.verify_tactic, self.moe.prefill_tactic), expected)
 
     def test_up_gate_interleave_and_mma_scale_mapping(self):
         self.upload()

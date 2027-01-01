@@ -38,6 +38,8 @@ def append_history(history, rows, rewind):
 
 class Conv:
     def __init__(self, tensor, dilation=1, api=None):
+        self.verify_io = (getattr(api, "verify_io", False) and dilation == 1
+                          and tensor.shape == (8192, 1, 4) and tensor.dtype == torch.bfloat16)
         self.conv4 = (getattr(api, "oktin_q4_conv4", None) if getattr(api, "thor", False)
                       and dilation == 1 and tensor.dtype == torch.bfloat16
                       and tensor.shape == (8192, 1, 4) else None)
@@ -60,6 +62,9 @@ class Conv:
             self.history.copy_(x[-len(self.history):])
             return result
         padded = append_history(self.history, x, rewind)
+        if self.verify_io and 1 <= len(x) <= 8 and x.is_cuda and x.dtype == self.w.dtype:
+            from verify_io import conv
+            return conv(padded, self.w)
         if self.conv4 is not None and 32 <= len(x) <= 4096 and x.dtype == self.w.dtype:
             result = x.new_empty(x.shape, dtype=torch.float32)
             rc = self.conv4(padded.data_ptr(), self.w.data_ptr(), result.data_ptr(), len(x),
@@ -175,8 +180,15 @@ class Delta:
                 from prefill_io import gated_fp8
                 return self.fp8_out.from_packed(*gated_fp8(out, z, self.gain, self.eps, self.gate is F.silu))
             return output_projection(self.api, self._gated(out, z), self.proj, self.fp8_out)
-        decay = (self.rate * F.softplus(a.float() + self.bias)).exp().contiguous()
-        beta = self._beta(b)
+        if (getattr(self.api, "verify_io", False) and self.fp32_gates and self.split_gdn
+                and a.is_cuda and self.hv == 32 and 1 <= n <= 8
+                and a.stride() == b.stride() == (64, 1)
+                and self.rate.is_contiguous() and self.bias.is_contiguous()):
+            from verify_io import gates
+            decay, beta = gates(a, b, self.bias, self.rate)
+        else:
+            decay = (self.rate * F.softplus(a.float() + self.bias)).exp().contiguous()
+            beta = self._beta(b)
         out = x.new_empty((n, self.hv, self.dv))
 
         def advance(count):
@@ -303,8 +315,8 @@ class Attention:
         starts = blocks * r
         rows = (starts[:, None] + offsets).flatten()
         means = self.raw.index_select(0, rows).view(-1, r, self.j).float().mean(1).to(ik.dtype)
-        pooled = self._head_norm(means[:, None], self.gains[3])
-        keys = index_rotary(pooled, self.positions.angles(starts), key=True)[:, 0]
+        keys = self._rotate(means[:, None], self.gains[3], self.positions.angles(starts),
+                            index=True, key=True)[:, 0]
         self.pool.index_copy_(0, blocks, keys.to(self.pool.dtype))
         return offsets, complete
 
@@ -313,10 +325,14 @@ class Attention:
         r = self.r
         if limit <= self.budget:
             return None
-        q = index_rotary(self._head_norm(iq.view(-1, self.i, self.j), self.gains[2]), angles, key=False)
+        q = self._rotate(iq.view(-1, self.i, self.j), self.gains[2], angles, index=True)
         chosen = self._select(q, complete, limit // r)
         if compact:
             return chosen
+        if (chosen.is_cuda and getattr(self.api, "verify_io", False) and 1 <= len(q) <= 8 and r == 4
+                and chosen.shape[1:] == (512,) and chosen.is_contiguous() and pos.is_contiguous()):
+            from verify_io import expand
+            return expand(chosen, pos)
         rows = (chosen[..., None] * r + offsets).flatten(1)
         # Unfilled top-k slots and the trailing partial block are disjoint.
         tail = complete[:, None] * r + offsets[:-1]
@@ -376,7 +392,17 @@ class Attention:
             x = F.pad(x, (0, 0, 0, 0, 0, 8 - n))
         return norm(x, gain, self.c.rms_norm_eps)[:n]
 
-    def _rotate(self, x, gain, angles):
+    def _rotate(self, x, gain, angles, *, index=False, key=False):
+        if (x.is_cuda and getattr(self.api, "verify_io", False) and self.d == 256 and 1 <= len(x) <= 8
+                and x.size(2) == (128 if index else 256) and x.stride(-1) == 1
+                and x.dtype == torch.bfloat16 and gain.dtype == torch.float32
+                and gain.numel() == x.size(2) and gain.is_contiguous()
+                and all(angle.shape == (len(x), 1, 32) and angle.is_contiguous()
+                        and angle.dtype == torch.float32 for angle in angles)):
+            from verify_io import rotate
+            return rotate(x, gain, angles, self.c.rms_norm_eps, key=key)
+        if index:
+            return index_rotary(self._head_norm(x, gain), angles, key=key)
         if (getattr(self.api, "qk_prep", False) and 512 <= len(x) <= 4096
                 and x.size(2) == 256 and x.stride(-1) == 1 and x.dtype == torch.bfloat16
                 and gain.numel() == 256 and gain.is_contiguous()

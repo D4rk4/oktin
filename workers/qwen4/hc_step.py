@@ -74,3 +74,50 @@ def reduce_streams(x, gain, inv, gate):
     y = x.new_empty(len(x), 2048)
     _reduce[(len(x), 4)](x, gain, inv, gate, y, x.stride(0), x.stride(1), 512, num_warps=4)
     return y
+
+
+@triton.jit
+def _mx_scales(S, index, col):
+    # vLLM swizzles UE8M0 into 128-row tiles of two 4-scale panels.
+    row = (index // 128) * 1024 + (index % 32) * 16 + (index // 32 % 4) * 4
+    offsets = row[:, None] + (col // 4 * 512 + col % 4)[None, :]
+    return tl.load(S + offsets)
+
+
+@triton.jit
+def _up_mix(A, AS, B, BS, X, Gain, Inv, Out, Stride, Step):
+    # A full 128-row tile uses Thor's native scaled MMA. Smaller tiles can
+    # lower to different accumulation and change BF16 gates near a midpoint.
+    tok = tl.program_id(1) * 128 + tl.arange(0, 128)
+    row = tl.program_id(0) * 64 + tl.arange(0, 64)
+    mix = tl.full((128, 64), 0., tl.float32)
+    for branch in tl.static_range(4):
+        col = row + branch * 2048
+        gate = tl.full((128, 64), 0., tl.float32)
+        for part in tl.static_range(2):
+            k = part * 128 + tl.arange(0, 128)
+            d = part * 4 + tl.arange(0, 4)
+            xq = tl.load(A + tok[:, None] * 256 + k[None, :])
+            w = tl.load(B + col[:, None] * 256 + k[None, :])
+            xs = _mx_scales(AS, tok, d)
+            ws = _mx_scales(BS, col, d)
+            gate = tl.dot_scaled(xq, xs, "e4m3", tl.trans(w), ws, "e4m3", gate)
+        x = tl.load(X + tok[:, None] * Stride + branch * Step + row[None, :]).to(tl.float32)
+        inv = tl.load(Inv + tok * 4 + branch)
+        gain = tl.load(Gain + col).to(tl.float32)
+        unit = x * inv[:, None]
+        norm = tl.fma(unit, gain[None, :], unit).to(tl.bfloat16).to(tl.float32)
+        g = gate.to(tl.bfloat16).to(tl.float32)
+        mix = tl.fma(norm, tl.sigmoid(g), mix)
+    tl.store(Out + tok[:, None] * 2048 + row[None, :], mix * 0.25)
+
+
+def project_streams(x, gain, inv, low, proj):
+    """Combine the MXFP8 up projection and stream sum without a [tokens,8192] write."""
+    if len(x) % 128:
+        return reduce_streams(x, gain, inv, proj.up(low))
+    q, s = proj.quantize(low.contiguous(), is_sf_swizzled_layout=True)
+    y = x.new_empty(len(x), 2048)
+    _up_mix[(32, len(x) // 128)](q, s, proj.u, proj.us, x, gain, inv, y,
+                                x.stride(0), x.stride(1), num_warps=8)
+    return y

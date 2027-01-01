@@ -29,6 +29,28 @@ class HCDispatch(unittest.TestCase):
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() == (11, 0)
                      and importlib.util.find_spec("mjolnir"), "requires Qwen4Exp on Thor")
 class HCStep(unittest.TestCase):
+    def test_up_projection_fuses_four_streams_after_bf16_rounding(self):
+        from gate_math import QuantizedHC
+        from hc_step import project_streams, reduce_streams
+
+        torch.manual_seed(4307)
+        def rand(*shape):
+            return torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
+        gain = rand(4, 2048)
+        proj = QuantizedHC(rand(272, 8192), rand(8192, 256) * 0.02)
+        for n in (512, 3968, 4096):
+            low = rand(n, 260)[:, :256]
+            low[:4].zero_()
+            low[4].mul_(128)
+            low[5].mul_(1e-4)
+            inv = torch.rand(n, 4, device=low.device)
+            dense = rand(n, 4, 2048)
+            gate = proj.up(low)
+            for x in (dense, dense[:, :1].expand_as(dense)):
+                ref = reduce_streams(x, gain, inv, gate)
+                out = project_streams(x, gain, inv, low, proj)
+                self.assertTrue(torch.equal(out, ref), (n, x.stride(), (out != ref).sum().item()))
+
     def test_intermediate_rounding(self):
         from gate_math import combine, mix, stream_rms
         from hc_step import prepare, reduce_streams

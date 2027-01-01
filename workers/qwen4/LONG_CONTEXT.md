@@ -223,6 +223,61 @@ The index still stores up to 512 MiB of scores. On the measured final slice of l
 
 For focused checks on Thor with the checkpoint and native bridge available, run `python3 -m unittest test_hc_step test_fast_qsa test_prefill_io test_prefix` from this directory. The tests cover exact low-precision boundaries, ties, partial groups, convolution history and the first visible suffix after a cache-only append.
 
+### AGX1 short verification and pooled index
+
+Use the HC step and prefill I/O profile above with the following additional opt-ins. All six switches default to off. The target retains BF16 QKVZ and shared experts, block FP8 GDN output, the same full vocabulary decision and the same cache and rewind rules.
+
+```sh
+export OKTIN_Q4_VERIFY_MOE=1 OKTIN_Q4_PREFILL_MOE=1 OKTIN_Q4_VERIFY_IO=1
+export OKTIN_Q4_FP8_DRAFT=1 OKTIN_Q4_DRAFT_RECENT=1 OKTIN_Q4_POOLED_INDEX=1
+```
+
+- The two MoE settings request FlashInfer tactics only when the installed wrapper advertises them. Use the two-CTA configuration on both GEMMs for 4–8 rows. Use a 2 × 2 cluster on GEMM2 for exactly 4096 rows. Other sizes use the original plan.
+- Short verification combines the GDN convolution and SiLU, expands selected groups and the causal tail together, and fuses Q/K normalization scaling and rotary operations after the original RMS reduction. The order of the four head sums, BF16 product boundaries and accepted history remain significant.
+- DFlash2 uses block FP8 for Q, O and both MLP projections. The optional draft head searches the first 131072 INT8 vocabulary rows plus a 4096-entry ring seeded with the final rows of the vocabulary. It observes IDs from the final 4096 prompt tokens and committed outputs. It rescores 64 global IDs using the BF16 head. The private ring resets between requests while CUDA graph buffer addresses stay fixed. Draft proposals can change. Every proposed token still passes through the target verifier.
+- With the fast index enabled, score adjacent ranges of four groups for widths above 4096 groups. Keep the 512 best ranges, recover source order and rescore their members. Any excluded range already loses to 512 distinct groups, one per retained range, including the lower-ID rule at equal scores. The final pass emits IDs above the cutoff in source order, then the earliest ties. Shorter rows retain direct selection.
+
+At 131072 tokens, 254 large index calls formerly wrote 73.828125 GiB of FP32 scores. With the 4096-group threshold these calls write a combined 26.39453125 GiB for maxima and refined scores, saving 47.43359375 GiB. At 32768 groups the reusable score workspace falls from 512 to 128 MiB. These are tensor sizes. They exclude IDs, top-k workspaces, extra key reads during refinement and cache effects. No hardware DRAM counters were collected.
+
+To compare the same 28 widths across strategies, unset `OKTIN_Q4_POOLED_INDEX` and run `python3 bench_pooled_index.py` on Thor. The benchmark checks the full ordered group IDs, runs the strategies in both orders and weights them by the number of calls. Pass `--tensors` with a saved layer-3 pair to use checkpoint queries and successively truncated keys. The filtering and selection references are [LiteTopK](https://arxiv.org/abs/2607.11976) by Ziqi Yin, Jianyang Gao, Peiqi Yin, Jiangneng Li and Gao Cong and [RadiK](https://arxiv.org/abs/2501.14336) by Yifei Li, Bole Zhou, Jiejing Zhang, Xuechao Wei, Yinghan Li and Yingda Chen.
+
+| AGX1 HTTP profile | Cold TTFT (s) | Repeat (s) | Median code tok/s | Checks |
+|---|---:|---:|---:|---:|
+| Archived vLLM | 24.8681 | 0.3549 | 128.36 | 320 |
+| Earlier HC and prefill I/O | 22.7618 | 0.0553 | 105.36 | 326 |
+| Short verification with fixed ranges of four above 4096 groups | 23.0779 | 0.0535 | 118.36 | 326 |
+| Ranges of two or four with a new HC reduction | 23.1775 | 0.0542 | 117.42 | 326 |
+| Paired control at 1e9fea22b162 | 22.7588 | 0.0494 | 102.715 | 326 |
+| Paired candidate with the 16384-group threshold | 23.6178 | 0.0556 | 117.895 | 326 |
+
+The fixed-range experiment wrote 26.39453125 GiB of scores but increased cold TTFT by 316.1 ms against the earlier test. The next experiment refined only 1024 groups on shorter rows, changed the HC launch shape, trimmed the cache-only projection and fused bulk rotation. It wrote 35.2890625 GiB. The paired candidate retained the original HC kernel and used direct selection through 16384 groups. Several settings changed together. These times do not isolate the impact of a single kernel.
+
+For the last two rows the control and candidate ran sequentially on AGX1 in the same container image with a fresh worker and cold prefix cache for each. Both passed the same 14 input token digests. The 14 output strings and cache hit counts matched, including six exact document answers and 100/100/26/100 program checks. The four candidate code rates were 102.32, 118.12, 132.98, 117.67 tokens/s in paint, deps, log and limit order. The control and candidate each generated 2115 tokens across these four tasks and accepted 1677 draft tokens. The rejected counts were 529 and 551. These are individual series. They do not establish timing variance. The candidate remained below the archived vLLM code rate. vLLM generated different programs. The 4096-group version passed 137 worker tests on Thor and another 32 checks with the experimental settings active. The paired candidate passed 140 and 37 respectively. The two versions are alternatives. Neither satisfied the cold latency requirement against the existing Oktin profile.
+
+### AGX1 fused HC up projection and DFlash2 verification
+
+For the measured build, start with the 4096-group threshold and the six settings in the short verification section. Add the four optional settings below. The target still uses BF16 for QKVZ and shared experts and block FP8 for the GDN output.
+
+```sh
+export OKTIN_Q4_HC_UP_MIX=1 OKTIN_Q4_SHORT_BUCKET=1
+export OKTIN_Q4_DRAFT_RING=1 OKTIN_Q4_DRAFT_COMPACT=1
+```
+
+- HC projects the four gates in 128-row MXFP8 tiles and accumulates the stream mixture in FP32. Both the normalized stream and gate round to BF16 first. This avoids writing and reading a 64 MiB gate tensor per 4096-token mixer call. Row counts that are not multiples of 128 use the original projection. Short GDN verification also computes decay and beta in one kernel.
+- The verifier and single-token path share a smaller first interval after each doubling above 128K. At 131073 tokens both score 33792 groups. Tests compare ordered IDs and FP32 scores, including ties.
+- The draft reads its circular KV cache directly and searches 98304 base vocabulary rows plus 4096 recent rows. Its sliding-window kernel uses online normalization from [FlashAttention](https://arxiv.org/abs/2205.14135) by Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra and Christopher Ré. Only the target commits tokens.
+
+In one fresh AGX1 HTTP series, all 14 input digests, output strings and cache hit counts matched the earlier HC and prefill I/O run. Cold TTFT to first content was **22.3392 s** on 131072 input tokens with zero cached tokens. The repeat used all 131072 cached tokens and took 0.0555 s. Six document answers matched exactly.
+
+| Program | Checks passed out of 100 | Tokens/s after first content |
+|---|---:|---:|
+| Paint | 100 | 107.50 |
+| Deps | 100 | 122.33 |
+| Log | 26 | 138.59 |
+| Limit | 100 | 120.05 |
+
+The total was **326/400**. The median of the four rates was **121.19 tokens/s**, 7.17 below the archived vLLM median. The verifier accepted 1675 proposals and rejected 543 across 2115 output tokens. The worker suite passed 142 tests on Thor, with a separate 50-test run under the measured flags. These timings describe one series and do not estimate run-to-run variance.
+
 ## Reducing memory traffic on AGX1
 
 This earlier comparison predates the precision and prefill changes above. Each of the four long-context programs gets 100 checks. Only the vLLM reference in the following table reached **320/400**.

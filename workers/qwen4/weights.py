@@ -142,6 +142,7 @@ def native(lib):
         raise ValueError("OKTIN_Q4_PREFILL_IO requires Thor bulk, FP32 gates and block FP8 GDN output")
     api.fast_index = enabled("OKTIN_Q4_FAST_INDEX") and api.bulk
     api.fast_qsa = enabled("OKTIN_Q4_FAST_QSA") and api.bulk
+    api.verify_io = enabled("OKTIN_Q4_VERIFY_IO") and api.thor
     api.qk_prep = enabled("OKTIN_Q4_QK_PREP") and api.bulk
     api.prefill = api.bulk and hasattr(api, "oktin_q4_has_prefill") and api.oktin_q4_has_prefill()
     if api.prefill:

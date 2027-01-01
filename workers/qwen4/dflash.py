@@ -8,6 +8,8 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from attention import norm, rotary
+from numerics import enabled
+from projections import BlockFP8
 from screened import int8_scores, pack_head, quantize_rows
 from weights import project
 
@@ -43,7 +45,7 @@ class DynamicConv:
 
 
 class DraftLayer:
-    def __init__(self, read, i, c, capacity):
+    def __init__(self, read, i, c, capacity, *, fp8=False):
         prefix = f"layers.{i}."
         h, m, d = c.hidden_size, c.intermediate_size, c.head_dim
         self.eps, self.d = c.rms_norm_eps, d
@@ -63,6 +65,15 @@ class DraftLayer:
         mlp = prefix + "mlp."
         self.up = torch.cat([read(mlp + name + "_proj.weight", m, h) for name in ("gate", "up")])
         self.down = read(mlp + "down_proj.weight", h, m)
+        self.fp8 = fp8
+        self.ring = (fp8 and enabled("OKTIN_Q4_DRAFT_RING")
+                     and (self.nq, self.nk, d) == (16, 2, 128))
+        if fp8:
+            self.q, self.o = BlockFP8(self.q), BlockFP8(self.o)
+            self.up, self.down = BlockFP8(self.up), BlockFP8(self.down)
+
+    def linear(self, x, weight):
+        return weight(x.contiguous()) if self.fp8 else F.linear(x, weight)
 
     def attention(self, x, context, rows, view, angles, mask):
         # The next proposal replaces speculative slots with accepted target features.
@@ -70,8 +81,16 @@ class DraftLayer:
         k, v = kv.unbind(1)
         self.keys.index_copy_(0, rows, rotary(norm(k, self.k_norm, self.eps), angles))
         self.values.index_copy_(0, rows, v)
-        q = F.linear(x, self.q).view(-1, self.nq, self.d)
+        q = self.linear(x, self.q).view(-1, self.nq, self.d)
         q = rotary(norm(q, self.q_norm, self.eps), (angles[0][-len(x):], angles[1][-len(x):]))
+        if self.fp8:
+            if (self.ring and isinstance(view, torch.Tensor) and q.shape == (8, 16, 128)
+                    and q.is_contiguous() and view.is_contiguous() and mask.is_contiguous()
+                    and mask.shape == (8, len(view))):
+                from draft_ring import attend
+                return self.linear(attend(q, self.keys, self.values, view, mask), self.o)
+            from draft_speed import folded_attention
+            return self.linear(folded_attention(q, self.keys[view], self.values[view], mask), self.o)
         y = F.scaled_dot_product_attention(
             q.transpose(0, 1)[None], self.keys[view].transpose(0, 1)[None],
             self.values[view].transpose(0, 1)[None], attn_mask=mask, enable_gqa=True)
@@ -84,8 +103,8 @@ class DraftLayer:
         x = x + DynamicConv.apply(y, after)
         u = norm(x, self.post_norm, self.eps)
         before, after = self.mlp_conv.kernels(u)
-        gate, up = F.linear(DynamicConv.apply(u, before), self.up).chunk(2, -1)
-        y = F.linear(F.silu(gate) * up, self.down)
+        gate, up = self.linear(DynamicConv.apply(u, before), self.up).chunk(2, -1)
+        y = self.linear(F.silu(gate) * up, self.down)
         return x + DynamicConv.apply(y, after)
 
 
@@ -126,6 +145,18 @@ class DFlash:
             # Share the INT8 table when the target also screens its vocabulary.
             target = getattr(model, "screened_head", None)
             self.screen = target.table if target is not None else pack_head(self.head)
+        self.recent = None
+        if enabled("OKTIN_Q4_DRAFT_RECENT"):
+            if self.screen is None:
+                raise ValueError("the recent draft table requires the Thor INT8 candidate path")
+            from draft_speed import RecentTable
+            # Only the optional draft shortlist is narrower. A high token ID
+            # can still enter the ring via the prompt or a target decision.
+            base = 98304 if enabled("OKTIN_Q4_DRAFT_COMPACT") else 131072
+            self.recent = RecentTable(self.screen, base=base)
+        fp8 = enabled("OKTIN_Q4_FP8_DRAFT")
+        if fp8 and not self.api.thor:
+            raise ValueError("block FP8 DFlash2 requires Thor")
         # A verify block can reject any suffix. Reserve all speculative slots
         # beyond the anchor's visible past, so they cannot overwrite live KV.
         past = min(self.limit, self.window - 1)
@@ -140,7 +171,7 @@ class DFlash:
 
             self.fc = read("fc.weight", h, h * len(self.layers))
             self.hidden_norm = read("hidden_norm.weight", h)
-            self.blocks = [DraftLayer(read, i, c, self.capacity) for i in range(c.num_hidden_layers)]
+            self.blocks = [DraftLayer(read, i, c, self.capacity, fp8=fp8) for i in range(c.num_hidden_layers)]
             self.final_norm = read("norm.weight", h)
             rank = d["selector_rank"]
             self.pred = read("candidate_selector.predecessor_codebook", vocab, rank)
@@ -163,6 +194,8 @@ class DFlash:
     def reset(self):
         # The next call sets a fresh left edge before any graph reads the cache.
         self.filled = 0
+        if self.recent is not None:
+            self.recent.reset()
 
     def _angles(self, rows):
         phase = rows.float()[:, None, None] * self.inv_freq
@@ -171,9 +204,12 @@ class DFlash:
     def candidates(self, h):
         if self.screen is None:
             return project(self.api, h, self.head).topk(self.k)
-        scores = int8_scores(self.api, *quantize_rows(h), self.screen)
-        # No vocabulary prefix is excluded. Recompute the best 64 scores in BF16.
-        ids = scores.topk(64).indices
+        if self.recent is None:
+            scores = int8_scores(self.api, *quantize_rows(h), self.screen)
+            ids = scores.topk(64).indices
+        else:
+            ids = self.recent.shortlist(self.api, *quantize_rows(h))
+        # Both routes return global IDs. Rescore against the original BF16 head.
         rows = self.head.index_select(0, ids.flatten()).view(len(h), 64, -1)
         logits = torch.bmm(h[:, None], rows.transpose(1, 2)).squeeze(1)
         unary, keep = logits.topk(self.k)

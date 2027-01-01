@@ -7,6 +7,8 @@ https://github.com/flashinfer-ai/flashinfer/tree/main/flashinfer/fused_moe/cute_
 """
 import torch
 
+from numerics import enabled
+
 
 def _mma(scales):
     """E4M3 blocks of 16, swizzled as 128 rows by 4 scale columns."""
@@ -56,6 +58,16 @@ class W4A4:
                 num_experts=self.n, top_k=self.k, hidden_size=self.h, intermediate_size=self.m,
                 use_cuda_graph=True, use_fused_finalize=False, quant_mode="w4a4", output_dtype=torch.bfloat16)
         self.runner = runner
+        # Thor, FlashInfer 0.7.4. The two-CTA tile is slower for very short
+        # blocks. Only use it when the wrapper supports both grouped GEMMs.
+        tile = ((256, 128), (2, 1), False)
+        verify = (256, tile, tile)
+        bulk = (256, tile, ((256, 128), (2, 2), False))
+        use_verify = enabled("OKTIN_Q4_VERIFY_MOE")
+        use_bulk = enabled("OKTIN_Q4_PREFILL_MOE")
+        valid = getattr(runner, "get_valid_tactics", tuple)() if use_verify or use_bulk else ()
+        self.verify_tactic = verify if use_verify and verify in valid else None
+        self.prefill_tactic = bulk if use_bulk and bulk in valid else None
         # One calibrated range covers all tokens and experts per GEMM. Quantize
         # with its inverse and fold dequantization into the per-expert alphas.
         a1, a2 = self.inputs[:, :2].max(), self.inputs[:, 2].max()
@@ -86,9 +98,12 @@ class W4A4:
         # avoids atomic addition order affecting greedy verification.
         packed, sf = self.quantize(x.contiguous(), self.x_scale, is_sf_swizzled_layout=False,
                                    nvfp4_4over6=None)
+        tactic = self.verify_tactic if 4 <= len(x) <= 8 else None
+        if len(x) == 4096:
+            tactic = self.prefill_tactic
         return self.runner.run(
             x=packed, x_sf=sf.view(torch.float8_e4m3fn).unsqueeze(-1),
             token_selected_experts=ids.contiguous(), token_final_scales=probs.contiguous(),
             w1_weight=self.w1, w1_weight_sf=self.sf1, w1_alpha=self.alpha1,
             fc2_input_scale=self.mid_scale, w2_weight=self.w2, w2_weight_sf=self.sf2,
-            w2_alpha=self.alpha2, nvfp4_4over6=None)
+            w2_alpha=self.alpha2, nvfp4_4over6=None, tactic=tactic)

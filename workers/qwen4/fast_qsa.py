@@ -38,7 +38,23 @@ def prepare(x, gain, angles, eps):
 
 
 @triton.jit
-def _index(Q, K, End, Out, N, M, Width, R: tl.constexpr, B: tl.constexpr, T: tl.constexpr, PAIRED: tl.constexpr):
+def _head_sum(query, key, R: tl.constexpr, B: tl.constexpr, PAIRED: tl.constexpr):
+    x = tl.maximum(tl.dot(query, tl.trans(key)), 0.)
+    # Match the native indexer's left-to-right FP32 sum. A tree
+    # reduction can change the cutoff when many groups are close.
+    even, odd = tl.split(tl.permute(tl.reshape(x, (R, 2, 2, B)), (0, 3, 1, 2)))
+    a, c = tl.split(even)
+    b, d = tl.split(odd)
+    if PAIRED:
+        total = (a + c) + (b + d)
+    else:
+        total = ((a + b) + c) + d
+    return total
+
+
+@triton.jit
+def _index(Q, K, End, Out, N, M, Width, R: tl.constexpr, B: tl.constexpr, T: tl.constexpr,
+           PAIRED: tl.constexpr, FOLD: tl.constexpr = 1):
     row = tl.program_id(0) * R + tl.arange(0, R)
     head = tl.program_id(0) * (4 * R) + tl.arange(0, 4 * R)
     dim = tl.arange(0, 128)
@@ -48,23 +64,20 @@ def _index(Q, K, End, Out, N, M, Width, R: tl.constexpr, B: tl.constexpr, T: tl.
     for i in tl.range(T, num_stages=2):
         col = start + i * B + tl.arange(0, B)
         key = tl.load(K + col[:, None] * 128 + dim[None, :], col[:, None] < M, 0.)
-        x = tl.maximum(tl.dot(query, tl.trans(key)), 0.)
-        # Match the native indexer's left-to-right FP32 sum. A tree
-        # reduction can change the cutoff when many groups are close.
-        even, odd = tl.split(tl.permute(tl.reshape(x, (R, 2, 2, B)), (0, 3, 1, 2)))
-        a, c = tl.split(even)
-        b, d = tl.split(odd)
-        if PAIRED:
-            total = (a + c) + (b + d)
-        else:
-            total = ((a + b) + c) + d
+        total = _head_sum(query, key, R, B, PAIRED)
         score = tl.where(col[None, :] < end[:, None], total, -float('inf'))
-        tl.store(Out + row[:, None] * Width + col[None, :], score,
-                 (row[:, None] < N) & (col[None, :] < Width))
+        if FOLD > 1:
+            block = start // FOLD + i * (B // FOLD) + tl.arange(0, B // FOLD)
+            best = tl.max(tl.reshape(score, (R, B // FOLD, FOLD)), 2)
+            tl.store(Out + row[:, None] * Width + block[None, :], best,
+                     (row[:, None] < N) & (block[None, :] < Width))
+        else:
+            tl.store(Out + row[:, None] * Width + col[None, :], score,
+                     (row[:, None] < N) & (col[None, :] < Width))
 
 
 @triton.jit
-def _order(Scores, Winners, End, Out, Width, B: tl.constexpr):
+def _order(Scores, Winners, End, Out, Width, B: tl.constexpr, SORT_IDS: tl.constexpr = False):
     row = tl.program_id(0)
     slot = row * 512 + tl.arange(0, 512)
     if tl.load(End + row) < 512:
@@ -94,11 +107,21 @@ def _order(Scores, Winners, End, Out, Width, B: tl.constexpr):
             tl.store(Out + row * 512 + dst, col, match & (dst < 512))
             found += matches
         i += B
+    if SORT_IDS:
+        # A second pass over these ranges must see the original ID order,
+        # including the earliest ties that were appended above.
+        tl.debug_barrier()
+        tl.store(Out + slot, tl.sort(tl.load(Out + slot)))
 
 
 def select(q, pool, complete, *, paired=False):
     """Return torch.topk(sorted=False) group order with bounded scratch."""
     import vllm._custom_ops  # registers the low-level persistent_topk operator
+    from numerics import enabled
+
+    if len(pool) > 4096 and enabled("OKTIN_Q4_POOLED_INDEX"):
+        from pooled_index import select_pooled
+        return select_pooled(q, pool, complete, paired=paired)
 
     n, m = len(q), len(pool)
     width = triton.cdiv(m, 4) * 4

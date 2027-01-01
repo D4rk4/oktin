@@ -1,6 +1,7 @@
 """Small deterministic target with deliberately wrong draft tokens."""
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -102,6 +103,7 @@ class GreedyTest(unittest.TestCase):
         kept = confident_prefix(tokens, torch.tensor([.5, .5, .8, 1., 1., 1., 1.]), cutoff=.25)
         self.assertEqual(kept.tolist(), [0, 1])
 
+    @patch.dict("os.environ", OKTIN_Q4_SHORT_BUCKET="0")
     def test_long_indexed_graphs_share_the_anchor_bucket(self):
         for end, expected in ((256, 256), (4097, 8192), (131072, 131072),
                               (131073, 163840), (163840, 163840), (163841, 196608),
@@ -111,6 +113,41 @@ class GreedyTest(unittest.TestCase):
             self.assertEqual(indexed_limit(end, end), end)
             self.assertEqual(indexed_limit(min(limit, end + 7), 524288), limit)
         self.assertEqual(indexed_limit(131073, 150001), 150001)
+
+    @patch.dict("os.environ", OKTIN_Q4_SHORT_BUCKET="1")
+    def test_short_first_bucket_shares_one_span_for_each_graph_width(self):
+        for start in (131072, 262144):
+            last = start + start // 32
+            capacity = 2 * start
+            limits = (last, *(start + i * start // 4 for i in range(1, 5)))
+            prev = start
+            for bound in limits:
+                for n in range(1, 9):
+                    self.assertEqual(indexed_limit(prev + n, capacity), bound)
+                    self.assertEqual(indexed_limit(bound + 1 - n, capacity), bound)
+                    self.assertEqual(indexed_limit(prev + n, prev + n), prev + n)
+                prev = bound
+            self.assertEqual(indexed_limit(start, capacity), start)
+        self.assertEqual(indexed_limit(4097, 8192), 8192)
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() == (11, 0),
+                         "requires Thor")
+    def test_short_bucket_keeps_index_scores_and_tied_group_order(self):
+        from attention import Attention
+        torch.manual_seed(337)
+        attn = Attention.__new__(Attention)
+        attn.api = SimpleNamespace(bulk=True)
+        attn.r, attn.i, attn.j, attn.budget = 4, 4, 128, 2048
+        attn.positions = SimpleNamespace(ids=torch.arange(40960, device="cuda"))
+        attn.pool = torch.randn(40960, 128, device="cuda", dtype=torch.bfloat16).float()
+        for n in range(1, 9):
+            q = torch.randn(n, 4, 128, device="cuda", dtype=torch.bfloat16)
+            end = (131073 + torch.arange(n, device=q.device)) // 4
+            for query in (q, torch.zeros_like(q)):
+                self.assertTrue(torch.equal(attn._scores(query, 33792),
+                                            attn._scores(query, 40960)[:, :33792]))
+                self.assertTrue(torch.equal(attn._select(query, end, 33792),
+                                            attn._select(query, end, 40960)))
 
     def test_dense_graph_capacity_matches_decode_and_handles_crossings(self):
         for end, expected in ((7, 512), (512, 512), (513, 1024), (1025, 2048)):
