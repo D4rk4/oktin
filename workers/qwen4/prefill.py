@@ -35,8 +35,8 @@ class PrefixCache:
 
     def begin(self, model, prompt, key, chunk):
         self.hit = 0
-        self.pending = False
         tokens = tuple(prompt)
+        self.pending = self.pending and key == self.key and tokens == self.tokens
         match = None
         if key == self.key:
             for point in reversed(self.points):
@@ -68,8 +68,7 @@ class PrefixCache:
 
     def flush(self, model):
         if self.disk is not None and self.pending:
-            self.pending = False
-            self.disk.save(model, self.key, self.tokens, self.points[-1])
+            self.pending = not self.disk.save(model, self.key, self.tokens, self.points[-1])
 
 
 def prefill(model, prompt, chunk, indexed, draft=None, cache=None, tenant=None):

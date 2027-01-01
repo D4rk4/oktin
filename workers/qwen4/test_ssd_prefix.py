@@ -43,6 +43,24 @@ class Restart(unittest.TestCase):
         self.assertEqual(self.turn(self.prompt, chunk=8)[0], 0)
         self.assertEqual(self.turn(self.prompt[:-1]+[3])[0], 0)
 
+    def test_retry_after_interrupted_response_and_write_error(self):
+        cache = PrefixCache(disk=DiskPrefixes(self.root,"model",1<<20))
+        model = Target()
+        def evaluate():
+            prefill(model,self.prompt,4,True,cache=cache,tenant="red")
+        evaluate()
+        evaluate()  # first response was interrupted before flush()
+        with patch("ssd_prefix.save_file", side_effect=OSError("disk full")) as save:
+            cache.flush(model)
+            self.assertTrue(save.called)
+        evaluate()
+        cache.flush(model)
+        self.assertEqual(self.turn(self.prompt)[0],16)
+        with patch.object(cache.disk, "save") as save:
+            evaluate()
+            cache.flush(model)
+            save.assert_not_called()
+
     def test_unaligned_and_corrupt(self):
         p = self.prompt[:-1]
         cold = self.turn(p, save=True)

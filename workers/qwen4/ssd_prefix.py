@@ -183,5 +183,7 @@ class DiskPrefixes:
                 self._cleanup()
                 size = self._save(tensors, key_hash, point.end, directory)
             _report("save", start, point.end, size)
+            return size > 0
         except _ERRORS as e:
             print(f"ssd_prefix skip reason={type(e).__name__}", flush=True)
+            return False
