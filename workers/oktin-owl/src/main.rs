@@ -1,3 +1,4 @@
+mod hybrid;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oktin_cuda::resident::{DeviceBuf, ResidentCudaEngine, SamplingConfig};
 use oktin_ipc::{
@@ -78,16 +79,18 @@ impl Tower {
             ff: spec.ff as i32,
             depth: spec.depth as i32,
             projection: spec.projection as i32,
-            taps: spec.taps.map(|i| i as i32),
+            taps: spec.taps.map_or([-1; 3], |taps| taps.map(|i| i as i32)),
             flash_from: flash_from as i32,
         };
         eprintln!(
-            "Qwen3-VL: D{}, depth {}, fused from layer {}",
+            "Vision tower D{}, depth {}, fused from layer {}",
             spec.head_dim(),
             spec.depth,
             flash_from
         );
-        let planes = DeviceBuf::alloc(MAX_IMAGE_TOKENS * spec.projection * 4 * size_of::<f32>())?;
+        let planes = DeviceBuf::alloc(
+            MAX_IMAGE_TOKENS * spec.projection * spec.planes() * size_of::<f32>(),
+        )?;
         let pointers: Vec<_> = weights.iter().map(DeviceBuf::as_ptr).collect();
         let mut raw = std::ptr::null_mut();
         // SAFETY: all checkpoint tensor shapes were validated above. The
@@ -103,10 +106,14 @@ impl Tower {
             planes,
         })
     }
-    fn encode(&mut self, bytes: &[u8]) -> Result<(usize, usize, bool)> {
+    fn encode(&mut self, bytes: &[u8], hybrid: bool) -> Result<(usize, usize, bool)> {
         let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         let (width, height) = reader.into_dimensions()?;
-        let (h, w) = grid(width, height)?;
+        let (h, w) = if hybrid {
+            oktin_owl::qwen35::grid(width, height)?
+        } else {
+            grid(width, height)?
+        };
         if h * w > MAX_IMAGE_TOKENS {
             return Err("image grid exceeds workspace".into());
         }
@@ -146,17 +153,27 @@ struct Owl {
     cache_enabled: bool,
     graph_hit: Option<bool>,
 }
-impl Owl {
+enum Runner {
+    Dense(Box<Owl>),
+    Hybrid(Box<hybrid::Worker>),
+}
+impl Runner {
     fn load(root: &Path) -> Result<Self> {
         let tok = Tokenizer::from_file(root.join("tokenizer.json"))?;
         let config: Value = serde_json::from_slice(&std::fs::read(root.join("config.json"))?)?;
-        let spec = VisionSpec::parse(&config["vision_config"])?;
+        let is_hybrid = config["model_type"] == "qwen3_5";
+        let spec = VisionSpec::parse_for(&config["vision_config"], is_hybrid)?;
         let index = root.join("model.safetensors.index.json");
         let path = if index.is_file() {
             index
         } else {
             root.join("model.safetensors")
         };
+        if is_hybrid {
+            return Ok(Self::Hybrid(Box::new(hybrid::Worker::load(
+                &path, tok, &config, spec,
+            )?)));
+        }
         let loader = SafeTensorsLoader::open_qwen3_vl(&path)?;
         let meta = loader.metadata();
         let rope = &config["text_config"]["rope_scaling"];
@@ -212,7 +229,7 @@ impl Owl {
         {
             point_prefix.clear();
         }
-        Ok(Self {
+        Ok(Self::Dense(Box::new(Owl {
             point_prefix,
             model_id: std::env::var("OKTIN_MODEL_ID").unwrap_or_else(|_| MODEL.into()),
             pieces,
@@ -223,8 +240,10 @@ impl Owl {
             active: None,
             cache_enabled: false,
             graph_hit: None,
-        })
+        })))
     }
+}
+impl Owl {
     fn prefill_image(
         &mut self,
         before: String,
@@ -242,7 +261,7 @@ impl Owl {
         let (h, w) = if let Some((_, dims)) = cached {
             dims
         } else {
-            let (h, w, hit) = self.tower.encode(&image)?;
+            let (h, w, hit) = self.tower.encode(&image, false)?;
             self.graph_hit = Some(hit);
             (h, w)
         };
@@ -423,11 +442,17 @@ impl Owl {
         let ms = decode.elapsed().as_secs_f64() * 1000.;
         Ok((text, answer.len(), end, ms))
     }
+}
+impl Runner {
     fn handle(&mut self, r: Request) -> Result<Value> {
         match r.method {
             Method::Ping => Ok(json!({"status":"ok","engine":"oktin-owl","service":"oktin-edge"})),
             Method::ModelsList => {
-                Ok(json!({"object":"list","data":[{"id":self.model_id,"object":"model"}]}))
+                let id = match self {
+                    Self::Dense(w) => &w.model_id,
+                    Self::Hybrid(w) => &w.model_id,
+                };
+                Ok(json!({"object":"list","data":[{"id":id,"object":"model"}]}))
             }
             Method::InferStream => {
                 let mut req: Value =
@@ -438,11 +463,16 @@ impl Owl {
                 // Scope visual KV reuse to the authenticated tenant as well as the caller.
                 req["user"] =
                     Value::String(serde_json::to_string(&(r.system, req["user"].as_str()))?);
-                let result = self.complete(&req);
-                if result.is_err() {
-                    self.invalidate()
+                match self {
+                    Self::Dense(w) => {
+                        let result = w.complete(&req);
+                        if result.is_err() {
+                            w.invalidate()
+                        }
+                        result
+                    }
+                    Self::Hybrid(w) => w.complete(&req),
                 }
-                result
             }
             _ => Err("unsupported method".into()),
         }
@@ -450,7 +480,8 @@ impl Owl {
 }
 
 fn main() -> Result<()> {
-    let mut owl = Owl::load(Path::new("/models"))?;
+    let dir = std::env::var_os("OKTIN_MODEL_DIR").unwrap_or_else(|| "/models".into());
+    let mut owl = Runner::load(Path::new(&dir))?;
     worker::serve(|req| {
         if !matches!(
             req.method,

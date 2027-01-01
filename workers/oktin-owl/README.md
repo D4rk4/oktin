@@ -1,6 +1,6 @@
-# Native Qwen3-VL image inference in Oktin
+# Native Qwen3-VL and Qwen3.5-9B image inference in Oktin
 
-This runner uses the Oktin resident Q4 decoder, BF16 KV, native CUDA vision kernels and interleaved rotary positions. The Rust image and tokenizer libraries handle input and output. It handles one image per request, one request at a time. The default model ID is gui-owl-1.5-8b. Set OKTIN_MODEL_ID for other checkpoints.
+This runner uses the Oktin resident Q4 decoder, BF16 KV, native CUDA vision kernels and interleaved rotary positions. The Rust image and tokenizer libraries handle input and output. It handles one image per request, one request at a time. The worker selects its decoder from `config.json`. Set `OKTIN_MODEL_ID` to override the default API name (`gui-owl-1.5-8b` or `qwen3.5-9b`). Native binaries read the checkpoint from `OKTIN_MODEL_DIR`, defaulting to `/models`.
 
 ## Checkpoint contract
 
@@ -13,7 +13,15 @@ The visual tower reads the feed-forward width, depth, DeepStack indices and proj
 | 8B / GUI-Owl 1.5 8B | 72 | 27 | 8, 16, 24 | 4096 |
 | 32B | 72 | 27 | 8, 16, 24 | 5120 |
 
-The decoder requires a dense Qwen3-VL checkpoint with head dimension 128, interleaved M-RoPE sections [24,20,20], Qwen image and end tokens, and enough VRAM for all layers. Vision shapes also cover 30B-A3B and 235B-A22B. Their MoE decoders are outside this runner. Only GUI-Owl 1.5 8B has been exercised end to end.
+The original decoder requires a dense Qwen3-VL checkpoint with head dimension 128, interleaved M-RoPE sections [24,20,20], Qwen image and end tokens, and enough VRAM for all layers. Vision shapes also cover 30B-A3B and 235B-A22B. Their MoE decoders are outside this runner. GUI-Owl 1.5 8B has been exercised end to end on that path.
+
+### Qwen3.5-9B and UI-Venus-2-9B
+
+The hybrid path supports the dense `qwen3_5` 9B layout with 24 Gated DeltaNet layers and 8 gated full-attention layers. Each full-attention head has 256 channels and uses partial interleaved M-RoPE over the first 64 with sections [11,11,10]. The vision tower has a single merger. Other decoder sizes and MoE layouts are unsupported.
+
+Use the original sharded BF16 checkpoint. Oktin quantizes the large decoder projections to Q4 on the GPU at startup. Embeddings, LM head, small decay and beta projections, vision weights and attention KV stay in BF16. The recurrent state uses FP32. The decoder requires Ampere or newer with W4A16 enabled. It processes 512 tokens per chunk, with an 8192-token total budget including the answer. Small screenshots are scaled to about 1536 visual tokens to improve grounding. The upper bound is 2304. The worker resets convolution and recurrent state on each request. The Qwen3-VL prefix cache, persistent Q4 cache and decoder graphs are disabled for this path.
+
+The worker uses greedy decoding with thinking disabled. For [owl-point](../owl-point/README.md) it validates a normalized pair in [0,1000] and converts `[-1,-1]` to `{"point_2d":null}`. The worker only proposes a point. It never clicks or types.
 
 ## Build and run
 
@@ -25,15 +33,17 @@ docker run --rm --gpus all --network host --init --tmpfs /tmp:size=64m \
   -v "$MODEL_DIR:/models:ro" oktin-owl
 ```
 
-The API exposes GET /health, GET /v1/models and non-streaming POST /v1/chat/completions. The decoder uses greedy sampling. It accepts text or one PNG or JPEG data URI. For the point contract it checks each proposed token against the JSON prefix grammar and consults the logits when a token would break the schema or terminate an incomplete response. It returns a validated point or null. The yes/no contract has output validation. Arbitrary grammars and video are unsupported. The only HTTP listener is oktin-edge on 127.0.0.1:8080. It launches the GPU worker on a private Unix socket under /tmp/oktin. This example uses Linux host networking. Use the gateway key policy for any non-loopback listener.
+For [UI-Venus-2-9B](https://huggingface.co/inclusionAI/UI-Venus-2-9B), point `MODEL_DIR` at the local snapshot and add `-e OKTIN_MODEL_ID=inclusionAI/UI-Venus-2-9B` to the Docker command before the image name. Use the same ID in `OWL_MODEL` when running the optional point worker.
+
+The API exposes GET /health, GET /v1/models and non-streaming POST /v1/chat/completions. The decoder uses greedy sampling. It accepts text or one PNG or JPEG data URI. For the Qwen3-VL point contract it checks each proposed token against the JSON prefix grammar and consults the logits when a token would break the schema or terminate an incomplete response. It returns a validated point or null. The yes/no contract has output validation. Arbitrary grammars and video are unsupported. The only HTTP listener is oktin-edge on 127.0.0.1:8080. It launches the GPU worker on a private Unix socket under /tmp/oktin. This example uses Linux host networking. Use the gateway key policy for any non-loopback listener.
 
 ## Execution
 
-The CPU decodes PNG or JPEG to RGB8. The GPU resamples it with two separable Catmull-Rom passes. A captured CUDA graph then normalizes pixels, builds temporal patches, runs the complete visual tower and produces the four output planes. The decoder and visual tower share these planes on device. Input storage, the workspace and the planes stay allocated across requests. Each model instance keeps up to six graphs keyed by both grid dimensions. The resized frame is replaced before replay, including when a new source image maps to an existing grid.
+The CPU decodes PNG or JPEG to RGB8. The GPU resamples it with two separable Catmull-Rom passes. A captured CUDA graph then normalizes pixels, builds temporal patches, runs the complete visual tower and produces the output planes (four for Qwen3-VL, one for Qwen3.5). The decoder and visual tower share these planes on device. Input storage, the workspace and the planes stay allocated across requests. Each model instance keeps up to six graphs keyed by both grid dimensions. The resized frame is replaced before replay, including when a new source image maps to an existing grid.
 
 The vision GEMM uses pipelined 128×128 tiles with FP32 accumulators for large projections. Small matrices keep the WMMA path. During uncached visual prefill the decoder can select batches of up to 1152 rows when the GPU memory budget permits. It avoids leaving a small tail below the large tensor-core dispatch threshold.
 
-## Tuning
+## Qwen3-VL tuning
 
 - OKTIN_VL_FLASH_FROM selects the first layer using fused attention. The default 0 applies it to every block. Set the value to the tower depth for the dense reference path or to 17 for a partial comparison. The fused path processes all heads in one launch and avoids the quadratic score buffer. Accumulation uses FP32, inputs and outputs use BF16.
 - An optional persistent Q4 weight cache needs a writable directory mounted at /cache for UID 10001, XDG_CACHE_HOME=/cache and OKTIN_OWL_REVISION set to the exact 40-character checkpoint commit. Use a new revision for changed weights. The first launch prepares the cache. Set RAYON_NUM_THREADS to bound CPU quantization parallelism.
@@ -49,7 +59,7 @@ From this directory, run the CPU contract tests and the small CUDA numerical tes
 
 ```sh
 cargo test --locked --lib
-for test in attention tower resize linear; do
+for test in attention tower resize linear qwen35; do
     nvcc -O3 -std=c++17 -arch=sm_86 --use_fast_math "tests/$test.cu" -o "/tmp/oktin-$test" &&
         "/tmp/oktin-$test" || exit 1
 done
@@ -61,3 +71,28 @@ nvcc -O3 -std=c++17 -arch=sm_86 --use_fast_math ../../crates/oktin-cuda/tests/fu
 ```
 
 The attention test compares sampled rows to an independent CPU calculation and checks all outputs for finiteness. The tower test compares fused and reference paths on a small irregular grid with synthetic weights. It also compares graph replay with direct execution after switching grids and changing frame contents. The resize, linear and packed tests check RGB bytes, BF16 results and integer dot products respectively. The FFN test compares quantized bytes, scales and bias to two independent projection calls followed by a scalar CUDA reference. Its timing excludes the scalar reference from the control. Model accuracy requires a separate end-to-end evaluation.
+
+
+The Qwen3.5 CUDA test compares the recurrent update with a scalar reference, checks chunk boundaries and state reset, and verifies causal GQA and M-RoPE on an irregular image grid. Run `compute-sanitizer --tool memcheck /tmp/oktin-qwen35` for device memory checks.
+
+For an end-to-end smoke test, run the Venus worker and owl-point, then pass the local [UI-Venus-2 grounding fixtures](https://github.com/inclusionAI/UI-Venus/tree/UI-Venus-2/models/grounding/test_cases) to the following command. Python is only needed for this optional client.
+
+```sh
+python3 tests/venus.py /path/to/UI-Venus/models/grounding/test_cases --port 8081
+```
+
+The client compares returned pixel coordinates with each annotated bounding box. The three examples are a smoke test and do not estimate benchmark accuracy.
+
+### RTX A4000 smoke test
+
+Tested with the unmodified BF16 [UI-Venus-2-9B snapshot](https://huggingface.co/inclusionAI/UI-Venus-2-9B/tree/90d6dfe13ece735f82793635b69bcc10c710e2ab), CUDA 12.8.1 and SM86. All four shard hashes matched. The release worker reported ready after 42 seconds including loading and quantization. `nvidia-smi` reported 9180 MiB for the GPU process after loading and 9182 MiB after the requests. The peak during loading was not measured.
+
+The final run used the default hybrid settings, one request at a time, via loopback Edge and owl-point. The timing includes the HTTP round trip. Each example ran once after warm-up.
+
+| Fixture | Pixel coordinates | Ground truth box | Elapsed |
+| --- | --- | --- | ---: |
+| vivado_windows_9 | 360.96, 1035.36 | 345, 1023 – 377, 1052 | 2545 ms |
+| android_studio_macos_51 | 2142.72, 1276.56 | 2134, 1271 – 2152, 1292 | 2819 ms |
+| pycharm_macos_60 | 771.84, 194.40 | 674, 181 – 882, 216 | 2714 ms |
+
+A separate 1024×640 synthetic screen placed the same SAVE button at (220, 310), (800, 310), then (220, 310). At native resolution the model missed the button vertically. Scaling to a 50×31 grid produced the correct label on all three requests and coordinates within two pixels of each center. Point latency increased from roughly 0.8 s to 1.66 s. This small-screen policy is specific to the hybrid worker.

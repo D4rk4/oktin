@@ -187,7 +187,7 @@ fn selects_shapes_and_deepstack_from_checkpoint() {
             "spatial_merge_size":2,"hidden_act":"gelu_pytorch_tanh"});
         let spec = VisionSpec::parse(&cfg).unwrap();
         assert_eq!(spec.head_dim(), width / 16);
-        assert_eq!(spec.taps, taps);
+        assert_eq!(spec.taps, Some(taps));
         assert_eq!(spec.projection, output);
         let shapes = spec.weights();
         assert_eq!(shapes.len(), 3 + depth * 12 + 4 * 6);

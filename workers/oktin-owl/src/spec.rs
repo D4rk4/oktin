@@ -8,10 +8,13 @@ pub struct VisionSpec {
     pub ff: usize,
     pub depth: usize,
     pub projection: usize,
-    pub taps: [usize; 3],
+    pub taps: Option<[usize; 3]>,
 }
 impl VisionSpec {
     pub fn parse(c: &Value) -> Result<Self> {
+        Self::parse_for(c, false)
+    }
+    pub fn parse_for(c: &Value, hybrid: bool) -> Result<Self> {
         for (field, expected) in [
             ("num_heads", 16),
             ("patch_size", 16),
@@ -29,7 +32,19 @@ impl VisionSpec {
             ff: serde_json::from_value(c["intermediate_size"].clone())?,
             projection: serde_json::from_value(c["out_hidden_size"].clone())?,
             depth: serde_json::from_value(c["depth"].clone())?,
-            taps: serde_json::from_value(c["deepstack_visual_indexes"].clone())?,
+            taps: if hybrid {
+                if c["deepstack_visual_indexes"]
+                    .as_array()
+                    .is_none_or(|a| !a.is_empty())
+                {
+                    return Err("Qwen3.5 requires a single vision merger".into());
+                }
+                None
+            } else {
+                Some(serde_json::from_value(
+                    c["deepstack_visual_indexes"].clone(),
+                )?)
+            },
         };
         spec.validate(c)?;
         Ok(spec)
@@ -43,11 +58,17 @@ impl VisionSpec {
                 return Err("invalid vision dimensions".into());
             }
         }
-        let [a, b, d] = self.taps;
-        if !(a < b && b < d && d < self.depth && self.depth <= 128) {
+        if !(1..=128).contains(&self.depth)
+            || self
+                .taps
+                .is_some_and(|[a, b, d]| !(a < b && b < d && d < self.depth))
+        {
             return Err("invalid DeepStack indices".into());
         }
         Ok(())
+    }
+    pub fn planes(&self) -> usize {
+        if self.taps.is_some() { 4 } else { 1 }
     }
     pub fn head_dim(&self) -> usize {
         self.width / 16
@@ -81,7 +102,7 @@ impl VisionSpec {
                 pair(format!("blocks.{layer}.{name}"), out, input)
             }
         }
-        for i in 0..4 {
+        for i in 0..self.planes() {
             let key = if i == 0 {
                 "merger".into()
             } else {

@@ -364,7 +364,9 @@ extern "C" int owl_create(VisionSession **out, const B *const *weights, const Vi
     session->cfg = *cfg;
     session->planes = planes;
     try {
-        session->weights.assign(weights, weights + 3 + cfg->depth * 12 + 24);
+        // Qwen3.5 has only the final merger. Never read a missing DeepStack pointer.
+        const int mergers = cfg->taps[0] < 0 ? 1 : 4;
+        session->weights.assign(weights, weights + 3 + cfg->depth * 12 + 6 * mergers);
     } catch (...) {
         delete session;
         return int(cudaErrorMemoryAllocation);
@@ -421,3 +423,4 @@ extern "C" int owl_render(VisionSession *s, const unsigned char *pixels, int w, 
     err = cudaStreamSynchronize(s->stream);
     return rc ? rc : int(err);
 }
+#include "qwen35.cuh"

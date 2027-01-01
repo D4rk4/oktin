@@ -1,0 +1,241 @@
+// Qwen3.5-9B batch-one kernels. The worker validates these dimensions before
+// uploading weights. All projections use Oktin's resident GEMM/GEMV on stream 0.
+#pragma once
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+namespace q35 {
+using BF = __nv_bfloat16;
+constexpr int H = 4096, K = 2048, QKV = 2 * K + H;
+constexpr int D = 256, KV = 4 * D;
+constexpr int V = 128, Heads = 32;
+
+__device__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
+
+__device__ float sum(float v) {
+#pragma unroll
+    for (int i = 16; i; i >>= 1)
+        v += __shfl_xor_sync(0xffffffff, v, i);
+    return v;
+}
+
+// Exactly 256 threads per block.
+template<bool Max = false> __device__ float reduce_block(float x) {
+    __shared__ float part[8];
+    const int t = threadIdx.x;
+#pragma unroll
+    for (int i = 16; i; i >>= 1) {
+        float y = __shfl_xor_sync(0xffffffff, x, i);
+        x = Max ? fmaxf(x, y) : x + y;
+    }
+    __syncthreads();
+    if (!(t % 32)) part[t / 32] = x;
+    __syncthreads();
+    x = part[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i)
+        x = Max ? fmaxf(x, part[i]) : x + part[i];
+    return x;
+}
+
+struct Span {
+    int pos, count, first, height, width;
+};
+
+__global__ void embed(const BF *table, const unsigned *ids, const float *image, float *x, Span s) {
+    int row = blockIdx.x, idx = s.pos + row - s.first;
+    bool visual = idx >= 0 && idx < s.height * s.width;
+    for (int i = threadIdx.x; i < H; i += blockDim.x)
+        x[row * H + i] = visual ? image[idx * H + i] : float(table[ids[row] * H + i]);
+}
+
+// Residual stream remains FP32. Qwen3.5 text RMSNorm has a unit offset.
+__global__ void norm(float *x, const float *residual, const BF *weight, float *out) {
+    int start = blockIdx.x * H;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < H; i += 256) {
+        float y = x[start + i];
+        if (residual) x[start + i] = y = y + residual[start + i];
+        ss += y * y;
+    }
+    float gain = rsqrtf(reduce_block(ss) / H + 1e-6f);
+    for (int i = threadIdx.x; i < H; i += 256)
+        out[start + i] = x[start + i] * gain * (1.f + float(weight[i]));
+}
+
+__global__ void gates(float *a, float *b, const BF *log_a, const BF *bias, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    float x = a[i] + float(bias[i % Heads]);
+    float softplus = fmaxf(x, 0.f) + log1pf(expf(-fabsf(x)));
+    a[i] = expf(-expf(float(log_a[i % Heads])) * softplus);
+    b[i] = sigmoid(b[i]);
+}
+
+// Each channel owns its three most recent raw inputs across chunk boundaries.
+__global__ void conv(float *x, const BF *weight, float *history, int n, bool reset) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    float a = reset ? 0.f : history[j];
+    float b = reset ? 0.f : history[QKV + j];
+    float c = reset ? 0.f : history[2 * QKV + j];
+    const BF *w = weight + 4 * j;
+    for (int i = j; i < n * QKV; i += QKV) {
+        float d = x[i];
+        float y = float(w[0])*a + float(w[1])*b + float(w[2])*c + float(w[3])*d;
+        x[i] = y * sigmoid(y);
+        a = b; b = c; c = d;
+    }
+    history[j] = a;
+    history[QKV + j] = b;
+    history[2 * QKV + j] = c;
+}
+
+// As in Oktin's Qwen4 GDN, one warp retains four rows of FP32 state.
+// Two value heads share a key head. Q and K are L2-normalized per head.
+__global__ void recurrent(const float *qkv, const float *decay, const float *beta,
+                          float *state, float *out, int n, bool reset) {
+    const int lane = threadIdx.x, head = blockIdx.y;
+    const int row = head * V + (blockIdx.x * 4 + threadIdx.y) * 4;
+    const int key = head / 2 * V + lane;
+    float s[4][4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            s[r][i] = reset ? 0.f : state[(row + r) * V + lane + 32*i];
+    for (int t = 0; t < n; ++t) {
+        const float *x = qkv + t * QKV;
+        float q[4], k[4], qq = 0.f, kk = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q[i] = x[key + i*32];
+            k[i] = x[K + key + i*32];
+            qq += q[i]*q[i]; kk += k[i]*k[i];
+        }
+        float qs = rsqrtf(sum(qq) + 1e-6f) * rsqrtf(float(V));
+        float ks = rsqrtf(sum(kk) + 1e-6f);
+        float g = decay[t * Heads + head], b = beta[t * Heads + head];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float pred = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s[r][i] *= g;
+                pred += s[r][i] * (k[i] * ks);
+            }
+            float delta = b * (x[2 * K + row + r] - sum(pred)), y = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                s[r][i] += delta * (k[i] * ks);
+                y += s[r][i] * (q[i] * qs);
+            }
+            y = sum(y);
+            if (!lane) out[t * H + row + r] = y;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            state[(row + r) * V + lane + i*32] = s[r][i];
+}
+
+// The gated GDN norm, unlike the text RMSNorm, has no unit offset.
+__global__ void gated_norm(float *x, const float *z, const BF *weight) {
+    int d = threadIdx.x, i = blockIdx.x * V + d;
+    float y = d < V ? x[i] : 0.f;
+    float gain = rsqrtf(reduce_block(d < V ? y*y : 0.f) / V + 1e-6f);
+    if (d < V) x[i] = y * gain * float(weight[d]) * z[i] * sigmoid(z[i]);
+}
+
+// Q is interleaved with its output gate per head. The first 64 dimensions
+// form 32 NeoX pairs, interleaved T,H,W according to [11,11,10].
+__global__ void qk(float *q, const float *k, const float *v, const BF *qn, const BF *kn,
+                   BF *kc, BF *vc, Span s) {
+    int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x, pos = s.pos + t;
+    bool query = h < 16;
+    int offset = query ? (t * 16 + h) * 2 * D : t * KV + (h - 16) * D;
+    const float *src = (query ? q : k) + offset;
+    const BF *weight = query ? qn : kn;
+    float y = src[d];
+    float scale = rsqrtf(reduce_block(y*y) / D + 1e-6f);
+    __shared__ float normed[D];
+    normed[d] = y = y * scale * (1.f + float(weight[d]));
+    __syncthreads();
+    if (d < 64) {
+        int f = d % 32;
+        int idx = pos - s.first, size = s.height * s.width;
+        if (idx >= 0 && idx < size) {
+            pos = s.first;
+            if (f % 3 == 1) pos += idx / s.width;
+            if (f % 3 == 2) pos += idx % s.width;
+        } else if (idx >= size) {
+            pos += max(s.height, s.width) - size;
+        }
+        float sn, cs;
+        __sincosf(pos * powf(1e7f, -float(f) / 32.f), &sn, &cs);
+        y = y * cs + (d < 32 ? -sn : sn) * normed[d ^ 32];
+    }
+    if (query) q[offset + d] = y;
+    else {
+        int i = (s.pos + t) * KV + (h - 16) * D + d;
+        kc[i] = BF(y);
+        vc[i] = BF(v[offset + d]);
+    }
+}
+
+// One causal score row per CTA, never a quadratic workspace.
+__global__ void attend(const float *q, const BF *kc, const BF *vc, float *out, Span s) {
+    extern __shared__ float scores[];
+    int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    int n = s.pos + t + 1, lane = d % 32;
+    int row = (t * 16 + h) * D, col = (h / 4) * D;
+    const float *query = q + 2 * row;
+    float mx = -INFINITY;
+    for (int j = d / 32; j < n; j += 8) {
+        float dot = 0.f;
+#pragma unroll
+        for (int i = lane; i < D; i += 32)
+            dot += query[i] * float(kc[j * KV + col + i]);
+        dot = sum(dot) * (1.f/16.f);
+        if (!lane) scores[j] = dot;
+        mx = fmaxf(mx, dot);
+    }
+    mx = reduce_block<true>(mx);
+    float denom = 0.f;
+    for (int j = d; j < n; j += 256) {
+        float e = expf(scores[j] - mx);
+        scores[j] = e;
+        denom += e;
+    }
+    denom = reduce_block(denom);
+    float y = 0.f;
+    for (int j = 0; j < n; ++j)
+        y += scores[j] * float(vc[j * KV + col + d]);
+    out[row + d] = (y / denom) * sigmoid(query[D + d]);
+}
+
+extern "C" int owl35_embed(const BF *table, const unsigned *ids, const float *image, float *x, Span s) {
+    embed<<<s.count,256>>>(table, ids, image, x, s);
+    return int(cudaGetLastError());
+}
+extern "C" int owl35_norm(float *x, const float *residual, const BF *w, float *out, int n) {
+    norm<<<n,256>>>(x, residual, w, out);
+    return int(cudaGetLastError());
+}
+extern "C" int owl35_gdn(float *qkv, const float *z, float *a, float *b,
+                          const BF *conv_w, const BF *log_a, const BF *bias, const BF *norm_w,
+                          float *history, float *state, float *out, Span s) {
+    conv<<<QKV/256,256>>>(qkv, conv_w, history, s.count, s.pos == 0);
+    gates<<<(s.count*Heads+255)/256,256>>>(a, b, log_a, bias, s.count*Heads);
+    recurrent<<<dim3(V/16,Heads),dim3(32,4)>>>(qkv, a, b, state, out, s.count, s.pos == 0);
+    gated_norm<<<s.count*Heads,256>>>(out,z,norm_w);
+    return int(cudaGetLastError());
+}
+extern "C" int owl35_attention(float *q, const float *k, const float *v, const BF *qn,
+                                const BF *kn, BF *kc, BF *vc, float *out, Span s) {
+    qk<<<dim3(s.count,20),256>>>(q,k,v,qn,kn,kc,vc,s);
+    attend<<<dim3(s.count,16),256,(s.pos+s.count)*sizeof(float)>>>(q,kc,vc,out,s);
+    return int(cudaGetLastError());
+}
+} // namespace q35

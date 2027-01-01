@@ -322,15 +322,20 @@ pub struct SafeTensorsLoader {
 
 impl SafeTensorsLoader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, LoaderError> {
-        Self::open_impl(path.as_ref(), false)
+        Self::open_impl(path.as_ref(), None)
     }
 
     /// Only for the multimodal runner that handles the visual tower and M-RoPE.
     pub fn open_qwen3_vl(path: &Path) -> Result<Self, LoaderError> {
-        Self::open_impl(path, true)
+        Self::open_impl(path, Some("qwen3_vl"))
     }
 
-    fn open_impl(path: &Path, vl: bool) -> Result<Self, LoaderError> {
+    /// Keep the visual tower without discarding the hybrid decoder metadata.
+    pub fn open_qwen3_5_vl(path: &Path) -> Result<Self, LoaderError> {
+        Self::open_impl(path, Some("qwen3_5"))
+    }
+
+    fn open_impl(path: &Path, vl: Option<&str>) -> Result<Self, LoaderError> {
         let format = detect_format(path);
         match format {
             ModelFormat::SafeTensors => Self::open_shards(&[path.to_path_buf()], format, vl),
@@ -382,7 +387,7 @@ impl SafeTensorsLoader {
     fn open_shards(
         shard_paths: &[PathBuf],
         format: ModelFormat,
-        vl: bool,
+        vl: Option<&str>,
     ) -> Result<Self, LoaderError> {
         let mut shards = Vec::with_capacity(shard_paths.len());
         let mut entries = Vec::new();
@@ -429,9 +434,9 @@ impl SafeTensorsLoader {
                 if name == "__metadata__" {
                     continue;
                 }
-                let Some(canonical_name) = canonical_text_tensor_name(name)
-                    .or_else(|| (vl && name.starts_with("model.visual.")).then(|| name.clone()))
-                else {
+                let Some(canonical_name) = canonical_text_tensor_name(name).or_else(|| {
+                    (vl.is_some() && name.starts_with("model.visual.")).then(|| name.clone())
+                }) else {
                     // Vision tower / MTP draft tensors are outside text-only inference scope.
                     continue;
                 };
@@ -556,12 +561,16 @@ impl SafeTensorsLoader {
             if config_path.exists() {
                 let cfg_text = fs::read_to_string(&config_path).map_err(LoaderError::Io)?;
                 let mut cfg_val = parse_json(&cfg_text).map_err(LoaderError::InvalidFormat)?;
-                if vl && let JsonValue::Object(cfg) = &mut cfg_val {
-                    if cfg.get("model_type").and_then(JsonValue::as_str) != Some("qwen3_vl") {
-                        return Err(LoaderError::InvalidFormat("expected Qwen3-VL".into()));
+                if let Some(expected) = vl
+                    && let JsonValue::Object(cfg) = &mut cfg_val
+                {
+                    if cfg.get("model_type").and_then(JsonValue::as_str) != Some(expected) {
+                        return Err(LoaderError::InvalidFormat(format!("expected {expected}")));
                     }
                     // The language tower uses Qwen3 weights. Position indices are supplied by the runner.
-                    cfg.insert("model_type".into(), JsonValue::String("qwen3".into()));
+                    if expected == "qwen3_vl" {
+                        cfg.insert("model_type".into(), JsonValue::String("qwen3".into()));
+                    }
                 }
                 let detected = detect_config_capabilities(&cfg_val)?;
                 if let JsonValue::Object(cfg) = cfg_val {
@@ -1816,6 +1825,16 @@ mod tests {
                 ("mtp.fc.weight", &[7, 0, 0, 0]),
             ],
         );
+        let vl = SafeTensorsLoader::open_qwen3_5_vl(&path).unwrap();
+        assert_eq!(vl.metadata().model_type, "qwen3_5");
+        assert!(vl.metadata().has_linear_attention);
+        assert_eq!(
+            vl.weights_slice("model.visual.blocks.0.attn.qkv.weight")
+                .unwrap(),
+            &[6, 0, 0, 0]
+        );
+        assert!(vl.weights_slice("mtp.fc.weight").is_err());
+        assert!(SafeTensorsLoader::open_qwen3_vl(&path).is_err());
         let loader = open_model_auto(&path).expect("qwen3_5 text mapping opens");
         let names: Vec<&str> = loader
             .tensor_entries()
