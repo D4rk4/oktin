@@ -1,9 +1,9 @@
-"""Opt-in Qwen4 sparse attention on Thor, with compact group IDs throughout.
+"""Opt-in Qwen4 sparse attention, with compact group IDs throughout.
 
 Online softmax and tiled attention follow Tri Dao, Daniel Y. Fu, Stefano
 Ermon, Atri Rudra and Christopher Ré, https://arxiv.org/abs/2205.14135.
 The short path follows vLLM's Qwen4Exp split-K and BF16 gate boundary
-(vllm/models/qwen4_exp/nvidia/ops/qsa.py, g647a76866).
+(vllm/models/qwen4_exp/nvidia/ops/qsa.py, g647a76866 and gfb3ddf7fb).
 """
 import torch
 import triton
@@ -247,17 +247,20 @@ def _online(Q, Gate, K, V, Groups, Pos, Out, LSE, Context, GateRow, GateHead,
 
 
 @triton.jit
-def _gate(Y, LSE, Gate, Out, token_stride, head_stride, HEADS: tl.constexpr, SPLITS: tl.constexpr):
+def _gate(Y, LSE, Gate, Out, token_stride, head_stride, HEADS: tl.constexpr,
+          SPLITS: tl.constexpr, SPAN: tl.constexpr):
     head = tl.program_id(0)
     col = tl.arange(0, 256)
     offset = head * 256 + col
     gate = Gate + (head // HEADS * token_stride + head % HEADS * head_stride)
     g = tl.load(gate + col).to(tl.float32)
     if SPLITS > 1:
-        part = head * SPLITS + tl.arange(0, SPLITS)
-        mass = tl.load(LSE + part)
+        # Pad the reduction lanes only. The scratch buffer has SPLITS rows.
+        lane = tl.arange(0, SPAN)
+        part = head * SPLITS + lane
+        mass = tl.load(LSE + part, lane < SPLITS, -float("inf"))
         w = tl.exp2(mass - tl.maximum(tl.max(mass, 0), -1.e20))
-        partial = tl.load(Y + part[:, None] * 256 + col[None, :])
+        partial = tl.load(Y + part[:, None] * 256 + col[None, :], lane[:, None] < SPLITS, 0.)
         acc = tl.sum(partial * w[:, None], 0) / tl.maximum(tl.sum(w, 0), 1.e-20)
         y = acc.to(tl.bfloat16).to(tl.float32)
     else:
@@ -273,7 +276,7 @@ def apply_gate(y, gate):
         raise ValueError("invalid QSA gate layout")
     out = torch.empty_like(y)
     _gate[(len(y) * gate.size(1),)](y, y, gate, out, gate.stride(0), gate.stride(1),
-                                     gate.size(1), 1, num_warps=1)
+                                     gate.size(1), 1, 1, num_warps=1)
     return out
 
 
@@ -292,7 +295,19 @@ def _thor_tiles(n, kv):
     return 32, 1, 2
 
 
-def prefill(q, gate, keys, values, groups, pos, *, match_tiles=True):
+def _grouped_tiles(n, kv):
+    """Match the BF16 tile and split boundaries of vLLM gfb3ddf7fb on SM121."""
+    # The number of independent partitions changes which probabilities
+    # round to BF16 against the same running maximum before the PV product.
+    jobs = n * kv
+    for limit, layout in ((1, (64, 33, 8)), (2, (32, 48, 8)), (4, (64, 8, 8)),
+                          (8, (32, 8, 4)), (24, (64, 2, 8)), (48, (32, 2, 8))):
+        if jobs <= limit:
+            return layout
+    return 32, 1, 4
+
+
+def prefill(q, gate, keys, values, groups, pos, *, match_tiles=True, grouped=False):
     n, heads, dim = q.shape
     kv = keys.size(1)
     if (dim != 256 or not 0 < kv <= heads or heads % kv
@@ -306,7 +321,8 @@ def prefill(q, gate, keys, values, groups, pos, *, match_tiles=True):
     group = heads // kv
     tile = 8 if group <= 8 else 16
     out = torch.empty_like(q)
-    columns, splits, warps = _thor_tiles(n, kv) if match_tiles else (32, 1, 2)
+    plan = _grouped_tiles if grouped else _thor_tiles
+    columns, splits, warps = plan(n, kv) if match_tiles else (32, 1, 2)
     partial = lse = out
     if splits > 1:
         partial = q.new_empty((n, heads, splits, dim), dtype=torch.float32)
@@ -314,8 +330,8 @@ def prefill(q, gate, keys, values, groups, pos, *, match_tiles=True):
     _online[(n, kv, triton.cdiv(group, tile) * splits)](
         q, gate, keys, values, groups, pos, partial, lse, len(keys),
         gate.stride(0), gate.stride(1), kv, group, tile, columns, splits,
-        num_warps=warps, num_stages=2 if columns == 64 else 3)
+        num_warps=warps, num_stages=2 if grouped or columns == 64 else 3)
     if splits > 1:
         _gate[(n * heads,)](partial, lse, gate, out, gate.stride(0), gate.stride(1),
-                            heads, splits, num_warps=8)
+                            heads, splits, triton.next_power_of_2(splits), num_warps=2 if grouped else 8)
     return out.view(n, -1)

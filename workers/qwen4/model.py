@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from attention import Attention, Conv, Delta, Positions, append_history, stream_norm
+from numerics import enabled
 from projections import BlockFP8, fixed_panel
 from weights import Experts, Weights, project
 
@@ -152,6 +153,7 @@ class Lexical:
         self.gain = [1 + weights.cuda(prefix + "norm_" + name + ".weight").float().view(c.hc_count, -1)
                      for name in ("key", "query", "conv")]
         self.conv = Conv(weights.cuda(prefix + "conv1d.weight"), c.ngram_size)
+        self.conv.round_ple_sum = enabled("OKTIN_Q4_PLE_BF16_SILU")
         self.kv = weights.linear(prefix, "key_proj", "value_proj")
         e += "ngram_embedding."
         self.scale = weights.cuda(e + "weight_scale")
@@ -166,7 +168,6 @@ class Lexical:
             raise ValueError("invalid PLE vocabulary")
         if any(s.dtype != torch.float8_e4m3fn or s.shape[1:] != (width,) for s in shards):
             raise ValueError("expected FP8 PLE shards")
-        from numerics import enabled
         self.mapped = enabled("OKTIN_Q4_MAPPED_PLE")
         if self.mapped:
             from ple_rows import MappedRows
@@ -244,6 +245,7 @@ class MoE(_GatedMLP):
     def __init__(self, weights, prefix, c, api, experts=None):
         self.experts = Experts(weights, prefix, c, api) if experts is None else experts
         self.k = c.num_experts_per_tok
+        self.cutlass = experts is None and getattr(api, "cutlass_moe", False) and self.experts.mode == "w4a4"
         # The BF16 draft supplies its own experts without grouped prefill.
         self.align_tail = api.moe_tail and getattr(self.experts, "prefill", False) and self.k == 8
         self.renorm = getattr(c, "norm_topk_prob", True)
@@ -251,6 +253,7 @@ class MoE(_GatedMLP):
         self.split_router = getattr(api, "split_router", False)
         self.fp32_gates = getattr(api, "fp32_gates", False)
         self.has_shared = (getattr(c, "shared_expert_intermediate_size", 1) or 0) > 0
+        self.defer_shared = self.cutlass and self.has_shared and self.fp32_gates
         if not self.has_shared:
             self.router = weights.linear(prefix, "gate")
             return
@@ -261,7 +264,27 @@ class MoE(_GatedMLP):
             self.up = BlockFP8(self.up)
             self.down = BlockFP8(self.down)
 
-    def __call__(self, x):
+    def _cutlass_forward(self, x, hc):
+        # Keep the actual row count. Padding one BF16 row to eight changes
+        # the GEMM reduction and can replace the last selected expert.
+        router = self.router[:-1] if self.has_shared else self.router
+        logits = F.linear(x, router)
+        from w4a4 import cutlass_route, cutlass_shared
+        probs, ids = cutlass_route(logits, self.k, self.renorm)
+        routed = self.experts(x, ids, probs)
+        if not self.has_shared:
+            return routed
+        gate = F.linear(x, self.router[-1:])
+        shared = cutlass_shared(x, self.up, self.down)
+        if hc is not None:
+            from gate_math import combine
+            residual, scale = hc
+            return combine(residual.contiguous(), routed, scale, shared, gate)
+        return torch.addcmul(routed.float(), shared.float(), gate.float().sigmoid()).to(x.dtype)
+
+    def __call__(self, x, *, hc=None):
+        if self.cutlass:
+            return self._cutlass_forward(x, hc)
         n = len(x)
         if self.align_tail and 8 < n < 1024:
             # At 1024 rows the router follows the full block's reduction on Thor.
@@ -344,6 +367,8 @@ class Layer:
             capture.append(mixed)
         x = self.a.combine(x, self.attn(mixed, pos, angles, limit, indexed, rewind=rewind), scale)
         mixed, scale = self.b(x)
+        if getattr(self.mlp, "defer_shared", False):
+            return self.mlp(mixed, hc=(x, scale))
         return self.b.combine(x, self.mlp(mixed), scale)
 
 

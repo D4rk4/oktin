@@ -1,8 +1,95 @@
 # Qwen4 MoE at 128K
 
-The [HTTP prefill measurements](#sm110-prefill-with-fewer-intermediate-tensors) include a single run with **326/400** and **22.7618 s** to first content on a cold 131072-token prompt. Earlier experiments below isolate precision and performance changes.
+## Cross-platform quality and timing
+
+Each row uses one unbatched worker, one GPU, greedy decoding, no draft, no thinking, a 133120-ID context limit, 4096-ID chunks and prefix reuse within a single client. The inputs come from [bench_long.py](bench_long.py). Each engine received identical prompt IDs within a checkpoint. Six retrieval answers are graded. The question beyond the document cutoff does not count.
+
+Each score covers **four generated programs** with 100 deterministic checks per program from [bench_cases.py](bench_cases.py), seed 74113. The generation limit is 1536 IDs per program. The programs ran separately in unprivileged, offline, read-only containers with CPU, memory, process and time limits. A change to one program can move the total by 100. Treat these as paired outcomes on one workload.
+
+| GPU | Checkpoint | Engine | Paint | Deps | Log | Limit | Total | Retrieval | Cold TTFT (s) | Code (tok/s) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SM110 | 35B-A3B | Oktin | 100 | 100 | 26 | 100 | 326/400 | 6/6 | 22.30 | 36.25 |
+| SM110 | 35B-A3B | vLLM platform build | 7 | 100 | 8 | 26 | 141/400 | 6/6 | 27.29 | 8.51 |
+| SM110 | Flash Next | Oktin | 100 | 100 | 100 | 100 | 400/400 | 6/6 | 70.00 | 8.11 |
+| SM110 | Flash Next | vLLM platform build | 100 | 100 | 100 | 100 | 400/400 | 6/6 | 60.04 | 6.93 |
+| SM121 | 35B-A3B | Oktin | 7 | 79 | 100 | 24 | 210/400 | 6/6 | 185.37 | 28.16 |
+| SM121 | 35B-A3B | vLLM upstream model | 7 | 98 | 5 | 100 | 210/400 | 6/6 | 24.75 | 36.36 |
+| SM121 | Flash Next | Oktin | 100 | 100 | 100 | 100 | 400/400 | 6/6 | 256.78 | 14.48 |
+| SM121 | Flash Next | vLLM upstream model | 100 | 100 | 100 | 100 | 400/400 | 6/6 | 46.09 | 19.86 |
+
+TTFT measures the first generated ID on the cold 131072-ID prompt. Oktin times the first yield from the worker. vLLM reports its request metric `first_token_latency`. Code throughput is the median of the four individual rates, using generated IDs after the first divided by elapsed time after the first. These offline measurements exclude loading and HTTP transport. The earlier HTTP measurements with speculation below use a different protocol.
+
+### Runtime and inputs
+
+- [Qwen4 35B-A3B NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/7d83fac3c8f038eebf69d6373e332853fb5001a7) uses the original document. The 14-prompt SHA-256 is `df97a8daa9935dc1235d81ec298f5d32223c03e548f17181c08a895c95b5d68e`.
+- [Qwen3.8 Flash Next NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4/tree/7b719225242aacd3dbd3f9407468c2ee9a9d2594) uses its own chat template. To reproduce the 131072-ID cutoff, insert `" contains 99 blue notebooks and 433 "` at character offset 383087 in each long user message before encoding. The 14-prompt SHA-256 is `a8715b5ae98c68e18eaf6f303874f36f9bea3113d30de15868146df5d9792d93`.
+- The digest is SHA-256 of the concatenated lowercase hex digests of the 14 compact JSON ID arrays in request order. All rows use the same 400 fixtures.
+- Both Oktin profiles use W4A4, BF16 QKVZ and shared experts, and FP32 gates. The 35B profile uses CUDA graph decode. Flash Next uses eager execution and mapped lexical rows.
+- The SM110 build uses CuTe-DSL experts, FP8 HC, compact bulk attention, the FP32 vocabulary head and block FP8 output for 35B GDN. Flash Next keeps the GDN output in BF16.
+- The SM121 measurements use FlashInfer CUTLASS and this worker's CUDA sources with a direct C ABI test wrapper. This checks worker inference. The full packaged Rust bridge and HTTP endpoint were outside this test. The primary rows use BF16 GDN output and the existing explicit gather. Only 35B enables `OKTIN_Q4_INDEXED_FP32_HEAD`. See the separate compact profiles below.
+- The SM110 reference runs vLLM `0.34.0rc1.dev1133+g647a76866` with local patches. The installed upstream images lack the 35B model registration. The upstream development image also failed the CUDA SiLU smoke test with `cudaErrorNoKernelImageForDevice`. The table labels the working reference as a platform build. The 35B reference uses FP8 KV and side projections. Flash Next uses BF16 KV and side projections.
+- The SM121 reference runs the installed vLLM `0.1.dev28226+gfb3ddf7fb.d20261222.cu130` with automatic backend and KV selection. The Git blob IDs for all 28 NVIDIA and 8 shared Python files under [upstream Qwen4Exp](https://github.com/vllm-project/vllm/tree/1264f003553934d9e99079ffca1dcfa9e055c01f/vllm/models/qwen4_exp) matched the installed files. The check covers the model implementation. It does not certify the entire container or compiled dependencies.
+- Both references use the offline API with one sequence, eager execution, prefix caching, BF16 tensors, FP32 recurrent state, seed 7 and no speculative decoding. The 35B and Flash Next KV budgets are 10 and 4.5 GiB on SM110, 12 and 8 GiB on SM121.
+
+### Quality and latency trade-offs
+
+| Checkpoint and profile on SM121 | Paint | Deps | Log | Limit | Total | Cold TTFT (s) | Code (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 35B, BF16 head and gather | 7 | 65 | 100 | 24 | 196/400 | 185.79 | 28.29 |
+| 35B, FP32 head and gather | 7 | 79 | 100 | 24 | 210/400 | 184.71 | 28.27 |
+| 35B, FP32 head and gather, repeat | 7 | 79 | 100 | 24 | 210/400 | 185.37 | 28.16 |
+| 35B, FP32 head and compact attention | 25 | 81 | 11 | 76 | 193/400 | 53.93 | 28.94 |
+| 35B, FP32 head, compact attention and rotary option | 7 | 52 | 8 | 100 | 167/400 | 53.75 | 28.94 |
+| Flash Next, BF16 head and gather | 100 | 100 | 100 | 100 | 400/400 | 256.78 | 14.48 |
+| Flash Next, FP32 head and compact attention | 100 | 100 | 95 | 100 | 395/400 | 89.72 | 14.74 |
+
+The one-row CUTLASS router and the shared-expert path are common to these SM121 comparisons. The FP32 head improved the 35B dependency solution from 65 to 79 checks. The repeat on the final worker revision reproduced all 14 output ID digests from the earlier FP32 run. The primary table reports the repeat. The compact path shortens prefill but changes the generated programs. The rotary variant adds `OKTIN_Q4_THOR_ROPE=1` to the compact profile. Despite better agreement on isolated operators, its 35B score fell to 167. Both compact profiles keep the same top-k algorithm. They remain opt-in.
+
+On SM121, Flash Next scored 400/400 with the original BF16 head and gather, with 14/14 output ID digests identical to the earlier 400/400 run. Enabling the FP32 head and compact path together scored 395/400. All five failures were in `log`. The two settings changed together, so this comparison cannot attribute the loss to either one alone.
+
+On SM110, both Oktin runs reproduced the previous 14 generated ID digests per model. The remaining 35B loss is concentrated in `log`. The generated parser failed all 70 fixtures containing a nonempty record without a separator. Repeating the vLLM reference changed the 35B score from 225 to 141 on SM110 and from 87 to 210 on SM121. These differences and the small number of programs limit conclusions about overall model quality.
+
+### Same IDs through all 40 layers
+
+For `paint` and `limit`, the shared prefix with the preceding retrieval request ends at 126976 IDs. A code request first establishes a 131072-ID checkpoint. Both Oktin workers then process the same complete prompt followed by 63 forced continuation IDs per task. The first logit vector comes from the last prefill row. Replay on the source device reproduced its original 64 greedy choices on both tasks.
+
+| 35B trace | Prompt IDs | Same top 1 | First mismatch (zero-based) | Top 1 in source top 5 | Mean KL (nats) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paint | 131177 | 63/64 | 15 | 64/64 | 0.03416 |
+| Limit | 131180 | 60/64 | 18 | 63/64 | 0.03082 |
+
+The table compares the SM121 BF16 vocabulary head with the SM110 FP32 head. On identical SM121 hidden rows, rounding FP32 scores to BF16 reproduced every BF16 vocabulary score. Keeping FP32 changed only one argmax out of 128 and preserved the first mismatch on both tasks.
+
+The next table shows the mean per-row relative L2 distance over 63 continuation steps, using the SM110 result in the denominator. Layers are numbered from zero. The residual after each layer includes both attention and MoE. The profiles use different precision settings. Neither is a full-precision oracle.
+
+| 35B trace | First HC output | First GDN output | Residual after layer 20 | Residual after layer 26 | Final mixer output |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paint | 1.16% | 2.76% | 22.44% | 35.38% | 36.49% |
+| Limit | 1.08% | 2.77% | 20.26% | 29.59% | 28.86% |
+
+The first HC difference precedes routing. Applying the second HC mixer to identical post-attention residuals gave 1.12% and 1.13% mean differences over the 40 layers. With the same expert input, IDs and coefficients, the routed outputs differed by 2.44% and 2.46%.
+
+On identical mixer outputs the one-row router missed 0 selected IDs on `paint` and 1 on `limit` out of 20160 per task. Padding to eight rows missed 161 and 157. The CUTLASS route now projects the actual row count. The check compares sets of IDs and ignores their order. Each task contributes 40 layers × 63 rows × 8 expert IDs.
+
+### Rotary rounding
+
+On SM121, synthetic BF16 queries and keys at positions starting at 131071 were compared with the installed vLLM `qsa_prepare` operator. The test covered one, eight and 109 rows with 16 and 24 attention heads, two KV heads and four index heads. Computing reciprocal frequencies and widening the rounded trigonometric table before the main Q/K products reduced differing main Q elements from 96069 to 1 out of 1208320. All 120832 main K and 120832 index query elements matched in this mode. The largest relative L2 distance for main Q was 0.00000955. This check isolates rotation and normalization. It does not cover index keys or the full model.
+
+### Compact sparse attention
+
+The grouped BF16 path follows the split counts and tile sizes of the [vLLM Qwen4Exp sparse operator](https://github.com/vllm-project/vllm/blob/deac4a4f50e71fe4e80bd55021f483d49e33aa2a/vllm/models/qwen4_exp/nvidia/ops/qsa.py#L595-L611). The split boundaries determine the local maximum used before a probability is rounded to BF16 for the value product. The reduction masks unused lanes for 33 or 48 partials. Only valid partials occupy memory. The indexer and its top-k result are unchanged.
+
+On SM121 the earlier schedule gave relative L2 distances of 0.00114–0.00292 on identical groups in eight comparisons. The grouped path passed all 21 BF16 checks below 0.00005 with one or two KV heads, 8, 16 or 24 query heads and 1–512 rows. Run `python3 -m unittest -v test_fast_qsa.GroupedQSA` with the grouped vLLM reference installed.
+
+A 4096-row chunk with 2051 selected positions, two KV heads and 256 BF16 channels would materialize 8.012 GiB each for K and V in the generic gather path. Compact attention reads selected rows directly. The resulting 16.023 GiB per layer per full chunk counts logical gather writes. Peak allocation and memory-controller traffic require separate measurements.
+
+### Build coverage
+
+CUDA 13.0 compiled and linked the seven worker CUDA translation units for SM86, SM89 and SM120. The resulting library contained seven device images per target. Physical inference measurements cover SM110 and SM121 only. W4A32 is the default. The opt-in W4A4 backend uses CuTe-DSL on SM110 or FlashInfer CUTLASS on SM120 and SM121. Specialization also depends on the weight layout and installed operators.
 
 ## Gate arithmetic and compact attention on SM110
+
+The [HTTP prefill measurements](#sm110-prefill-with-fewer-intermediate-tensors) include a single run with **326/400** and **22.7618 s** to first content on a cold 131072-token prompt. Earlier experiments below isolate precision and performance changes.
 
 The January 2027 experiments use a single client, the RadixArk NVFP4 35B-A3B checkpoint, context 262144, DFlash2 up to seven proposals, greedy decoding and thinking disabled. The benchmark checks the token IDs of 14 prompts, runs three short requests and measures the time to the first nonempty HTTP response fragment of a 131072-token prompt with zero cached tokens. Four generated programs have 100 checks each. The two thresholds apply to one configuration.
 

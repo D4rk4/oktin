@@ -1,13 +1,62 @@
-"""Sparse prefill checks. Run with python3 -m unittest test_fast_qsa on Thor."""
+"""Sparse prefill checks. Run with python3 -m unittest test_fast_qsa."""
 import importlib.util
 import unittest
 
 import torch
 
 
+class SparseReference:
+    def check_reductions(self, dtype, *, grouped=False, kv=2):
+        from fast_qsa import prefill
+        from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
+        if not grouped:
+            from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import expand_qsa_block_indices
+
+        rng = torch.Generator(device="cuda").manual_seed(1877)
+
+        def data(*shape):
+            return torch.randn(*shape, device="cuda", dtype=torch.bfloat16, generator=rng)
+
+        cache = data(128, 64, kv, 512).to(dtype)
+        k, v = cache.chunk(2, -1)
+        keys, values = (t.contiguous().view(-1, kv, 256) for t in (k, v))
+        pages = torch.arange(len(cache), device="cuda", dtype=torch.int32)[None]
+        widths = (1, 2, 4, 8, 16, 103, 512) if grouped else (1, 8, 103, 512)
+        for heads in ((8,) if kv == 1 else (16, 24)):
+            for n in widths:
+                with self.subTest(heads=heads, rows=n, kv=kv):
+                    q, gate = data(n, heads, 256), data(n, heads, 256)
+                    pos = torch.arange(6145, 6145 + n, device=q.device)
+                    scores = torch.rand(n, 1400, device=q.device, generator=rng)
+                    groups = scores.topk(512, sorted=False).indices.contiguous()
+                    if grouped:
+                        packed = groups.int()
+                        kwargs = dict(positions=pos, compress_ratio=4)
+                    else:
+                        packed = torch.empty((n, 2052), device=q.device, dtype=torch.int32)
+                        expand_qsa_block_indices(groups.int(), pos.int(), ((pos + 1) // 4).int(),
+                                                 4, 2048, packed)
+                        kwargs = {}
+                    ref = qsa_sparse_paged_attention(
+                        q, k, v, packed, pages, packed.new_zeros(n), n > 8,
+                        k_scale=1., v_scale=1., output_gate=gate, **kwargs)
+                    y = prefill(q, gate, keys, values, groups, pos, grouped=grouped).reshape_as(ref)
+                    err = (y.float() - ref.float()).norm() / ref.float().norm()
+                    self.assertLess(float(err), 5e-5)
+
+
+@unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1)
+                     and importlib.util.find_spec("triton") and importlib.util.find_spec("vllm"),
+                     "requires the grouped QSA reference and Triton")
+class GroupedQSA(SparseReference, unittest.TestCase):
+    def test_grouped_bf16_reductions(self):
+        for kv in (1, 2):
+            self.check_reductions(torch.bfloat16, grouped=True, kv=kv)
+
+
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() == (11, 0)
                      and importlib.util.find_spec("triton"), "requires Thor and Triton")
-class FastQSA(unittest.TestCase):
+class FastQSA(SparseReference, unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("vllm"), "requires the vLLM reference")
     def test_reference_sparse_reductions(self):
         self.check_reductions(torch.bfloat16)
@@ -15,37 +64,6 @@ class FastQSA(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("vllm"), "requires the vLLM reference")
     def test_reference_e4m3_reductions(self):
         self.check_reductions(torch.float8_e4m3fn)
-
-    def check_reductions(self, dtype):
-        from fast_qsa import prefill
-        from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
-        from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import expand_qsa_block_indices
-
-        rng = torch.Generator(device="cuda").manual_seed(1877)
-
-        def data(*shape):
-            return torch.randn(*shape, device="cuda", dtype=torch.bfloat16, generator=rng)
-
-        cache = data(128, 64, 2, 512).to(dtype)
-        k, v = cache.chunk(2, -1)
-        keys, values = (t.contiguous().view(-1, 2, 256) for t in (k, v))
-        pages = torch.arange(len(cache), device="cuda", dtype=torch.int32)[None]
-        for heads in (16, 24):
-            for n in (1, 8, 103, 512):
-                with self.subTest(heads=heads, rows=n):
-                    q, gate = data(n, heads, 256), data(n, heads, 256)
-                    pos = torch.arange(6145, 6145 + n, device=q.device)
-                    scores = torch.rand(n, 1400, device=q.device, generator=rng)
-                    groups = scores.topk(512, sorted=False).indices.contiguous()
-                    packed = torch.empty((n, 2052), device=q.device, dtype=torch.int32)
-                    expand_qsa_block_indices(groups.int(), pos.int(), ((pos + 1) // 4).int(),
-                                             4, 2048, packed)
-                    ref = qsa_sparse_paged_attention(
-                        q, k, v, packed, pages, packed.new_zeros(n), n > 8,
-                        k_scale=1., v_scale=1., output_gate=gate)
-                    y = prefill(q, gate, keys, values, groups, pos).reshape_as(ref)
-                    err = (y.float() - ref.float()).norm() / ref.float().norm()
-                    self.assertLess(float(err), 5e-5)
 
     def test_e4m3_cache_write(self):
         from fast_qsa import store_fp8

@@ -223,17 +223,21 @@ def mix(streams, gate):
 
 
 @triton.jit
-def _combine(X, Block, Scale, Out, STREAMS: tl.constexpr, WIDTH: tl.constexpr, TILE: tl.constexpr):
+def _combine(X, Block, Scale, Out, Shared, Gate, STREAMS: tl.constexpr, WIDTH: tl.constexpr, TILE: tl.constexpr):
     row = tl.program_id(0)
     col = tl.program_id(1) * TILE + tl.arange(0, TILE)
     idx = row * WIDTH + col
     scale = tl.load(Scale + row)
-    y = tl.load(Block + row // STREAMS * WIDTH + col).to(tl.float32)
+    offset = row // STREAMS * WIDTH + col
+    y = tl.load(Block + offset).to(tl.float32)
+    if Shared is not None:
+        gate = tl.sigmoid(tl.load(Gate + row // STREAMS).to(tl.float32))
+        y += tl.load(Shared + offset).to(tl.float32) * gate
     x = tl.load(X + idx).to(tl.float32)
     tl.store(Out + idx, tl.fma(y, scale, x))
 
 
-def combine(x, block, scale):
+def combine(x, block, scale, shared=None, gate=None):
     n, streams, width = _hc_shape(x)
     if (block.shape != (n, width) or scale.shape != (n, streams, 1)
             or block.device != x.device or scale.device != x.device
@@ -242,7 +246,14 @@ def combine(x, block, scale):
         raise ValueError("unexpected HC update layout")
     y = torch.empty_like(x)
     tile = gcd(width, 512)
-    _combine[(n * streams, width // tile)](x, block, scale.contiguous(), y, streams, width, tile)
+    if shared is not None or gate is not None:
+        if (shared is None or gate is None or shared.shape != block.shape or gate.shape != (n, 1)
+                or shared.device != x.device or gate.device != x.device
+                or shared.dtype != x.dtype or gate.dtype != x.dtype
+                or not shared.is_contiguous() or not gate.is_contiguous()):
+            raise ValueError("unexpected HC shared expert layout")
+    _combine[(n * streams, width // tile)](
+        x, block, scale.contiguous(), y, shared, gate, streams, width, tile)
     return y
 
 

@@ -40,7 +40,8 @@ def append_history(history, rows, rewind):
 
 
 class Conv:
-    def __init__(self, tensor, dilation=1, api=None):
+    def __init__(self, tensor, dilation=1, api=None, *, bf16_product=False):
+        self.bf16_product = bf16_product
         self.verify_io = (getattr(api, "verify_io", False) and dilation == 1
                           and tensor.shape == (8192, 1, 4) and tensor.dtype == torch.bfloat16)
         self.conv4 = (getattr(api, "oktin_q4_conv4", None) if getattr(api, "thor", False)
@@ -50,9 +51,29 @@ class Conv:
                           if self.conv4 and getattr(api, "bulk", False) else None)
         self.w = tensor.squeeze(1).T.contiguous()
         self.step = dilation
+        self.round_ple_sum = False
         self.history = tensor.new_zeros(((len(self.w) - 1) * dilation, len(tensor)))
 
+    def _bf16_conv(self, x, rewind):
+        if (x.is_cuda and self.step == 1 and len(self.w) == 4 and x.stride(1) == 1
+                and x.size(1) == self.w.size(1) and x.size(1) % 256 == 0):
+            from gdn_conv import conv4
+            out = conv4(x, self.history, self.w)
+            if rewind is None and len(x) >= 3:
+                self.history.copy_(x[-3:])
+            else:
+                append_history(self.history, x, rewind)
+            return out
+        padded = append_history(self.history, x, rewind)
+        acc = torch.zeros_like(x, dtype=torch.float32)
+        for i, weight in enumerate(self.w):
+            start = i * self.step
+            acc.add_((padded[start:start + len(x)] * weight).float())
+        return (acc / (1 + torch.exp(-acc))).to(x.dtype)
+
     def __call__(self, x, rewind=None):
+        if self.bf16_product and x.dtype == self.w.dtype == torch.bfloat16:
+            return self._bf16_conv(x, rewind)
         if (self.conv_silu and rewind is None and 512 <= len(x) <= 4096
                 and x.dtype == self.w.dtype and x.shape == (len(x), 8192)
                 and x.stride(1) == 1 and 8192 <= x.stride(0) <= 32768):
@@ -77,6 +98,9 @@ class Conv:
         else:
             windows = padded.unfold(0, len(self.history) + 1, 1)
             result = (windows[..., ::self.step].float() * self.w.T).sum(-1)
+        if self.round_ple_sum and x.dtype == self.w.dtype == torch.bfloat16:
+            # vLLM PLE keeps FP32 taps and rounds the sum before SiLU.
+            result = result.bfloat16().float()
         return F.silu(result).to(x.dtype)
 
 
@@ -121,7 +145,8 @@ class Delta:
             self.proj = None
         else:
             self.fp8_out = CheckedFP8.prepare(api, self.proj)
-        self.conv = Conv(weights.cuda(prefix + "conv1d.weight"), api=api)
+        self.conv = Conv(weights.cuda(prefix + "conv1d.weight"), api=api,
+                         bf16_product=enabled("OKTIN_Q4_GDN_BF16_PRODUCT"))
         self.rate = -weights.cuda(prefix + "A_log").float().exp()
         self.bias = weights.cuda(prefix + "dt_bias").float()
         self.fla = None
@@ -580,7 +605,8 @@ class Attention:
         elif compact:
             from fast_qsa import prefill
             y = prefill(q, gate, self.keys, self.values, selection, pos,
-                        match_tiles=getattr(self.api, "short_qsa", False))
+                        match_tiles=getattr(self.api, "short_qsa", False),
+                        grouped=getattr(self.api, "grouped_qsa", False))
             return output_projection(self.api, y, self.proj, self.fp8_out)
         else:
             y = self._sparse(q, *selection)

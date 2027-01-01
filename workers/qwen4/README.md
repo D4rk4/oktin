@@ -19,11 +19,15 @@ The loader accepts the `qwen4_moe_text`, `qwen4_moe`, `qwen4_exp_text` and `qwen
 | Output gate | Sigmoid or SiLU |
 | Indexed attention | One index KV head, aligned compressed blocks, partial NeoX RoPE |
 
-Unsupported quantization layouts and missing tensors fail at startup. SM_110 uses the same tiled BF16 Tensor Core projection for 1–8 rows at input widths 2048 and 4096 when the output is at least 2048 and divisible by 16. Single-row projections outside these tile sizes can use BF16 GEMV. The 8192-wide hyper-connection down projection uses one fixed reduction order for 1–8 tokens and 256 or 260 outputs. Other shapes fall back to PyTorch. The routed kernel reads packed weights and accumulates in FP32. It implements weight-only inference, with different rounding from W4A4 engines.
+The [128K benchmarks](LONG_CONTEXT.md) cover RadixArk Qwen4 35B-A3B and Qwen3.8 Flash Next. Other compatible shapes have kernel coverage only. Unsupported quantization layouts and missing tensors fail at startup.
+
+The default W4A32 expert kernel reads packed weights and accumulates in FP32. The optional W4A4 paths also quantize activations. They can select different continuations. The native short projection uses the same tiled BF16 Tensor Core projection for 1–8 rows at input widths 2048 and 4096 when the output is at least 2048 and divisible by 16. Single-row projections outside these tile sizes can use BF16 GEMV. The 8192-wide hyper-connection down projection uses one fixed reduction order for 1–8 tokens and 256 or 260 outputs. Other shapes fall back to PyTorch.
 
 ## Run
 
-Build from the repository root. Supply a CUDA development image for the host architecture with nvcc, a C++17 compiler, Python, CUDA PyTorch with GQA support, safetensors, tiktoken and its local file loading dependencies. Set `OKTIN_CUDA_ARCH` to an nvcc target for the GPU that will run the worker. When building on the target machine with a CUDA-enabled PyTorch installation, the command below reads its compute capability. For a cross-build, export the destination target first. The default W4A32 expert kernel reads packed weights directly. Check the additional requirements before enabling optional backends.
+Build from the repository root. Supply a CUDA development image for the host architecture with nvcc, a C++17 compiler, Python, CUDA PyTorch with GQA support, safetensors, tiktoken and its local file loading dependencies. Set `OKTIN_CUDA_ARCH` to an nvcc target for the GPU that will run the worker. When building on the target machine with a CUDA-enabled PyTorch installation, the command below reads its compute capability. For a cross-build, export the destination target first.
+
+Start with the default W4A32 profile. Check that the selected operators support the weight layout and that the weights, lexical table and context cache fit on the GPU. See [build coverage](LONG_CONTEXT.md#build-coverage) for the targets checked.
 
 ```sh
 if [ -z "${OKTIN_CUDA_ARCH:-}" ]; then
@@ -55,7 +59,7 @@ On Thor, a chunk setting of at least 512 enables the direct sparse attention and
 
 The same setting enables two GDN kernels on matching 512–4096 row batches. The four-tap convolution reads the QKV slice and three history rows directly and writes the BF16 SiLU result. The second kernel combines RMSNorm, gain and the sigmoid gate for 32 heads of width 128. It keeps both intermediate BF16 rounding steps. Rewinding a speculative block still uses the original convolution history path.
 
-The optional `OKTIN_Q4_INDEXED_FP32_HEAD=1` keeps the target vocabulary scores in FP32 through greedy selection on indexed requests. It requires the updated Thor bridge and a 2048- or 4096-wide projection with at least 65536 rows divisible by 16. Dense requests and the draft keep their existing projections. This is a precision experiment. The [long-code check](LONG_CONTEXT.md) requires 320/400 before rollout.
+Set `OKTIN_Q4_INDEXED_FP32_HEAD=1` to keep vocabulary scores in FP32 until greedy selection on indexed requests. This can distinguish scores that round to the same BF16 value. The specialized native path requires the vocabulary kernel in the bridge. The generic CUDA path uses `torch.mm` with BF16 operands and FP32 output. It does not expand the vocabulary matrix to FP32. Dense requests and the draft keep their existing projections. Leave this option off to reproduce the BF16 output boundary of the reference head.
 
 ### Matching BF16 GDN output on Thor
 
@@ -88,10 +92,12 @@ Each control defaults to off. The table lists dependencies. Use the SM_110a brid
 | `OKTIN_Q4_FP32_GATES=1` | HC, GDN and MoE | Use Triton for FP32 gate math on the 35B shapes. Round the mixed streams, residual sum, gated RMS result and shared SwiGLU once each. Route ties to the lower expert ID. |
 | `OKTIN_Q4_PAD_HC=1` | HC on Thor | Pad the 260-column down projection to 272 above eight rows. Discard padding before splitting off the four injection logits. |
 | `OKTIN_Q4_SPLIT_GDN=1` | GDN on Thor | Project QKVZ and the two gates of width `linear_num_value_heads` separately. Use the checkpoint's A and B semantics and eight-row gate GEMM for short verification. |
+| `OKTIN_Q4_GDN_BF16_PRODUCT=1` | GDN prefill and decode | Diagnostic option. Round each BF16 convolution product before adding it to the FP32 sum as in vLLM causal_conv1d. The four-tap CUDA path requires Triton. Other layouts use PyTorch. Disabled by default because full-logit agreement depends on the prefill kernel. |
 | `OKTIN_Q4_FLA_GDN=1` | GDN bulk | Use the installed Qwen4Exp build's FLA operators. Requires FP32 gates. Rewind and decode still use the native recurrent kernel. |
 | `OKTIN_Q4_CUTE_GDN=1` | GDN bulk | Use the same preparation followed by the CuTe DSL chunk operator. Takes precedence over FLA. Both modes require the same installed build and reject `OKTIN_Q4_CHUNK_GDN=1`. |
 | `OKTIN_Q4_FP8_HC=1` | Hyper-connection mixers | Opt into 128 × 128 block FP8 down and MXFP8 up on the Qwen4Exp Thor build. Requires its mjolnir, FlashInfer and vLLM operators, FP32 gates, padded HC and no fixed panels. Leaves GDN QKVZ precision unchanged. |
 | `OKTIN_Q4_HC_STEP=1` | Thor prefill, 512–4096 rows aligned to 16 | Combine the residual update, stream RMS and block FP8 packing. Requires FP8 HC. Verification and rewind keep their existing paths. |
+| `OKTIN_Q4_PLE_BF16_SILU=1` | BF16 PLE | Round the FP32 convolution sum to BF16 before SiLU in ordinary and fused paths. Each tap still uses FP32 operands. This independent diagnostic option is disabled by default. |
 | `OKTIN_Q4_PREFILL_IO=1` | Thor prefill, 512–4096 rows | Fuse shared-expert addition and dilated PLE convolution with adjacent operations. Requires FP32 gates. Fuse GDN packing only for an actual block-FP8 output projection. With HC step, skip unused last-layer outputs outside snapshots and draft history. See the [prefill measurements](LONG_CONTEXT.md#sm110-prefill-with-fewer-intermediate-tensors). |
 | `OKTIN_Q4_FP8_QKVZ=1` | GDN bulk | Requires split GDN. Use E4M3 per row and per output channel for 128–4096 QKVZ rows aligned to 16. Keep A, B and small inputs in BF16. Requires extra weight memory. |
 | `OKTIN_Q4_BLOCK_QKVZ=1` | Target GDN | Pack QKVZ in 128 × 128 E4M3 blocks and quantize each activation in groups of 128 at every width, including one token. Keep A and B in BF16. Requires the Thor vLLM operators. Incompatible with `FP8_QKVZ`. |
@@ -119,6 +125,22 @@ Each control defaults to off. The table lists dependencies. Use the SM_110a brid
 Thor W4A4 requires hidden width divisible by 128 and intermediate width divisible by 64. An unsupported shape selects the row-major W4A32 implementation before uploading any weights. Check the effective expert mode in the startup log. Each projection must supply positive finite FP32 scalar `input_scale` and `weight_scale_2`. Gate and up weights must share their second scale within each expert. The loader interleaves up/gate groups in 64-row tiles, swizzles the scale blocks and shares the CuTe-DSL runner across layers with the same expert count, hidden width, intermediate width and routing fan-out. The first layer warms all eight capture widths. The two-stage final reduction avoids unordered floating-point atomics. An unavailable W4A4 backend or incompatible checkpoint fails startup.
 
 Screening keeps tiles whose conservative score estimate could win for any query in the block. Each tile stores maximum weight and residual norms. For a query norm X and an INT8 residual norm E, with analogous weight norms W and R, the dot-product error is bounded by E·W + (X + E)·R before rounding. Re-evaluating the INT8 winner in FP32 gives a lower bound with a numerical margin. The implementation uses additional rounding margins, retains ties and rechecks uncertain tiles. These margins require validation on new hardware. The 248320-row checkpoint needs 124160 bytes of bounds in addition to the shared packed table. Without a packed draft table the INT8 copy costs another 485 MiB plus row scales.
+
+### CUTLASS routed experts
+
+For a compatible GPU, select `OKTIN_CUDA_NVFP4_MOE=w4a4` and `OKTIN_Q4_FP32_GATES=1`. The CUTLASS backend requires FlashInfer NVFP4 support and the vLLM Qwen4Exp NVIDIA custom operators. These operators run in the worker process. There is no separate vLLM server. See [backend coverage](LONG_CONTEXT.md) for the compute capabilities and versions checked.
+
+CUTLASS stores the up and gate matrices consecutively and swizzles their block scales. The worker runs top-k softmax on the actual row count, quantizes both expert inputs and folds the calibrated ranges into the two GEMM multipliers. The shared expert rounds SiLU to BF16 before multiplication. With FP32 gates the shared output enters the residual update directly.
+
+Incompatible tile widths select W4A32 before upload. A device without a supported W4A4 backend rejects an explicit W4A4 request. Kernel selection can affect the BF16 reduction even with identical expert IDs and weights.
+
+Run `python3 -m unittest -v test_cutlass_nvfp4 test_w4a4 test_gate_math test_indexed_head test_gdn_products test_ple_sum` from this directory.
+
+### Compact attention with BF16 KV
+
+For a compatible grouped attention backend, set `OKTIN_PREFILL_CHUNK=4096`, `OKTIN_Q4_FAST_QSA=1` and `OKTIN_Q4_SHORT_QSA=1`. The loader requires a chunk size of at least 512 and BF16 KV for this path. These settings keep the existing indexer and top-k. They do not enable the native prefill fusions. The reduction schedule affects rounding and can change the generated code. See the [paired results](LONG_CONTEXT.md#cross-platform-quality-and-timing) before enabling it.
+
+The existing `OKTIN_Q4_THOR_ROPE=1` option also works with the grouped path. It computes reciprocal frequencies, widens the BF16 sine and cosine tables and uses FP32 products for the main rotation. The indexer retains its own product rounding. This flag and `OKTIN_Q4_INDEXED_FP32_HEAD` are independent.
 
 ## Routed expert precision
 

@@ -33,7 +33,8 @@ def add_shared(routed, shared, gate):
 
 
 @triton.jit
-def _ple(X, Gated, Source, History, W, Out, WIDTH: tl.constexpr, ROW: tl.constexpr):
+def _ple(X, Gated, Source, History, W, Out, WIDTH: tl.constexpr, ROW: tl.constexpr,
+         ROUND_SUM: tl.constexpr):
     row = tl.program_id(0)
     col = tl.program_id(1) * WIDTH + tl.arange(0, WIDTH)
     idx = row * ROW + col
@@ -46,7 +47,11 @@ def _ple(X, Gated, Source, History, W, Out, WIDTH: tl.constexpr, ROW: tl.constex
             x = tl.load(Source + (t - 9) * ROW + col)
         w = tl.load(W + tap * ROW + col)
         acc += x.to(tl.float32) * w.to(tl.float32)
-    z = tl.div_rn(acc, 1. + libdevice.exp(-acc)).to(tl.bfloat16)
+    if ROUND_SUM:
+        acc = acc.to(tl.bfloat16).to(tl.float32)
+        z = (acc * tl.sigmoid(acc)).to(tl.bfloat16)
+    else:
+        z = tl.div_rn(acc, 1. + libdevice.exp(-acc)).to(tl.bfloat16)
     gated = tl.load(Gated + idx)
     stream = tl.load(X + idx)
     tl.store(Out + idx, stream + (gated + z))
@@ -59,6 +64,8 @@ def ple_update(x, gated, source, conv):
     if (width % 512 or x.numel() != source.numel() or gated.shape != x.shape
             or conv.history.shape != (9, width) or conv.w.shape != (4, width) or len(x) < 9):
         raise ValueError("invalid PLE convolution layout")
-    _ple[(len(x), width // 512)](x, gated, source, conv.history, conv.w, out, 512, width, num_warps=4)
+    rounded = getattr(conv, "round_ple_sum", False) and source.dtype == torch.bfloat16
+    _ple[(len(x), width // 512)](x, gated, source, conv.history, conv.w, out, 512, width,
+                                 rounded, num_warps=4)
     conv.history.copy_(source[-9:])
     return out

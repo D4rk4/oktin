@@ -139,7 +139,8 @@ def native(lib):
     if hasattr(api, "oktin_q4_draft_scores"):
         api.oktin_q4_draft_scores.argtypes = [ptr] * 5 + [integer, integer, ptr]
         api.oktin_q4_draft_scores.restype = integer
-    api.thor = torch.cuda.get_device_capability() == (11, 0)
+    capability = torch.cuda.get_device_capability()
+    api.thor = capability == (11, 0)
     api.fp8_shared, api.fp8_gdn_out = block_fp8_modes(api.thor)
     api.block_qkvz = enabled("OKTIN_Q4_BLOCK_QKVZ")
     api.fixed_hc = enabled("OKTIN_Q4_FIXED_HC") and api.thor
@@ -153,15 +154,17 @@ def native(lib):
         raise ValueError("FP8 HC requires padded HC and FP32 gates on Thor without fixed panels")
     api.batched_pv = enabled("OKTIN_Q4_BATCHED_PV") and api.thor
     api.indexed_fp32_head = enabled("OKTIN_Q4_INDEXED_FP32_HEAD")
-    if api.indexed_fp32_head:
-        if not api.thor or not hasattr(api, "oktin_q4_logits"):
+    # Other devices use project()'s BF16-input, FP32-output torch.mm path.
+    if api.indexed_fp32_head and api.thor:
+        if not hasattr(api, "oktin_q4_logits"):
             raise RuntimeError("indexed FP32 logits require the Thor vocabulary kernel")
         api.oktin_q4_logits.argtypes = api.oktin_q4_gemm.argtypes
         api.oktin_q4_logits.restype = integer
     if hasattr(api, "oktin_q4_screened"):
         api.oktin_q4_screened.argtypes = [ptr] * 4 + [integer] * 3 + [ptr]
         api.oktin_q4_screened.restype = integer
-    api.bulk = api.thor and int(os.getenv("OKTIN_PREFILL_CHUNK", "128")) >= 512
+    large_chunks = int(os.getenv("OKTIN_PREFILL_CHUNK", "128")) >= 512
+    api.bulk = api.thor and large_chunks
     api.hc_step = enabled("OKTIN_Q4_HC_STEP")
     if api.hc_step and not (api.bulk and api.fp8_hc):
         raise ValueError("OKTIN_Q4_HC_STEP requires bulk Thor prefill and FP8 HC")
@@ -169,7 +172,10 @@ def native(lib):
     if api.prefill_io and not (api.bulk and api.fp32_gates):
         raise ValueError("OKTIN_Q4_PREFILL_IO requires Thor bulk and FP32 gates")
     api.fast_index = enabled("OKTIN_Q4_FAST_INDEX") and api.bulk
-    api.fast_qsa = enabled("OKTIN_Q4_FAST_QSA") and api.bulk
+    # Grouped attention needs only Triton and BF16 KV. Leave the native
+    # prefill and top-k paths under their independent capability checks.
+    api.grouped_qsa = capability == (12, 1) and large_chunks and not enabled("OKTIN_Q4_FP8_KV")
+    api.fast_qsa = enabled("OKTIN_Q4_FAST_QSA") and (api.bulk or api.grouped_qsa)
     api.short_qsa = enabled("OKTIN_Q4_SHORT_QSA") and api.fast_qsa
     api.verify_io = enabled("OKTIN_Q4_VERIFY_IO") and api.thor
     api.qk_prep = enabled("OKTIN_Q4_QK_PREP") and api.bulk
@@ -197,8 +203,9 @@ def native(lib):
     if mode not in ("w4a32", "w4a16", "w4a4"):
         raise ValueError("OKTIN_CUDA_NVFP4_MOE must be w4a32, w4a16 or w4a4")
     api.w4a4 = mode == "w4a4"
-    if api.w4a4 and not api.thor:
-        raise RuntimeError("W4A4 requires Thor and FlashInfer CuTe-DSL")
+    api.cutlass_moe = api.w4a4 and capability in ((12, 0), (12, 1))
+    if api.w4a4 and not (api.thor or api.cutlass_moe):
+        raise RuntimeError("W4A4 requires Thor CuTe-DSL or FlashInfer CUTLASS on SM120/121")
     api.w4a4_runner = None
     api.tiled = mode == "w4a16"
     if api.tiled:
@@ -341,7 +348,7 @@ class Experts:
         self.w4a4 = None
         if self.mode == "w4a4":
             from w4a4 import W4A4
-            self.w4a4 = W4A4(n, h, m, self.k)
+            self.w4a4 = W4A4(n, h, m, self.k, cutlass=getattr(api, "cutlass_moe", False))
         else:
             packed = torch.empty((n, 3, h * m // 2), dtype=torch.uint8)
             scales = torch.empty((n, 3, h * m // 16), dtype=torch.uint8)
