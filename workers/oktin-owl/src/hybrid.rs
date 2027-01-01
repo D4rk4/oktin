@@ -1,6 +1,7 @@
 //! Single-sequence Qwen3.5-9B decoder. A prefix ends after the last image
 //! embedding. Only the live sequence consumes the question and generated tokens.
 mod cache;
+mod graph;
 use super::Tower;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oktin_owl::{FrameCache, VisionSpec, prompt, qwen35};
@@ -14,7 +15,7 @@ use oktin_owl::{
     Result,
     qwen35::{CHUNK, CONTEXT, FF, HIDDEN as H, LAYERS, VOCAB},
 };
-use std::{ffi::c_void, ptr};
+use std::{cell::RefCell, ffi::c_void, ptr};
 
 const KV: usize = 1024;
 const HEADS: usize = 32;
@@ -33,8 +34,18 @@ struct Span {
 type Raw = *mut c_void;
 type F = *mut f32;
 unsafe extern "C" {
-    fn owl35_embed(table: Raw, ids: Raw, image: F, x: F, s: Span) -> i32;
-    fn owl35_norm(x: F, residual: F, weight: Raw, out: F, n: i32) -> i32;
+    fn owl35_embed(table: Raw, ids: Raw, image: F, x: F, s: Span, stream: Raw) -> i32;
+    fn owl35_norm(x: F, residual: F, weight: Raw, out: F, n: i32, stream: Raw) -> i32;
+    fn owl35_short_q4(
+        weight: Raw,
+        scales: Raw,
+        x: F,
+        out: F,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: Raw,
+    ) -> i32;
     fn owl35_attention(
         q: F,
         k: F,
@@ -45,6 +56,9 @@ unsafe extern "C" {
         vc: Raw,
         out: F,
         s: Span,
+        live: Raw,
+        capacity: i32,
+        stream: Raw,
     ) -> i32;
     fn owl35_gdn(
         qkv: F,
@@ -59,10 +73,11 @@ unsafe extern "C" {
         state: F,
         out: F,
         s: Span,
+        stream: Raw,
     ) -> i32;
     fn oktin_cuda_memcpy_h2d(dst: Raw, src: *const c_void, bytes: usize) -> i32;
     fn oktin_cuda_memcpy_d2h(dst: Raw, src: *const c_void, bytes: usize) -> i32;
-    fn owl35_argmax(scores: *const f32, n: i32, work: Raw, out: Raw) -> i32;
+    fn owl35_argmax(scores: *const f32, n: i32, work: Raw, out: Raw, stream: Raw) -> i32;
     fn cudaMemsetAsync(dst: Raw, value: i32, bytes: usize, stream: Raw) -> i32;
     fn owl35_copy(dst: Raw, src: *const c_void, bytes: usize) -> i32;
     fn oktin_swiglu_silu_mul(gate: *const f32, up: *const f32, out: F, n: i32) -> i32;
@@ -122,8 +137,21 @@ struct Linear {
     n: usize,
     k: usize,
 }
+#[derive(Clone, Copy)]
+struct Batch {
+    active: usize,
+    projection: usize,
+    stream: Raw,
+    short_q4: bool,
+}
 impl Linear {
-    fn run(&self, x: &Buf, out: &Buf, active: usize, projection: usize) -> Result<()> {
+    fn run(&self, x: &Buf, out: &Buf, batch: Batch) -> Result<()> {
+        let Batch {
+            active,
+            projection,
+            stream,
+            short_q4,
+        } = batch;
         let rows = if projection > active && matches!(self.weight, DeviceWeight::Q4 { .. }) {
             active.max(64)
         } else {
@@ -134,6 +162,37 @@ impl Linear {
         // SAFETY: the input/output buffers are distinct CUDA allocations. Matrix shape
         // was checked on upload, K is divisible by 64 and W4A16 is checked at load.
         unsafe {
+            if short_q4
+                && active < 64
+                && rows > 1
+                && let DeviceWeight::Q4 { data, scales } = &self.weight
+            {
+                if rows < 64 {
+                    return check(owl35_short_q4(
+                        data.as_ptr(),
+                        scales.as_ptr(),
+                        x.as_f32_ptr(),
+                        out.as_f32_ptr(),
+                        active as i32,
+                        self.n as i32,
+                        self.k as i32,
+                        stream,
+                    ));
+                }
+                // A fragment of a large prefill must retain BF16 Tensor Core
+                // arithmetic. Its existing kernel already masks rows past M.
+                use oktin_cuda::mini_blas::{Q4W4a16PrefillArgs, q4_w4a16_prefill_device};
+                return check(q4_w4a16_prefill_device(Q4W4a16PrefillArgs {
+                    d_weight_q4: data.as_ptr().cast(),
+                    d_scales_bf16: scales.as_ptr(),
+                    d_x: x.as_f32_ptr(),
+                    d_out: out.as_f32_ptr(),
+                    m: active,
+                    n: self.n,
+                    k: self.k,
+                    stream,
+                }));
+            }
             // Padding belongs to scratch only. Keep the same GEMM backend as
             // the unsplit batch without reading uninitialized input rows.
             if rows > active {
@@ -141,7 +200,7 @@ impl Linear {
                     x.as_ptr().byte_add(active * self.k * 4),
                     0,
                     (rows - active) * self.k * 4,
-                    ptr::null_mut(),
+                    stream,
                 ))?;
             }
             let (n, k) = (self.n as i32, self.k as i32);
@@ -154,7 +213,7 @@ impl Linear {
                     rows as i32,
                     n,
                     k,
-                    ptr::null_mut(),
+                    stream,
                 )
             })
         }
@@ -243,6 +302,7 @@ impl Layer {
 // Reuse the two FFN-sized buffers for Q/gate and K or QKV and Z.
 struct Scratch {
     ids: Buf,
+    position: Buf,
     x: Buf,
     norm: Buf,
     residual: Buf,
@@ -260,6 +320,7 @@ impl Scratch {
         let rows = |width| Buf::alloc(CHUNK * width * 4);
         Ok(Self {
             ids: rows(1)?,
+            position: Buf::alloc(size_of::<Span>())?,
             x: rows(H)?,
             norm: rows(FF)?,
             residual: rows(H)?,
@@ -275,6 +336,9 @@ impl Scratch {
     }
 }
 pub struct Hybrid {
+    // Drop graphs before the weights, live state and scratch that they reference.
+    graphs: Option<RefCell<graph::Graphs>>,
+    short_q4: bool,
     embedding: Buf,
     layers: Vec<Layer>,
     norm: Buf,
@@ -300,6 +364,9 @@ impl Hybrid {
             .collect::<Result<Vec<_>>>()?;
         drop(w);
         Ok(Self {
+            graphs: (std::env::var("OKTIN_VL_DECODER_GRAPHS").as_deref() != Ok("0"))
+                .then(RefCell::default),
+            short_q4: std::env::var("OKTIN_VL_SHORT_Q4").as_deref() != Ok("0"),
             embedding,
             layers,
             norm,
@@ -316,18 +383,23 @@ impl Hybrid {
         let mut rest = ids;
         while !rest.is_empty() {
             let (rows, projection) = qwen35::prefill_rows(self.span.pos as usize, rest.len());
-            self.forward(&rest[..rows], plane, projection)?;
+            self.forward(
+                &rest[..rows],
+                plane,
+                projection,
+                plane.is_null() && rows == rest.len(),
+            )?;
             rest = &rest[rows..];
         }
         Ok(())
     }
 
     pub fn decode(&mut self, token: u32) -> Result<u32> {
-        self.forward(&[token], ptr::null_mut(), 1)?;
+        self.forward(&[token], ptr::null_mut(), 1, true)?;
         self.next()
     }
 
-    fn forward(&mut self, ids: &[u32], image: F, projection: usize) -> Result<()> {
+    fn forward(&mut self, ids: &[u32], image: F, projection: usize, emit: bool) -> Result<()> {
         let n = ids.len();
         if n == 0
             || !(n..=CHUNK).contains(&projection)
@@ -343,6 +415,51 @@ impl Hybrid {
         if image.is_null() && s.pos < s.first + s.height * s.width {
             return Err("missing image plane".into());
         }
+        // Host transfers remain outside capture. Replays always read the new
+        // tokens and RoPE coordinates, even after a different prefix is restored.
+        unsafe {
+            check(oktin_cuda_memcpy_h2d(
+                self.scratch.ids.as_ptr(),
+                ids.as_ptr().cast(),
+                std::mem::size_of_val(ids),
+            ))?;
+        }
+        let key =
+            qwen35::GraphKey::for_chunk(s.pos as usize, n, projection, !image.is_null(), emit);
+        if let (Some(graphs), Some(key)) = (&self.graphs, key) {
+            unsafe {
+                check(oktin_cuda_memcpy_h2d(
+                    self.scratch.position.as_ptr(),
+                    ptr::from_ref(&s).cast(),
+                    size_of::<Span>(),
+                ))?;
+            }
+            graphs.borrow_mut().run(key, |stream| {
+                self.enqueue(s, image, projection, emit, stream, key.capacity)
+            })?;
+        } else {
+            self.enqueue(s, image, projection, emit, ptr::null_mut(), 0)?;
+        }
+        self.span.pos += s.count;
+        Ok(())
+    }
+
+    fn enqueue(
+        &self,
+        s: Span,
+        image: F,
+        projection: usize,
+        emit: bool,
+        stream: Raw,
+        capacity: usize,
+    ) -> Result<()> {
+        let n = s.count as usize;
+        let batch = Batch {
+            active: n,
+            projection,
+            stream,
+            short_q4: self.short_q4,
+        };
         let t = &self.scratch;
         let x = t.x.as_f32_ptr();
         let norm = t.norm.as_f32_ptr();
@@ -352,23 +469,26 @@ impl Hybrid {
         let residual = t.residual.as_f32_ptr();
         // SAFETY: the span and token indices are bounded above. Scratch, weights,
         // recurrent state and KV are allocated for the checked 9B dimensions.
-        // This worker runs one sequence, with all decoder operations on stream 0.
+        // Recording uses the same stream for native kernels and resident projections.
         unsafe {
-            check(oktin_cuda_memcpy_h2d(
-                t.ids.as_ptr(),
-                ids.as_ptr().cast(),
-                std::mem::size_of_val(ids),
-            ))?;
             check(owl35_embed(
                 self.embedding.as_ptr(),
                 t.ids.as_ptr(),
                 image,
                 x,
                 s,
+                stream,
             ))?;
             let mut skip = ptr::null_mut();
             for layer in &self.layers {
-                check(owl35_norm(x, skip, layer.input.as_ptr(), norm, s.count))?;
+                check(owl35_norm(
+                    x,
+                    skip,
+                    layer.input.as_ptr(),
+                    norm,
+                    s.count,
+                    stream,
+                ))?;
                 match &layer.mixer {
                     Mixer::Gdn {
                         qkv,
@@ -382,10 +502,10 @@ impl Hybrid {
                         history,
                         state,
                     } => {
-                        qkv.run(&t.norm, &t.left, n, projection)?;
-                        z.run(&t.norm, &t.right, n, projection)?;
-                        a.run(&t.norm, &t.value, n, projection)?;
-                        b.run(&t.norm, &t.beta, n, projection)?;
+                        qkv.run(&t.norm, &t.left, batch)?;
+                        z.run(&t.norm, &t.right, batch)?;
+                        a.run(&t.norm, &t.value, batch)?;
+                        b.run(&t.norm, &t.beta, batch)?;
                         check(owl35_gdn(
                             left,
                             right,
@@ -399,6 +519,7 @@ impl Hybrid {
                             state.as_f32_ptr(),
                             mixed,
                             s,
+                            stream,
                         ))?;
                     }
                     Mixer::Attention {
@@ -410,9 +531,9 @@ impl Hybrid {
                         kc,
                         vc,
                     } => {
-                        q.run(&t.norm, &t.left, n, projection)?;
-                        k.run(&t.norm, &t.right, n, projection)?;
-                        v.run(&t.norm, &t.value, n, projection)?;
+                        q.run(&t.norm, &t.left, batch)?;
+                        k.run(&t.norm, &t.right, batch)?;
+                        v.run(&t.norm, &t.value, batch)?;
                         check(owl35_attention(
                             left,
                             right,
@@ -423,16 +544,33 @@ impl Hybrid {
                             vc.as_ptr(),
                             mixed,
                             s,
+                            if capacity == 0 {
+                                ptr::null_mut()
+                            } else {
+                                t.position.as_ptr()
+                            },
+                            capacity as i32,
+                            stream,
                         ))?;
                     }
                 }
-                layer.output.run(&t.mixed, &t.residual, n, projection)?;
-                check(owl35_norm(x, residual, layer.post.as_ptr(), norm, s.count))?;
-                layer.gate.run(&t.norm, &t.left, n, projection)?;
-                layer.up.run(&t.norm, &t.right, n, projection)?;
+                layer.output.run(&t.mixed, &t.residual, batch)?;
+                check(owl35_norm(
+                    x,
+                    residual,
+                    layer.post.as_ptr(),
+                    norm,
+                    s.count,
+                    stream,
+                ))?;
+                layer.gate.run(&t.norm, &t.left, batch)?;
+                layer.up.run(&t.norm, &t.right, batch)?;
                 check(oktin_swiglu_silu_mul(left, right, norm, (n * FF) as i32))?;
-                layer.down.run(&t.norm, &t.residual, n, projection)?;
+                layer.down.run(&t.norm, &t.residual, batch)?;
                 skip = residual;
+            }
+            if !emit {
+                return Ok(());
             }
             let last = (n - 1) * H;
             check(owl35_norm(
@@ -441,25 +579,40 @@ impl Hybrid {
                 self.norm.as_ptr(),
                 norm,
                 1,
+                stream,
             ))?;
-        }
-        self.span.pos += s.count;
-        Ok(())
-    }
-
-    fn next(&self) -> Result<u32> {
-        let t = &self.scratch;
-        self.head.run(&t.norm, &t.logits, 1, 1)?;
-        let mut token = 0u32;
-        // SAFETY: scratch holds VOCAB floats, 256 reduction keys and one ID.
-        // The synchronous copy waits for both reductions on stream 0.
-        unsafe {
+            self.head.run(
+                &t.norm,
+                &t.logits,
+                Batch {
+                    active: 1,
+                    projection: 1,
+                    ..batch
+                },
+            )?;
             check(owl35_argmax(
                 t.logits.as_f32_ptr(),
                 VOCAB as i32,
                 t.winners.as_ptr(),
                 t.token.as_ptr(),
+                stream,
             ))?;
+        }
+        Ok(())
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        self.graphs.as_ref().map_or((0, 0), |g| {
+            let g = g.borrow();
+            (g.captures, g.replays)
+        })
+    }
+
+    fn next(&self) -> Result<u32> {
+        let t = &self.scratch;
+        let mut token = 0u32;
+        // SAFETY: all launches (direct or replayed) and this copy use stream 0.
+        unsafe {
             check(oktin_cuda_memcpy_d2h(
                 ptr::from_mut(&mut token).cast(),
                 t.token.as_ptr(),
@@ -519,6 +672,7 @@ impl Worker {
 
     fn infer(&mut self, req: &Value) -> Result<Value> {
         let start = Instant::now();
+        let stats = self.decoder.stats();
         let (before, after, raw) = prompt(req)?;
         let grammar = req["grammar"].as_str().or_else(|| {
             after
@@ -606,11 +760,14 @@ impl Worker {
             }
             next = self.decoder.decode(next)?;
         };
+        let (captures, replays) = self.decoder.stats();
         Ok(json!({
             "id":"chatcmpl-owl","object":"chat.completion","model":self.model_id,
             "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":finish}],
             "usage":{"prompt_tokens":count,"completion_tokens":answer.len(),"total_tokens":count+answer.len()},
             "timings":{"predicted_ms":decode.elapsed().as_secs_f64()*1000.,"prefill_ms":prefill_ms,
+                       "decoder_captures":captures-stats.0,"decoder_replays":replays-stats.1,
+                       "short_q4":self.decoder.short_q4,
                        "vision_ms":vision_ms,"graph_replay":replay,"vision_cached":cache_n>0,"cache_n":cache_n}
         }))
     }

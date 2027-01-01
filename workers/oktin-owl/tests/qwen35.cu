@@ -115,6 +115,47 @@ static void test_attention() {
     puts("PASS interleaved partial M-RoPE, GQA, causal cache and output gating");
 }
 
+// Capture once and change both the KV write position and the M-RoPE delta.
+static void test_graph_positions() {
+    constexpr int cap = 4096;
+    Array<float> q(2*H), ref(2*H), k(KV), v(KV), out(H), expected(H);
+    Array<BF> norms(D), kc(cap*KV), vc(cap*KV), ref_k(cap*KV), ref_v(cap*KV);
+    Array<Span> live(1);
+    for (int i=0;i<D;++i) norms[i]=BF(0.f);
+    for (int i=0;i<KV;++i) { k[i]=(i%7)*0.125f; v[i]=(i%37)*0.0625f; }
+    for (int i=0;i<cap*KV;++i) {
+        kc[i]=ref_k[i]=BF(0.f);
+        vc[i]=ref_v[i]=BF((i/KV)%11*0.25f);
+    }
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+    check(owl35_attention(q.p,k.p,v.p,norms.p,norms.p,kc.p,vc.p,out.p,
+                          {2044,1,4,34,60},live.p,cap,stream));
+    check(cudaStreamEndCapture(stream,&graph));
+    check(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+    for (auto s : {Span{2044,1,4,34,60},Span{2048,1,4,60,34},
+                   Span{2259,1,4,41,55},Span{4095,1,0,0,0}}) {
+        for (int i=0;i<2*H;++i) q[i]=ref[i]=float((i+s.pos)%31-15)/16.f;
+        live[0]=s;
+        check(owl35_attention(ref.p,k.p,v.p,norms.p,norms.p,ref_k.p,ref_v.p,expected.p,s));
+        check(cudaGraphLaunch(exec,nullptr));
+        check(cudaDeviceSynchronize());
+        for (int i=0;i<2*H;++i) close_to(q[i],ref[i],0.);
+        for (int i=0;i<H;++i) close_to(out[i],expected[i],0.);
+        for (int i=s.pos*KV;i<(s.pos+1)*KV;++i) {
+            close_to(float(kc[i]),float(ref_k[i]),0.);
+            close_to(float(vc[i]),float(ref_v[i]),0.);
+        }
+    }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaGraphDestroy(graph));
+    check(cudaStreamDestroy(stream));
+    puts("PASS graph replay with changing positions, grid and cache length");
+}
+
 static void test_argmax() {
     constexpr int n = 248320;
     Array<float> scores(n);
@@ -147,6 +188,7 @@ static void test_argmax() {
 }
 
 int main() {
+    test_graph_positions();
     test_argmax();
     test_gdn();
     test_attention();

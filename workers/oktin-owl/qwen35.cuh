@@ -1,5 +1,6 @@
 // Qwen3.5-9B batch-one kernels. The worker validates these dimensions before
-// uploading weights. All projections use Oktin's resident GEMM/GEMV on stream 0.
+// uploading weights. Graph recording uses a separate stream. Eager execution,
+// graph launches and prefix copies are ordered on stream 0.
 #pragma once
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -44,7 +45,7 @@ struct Span {
 
 __global__ void embed(const BF *table, const unsigned *ids, const float *image, float *x, Span s) {
     int row = blockIdx.x, idx = s.pos + row - s.first;
-    bool visual = idx >= 0 && idx < s.height * s.width;
+    bool visual = image && idx >= 0 && idx < s.height * s.width;
     for (int i = threadIdx.x; i < H; i += blockDim.x)
         x[row * H + i] = visual ? image[idx * H + i] : float(table[ids[row] * H + i]);
 }
@@ -151,7 +152,8 @@ __global__ void gated_norm(float *x, const float *z, const BF *weight) {
 // Q is interleaved with its output gate per head. The first 64 dimensions
 // form 32 NeoX pairs, interleaved T,H,W according to [11,11,10].
 __global__ void qk(float *q, const float *k, const float *v, const BF *qn, const BF *kn,
-                   BF *kc, BF *vc, Span s) {
+                   BF *kc, BF *vc, Span s, const Span *live) {
+    if (live) s = *live;
     int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x, pos = s.pos + t;
     bool query = h < 16;
     int offset = query ? (t * 16 + h) * 2 * D : t * KV + (h - 16) * D;
@@ -185,7 +187,9 @@ __global__ void qk(float *q, const float *k, const float *v, const BF *qn, const
 }
 
 // One causal score row per CTA, never a quadratic workspace.
-__global__ void attend(const float *q, const BF *kc, const BF *vc, float *out, Span s) {
+__global__ void attend(const float *q, const BF *kc, const BF *vc, float *out, Span s,
+                       const Span *live) {
+    if (live) s = *live;
     extern __shared__ float scores[];
     int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     int n = s.pos + t + 1, lane = d % 32;
@@ -257,9 +261,10 @@ __global__ void best_token(const float *scores, int n, Winner *work, unsigned *o
     }
 }
 
-extern "C" int owl35_argmax(const float *scores, int n, Winner *work, unsigned *token) {
-    best_token<false><<<256,256>>>(scores,n,work,token);
-    best_token<true><<<1,256>>>(scores,n,work,token);
+extern "C" int owl35_argmax(const float *scores, int n, Winner *work, unsigned *token,
+                            cudaStream_t stream = nullptr) {
+    best_token<false><<<256,256,0,stream>>>(scores,n,work,token);
+    best_token<true><<<1,256,0,stream>>>(scores,n,work,token);
     return int(cudaGetLastError());
 }
 
@@ -267,27 +272,34 @@ extern "C" int owl35_copy(void *dst, const void *src, size_t bytes) {
     return int(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToDevice,0));
 }
 
-extern "C" int owl35_embed(const BF *table, const unsigned *ids, const float *image, float *x, Span s) {
-    embed<<<s.count,256>>>(table, ids, image, x, s);
+extern "C" int owl35_embed(const BF *table, const unsigned *ids, const float *image,
+                           float *x, Span s, cudaStream_t stream) {
+    embed<<<s.count,256,0,stream>>>(table, ids, image, x, s);
     return int(cudaGetLastError());
 }
-extern "C" int owl35_norm(float *x, const float *residual, const BF *w, float *out, int n) {
-    norm<<<n,256>>>(x, residual, w, out);
+extern "C" int owl35_norm(float *x, const float *residual, const BF *w, float *out,
+                          int n, cudaStream_t stream) {
+    norm<<<n,256,0,stream>>>(x, residual, w, out);
     return int(cudaGetLastError());
 }
 extern "C" int owl35_gdn(float *qkv, const float *z, float *a, float *b,
                           const BF *conv_w, const BF *log_a, const BF *bias, const BF *norm_w,
-                          float *history, float *state, float *out, Span s) {
-    conv<<<QKV/256,256>>>(qkv, conv_w, history, s.count, s.pos == 0);
-    gates<<<(s.count*Heads+255)/256,256>>>(a, b, log_a, bias, s.count*Heads);
-    recurrent<<<dim3(V/16,Heads),dim3(32,4)>>>(qkv, a, b, state, out, s.count, s.pos == 0);
-    gated_norm<<<s.count*Heads,256>>>(out,z,norm_w);
+                          float *history, float *state, float *out, Span s,
+                          cudaStream_t stream = nullptr) {
+    conv<<<QKV/256,256,0,stream>>>(qkv, conv_w, history, s.count, s.pos == 0);
+    gates<<<(s.count*Heads+255)/256,256,0,stream>>>(a, b, log_a, bias, s.count*Heads);
+    recurrent<<<dim3(V/16,Heads),dim3(32,4),0,stream>>>(qkv, a, b, state, out, s.count, s.pos == 0);
+    gated_norm<<<s.count*Heads,256,0,stream>>>(out,z,norm_w);
     return int(cudaGetLastError());
 }
 extern "C" int owl35_attention(float *q, const float *k, const float *v, const BF *qn,
-                                const BF *kn, BF *kc, BF *vc, float *out, Span s) {
-    qk<<<dim3(s.count,20),256>>>(q,k,v,qn,kn,kc,vc,s);
-    attend<<<dim3(s.count,16),256,(s.pos+s.count)*sizeof(float)>>>(q,kc,vc,out,s);
+                                const BF *kn, BF *kc, BF *vc, float *out, Span s,
+                                const Span *live = nullptr, int capacity = 0,
+                                cudaStream_t stream = nullptr) {
+    const int limit = live ? capacity : s.pos + s.count;
+    if (limit < s.pos + s.count) return int(cudaErrorInvalidValue);
+    qk<<<dim3(s.count,20),256,0,stream>>>(q,k,v,qn,kn,kc,vc,s,live);
+    attend<<<dim3(s.count,16),256,limit*sizeof(float),stream>>>(q,kc,vc,out,s,live);
     return int(cudaGetLastError());
 }
 } // namespace q35

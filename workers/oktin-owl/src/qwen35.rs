@@ -9,6 +9,37 @@ pub const LAYERS: usize = 32;
 pub const CONTEXT: usize = 8192;
 pub const CHUNK: usize = 512;
 
+/// Only non-initial text chunks can replay. Vision embeddings and GDN
+/// resets stay eager. The current position and grid live in device memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GraphKey {
+    rows: usize,
+    projection: usize,
+    pub capacity: usize,
+    emit: bool,
+}
+
+impl GraphKey {
+    pub fn for_chunk(
+        pos: usize,
+        rows: usize,
+        projection: usize,
+        image: bool,
+        emit: bool,
+    ) -> Option<Self> {
+        if image || pos == 0 || !(1..=64).contains(&rows) || pos > CONTEXT - rows {
+            return None;
+        }
+        let capacity = (pos + rows).next_power_of_two().max(2048);
+        Some(Self {
+            rows,
+            projection,
+            capacity,
+            emit,
+        })
+    }
+}
+
 /// Keep text chunks aligned to the original prompt when an image ends in
 /// the middle of a chunk. Projection kernels switch at 64 (Q4) and 65 (BF16)
 /// rows. Only the linear projections see padding, never attention or GDN.
@@ -128,6 +159,23 @@ pub fn check(grammar: Option<&str>, text: String) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn graph_keys_separate_reset_output_and_attention_capacity() {
+        let key = GraphKey::for_chunk;
+        assert!(key(0, 1, 1, false, true).is_none());
+        assert!(key(512, 32, 32, true, false).is_none());
+        assert!(key(2048, 65, 65, false, true).is_none());
+        assert!(key(CONTEXT, 1, 1, false, true).is_none());
+        let a = key(1534, 1, 1, false, true).unwrap();
+        assert_eq!(a, key(2047, 1, 1, false, true).unwrap());
+        assert_ne!(a, key(2048, 1, 1, false, true).unwrap());
+        assert_ne!(a, key(1534, 1, 65, false, true).unwrap());
+        assert_ne!(a, key(1534, 1, 1, false, false).unwrap());
+        assert_eq!(
+            key(CONTEXT - 1, 1, 1, false, true).unwrap().capacity,
+            CONTEXT
+        );
+    }
     #[test]
     fn suffix_preserves_original_projection_thresholds() {
         assert_eq!(prefill_rows(1512, 57), (24, 65));
