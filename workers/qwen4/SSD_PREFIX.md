@@ -76,7 +76,7 @@ python3 bench_ssd.py --url http://127.0.0.1:8080 --label ram --expect-cached 131
 python3 bench_ssd.py --url http://127.0.0.1:8080 --label restart --expect-cached 131072
 ```
 
-TTFT starts before the HTTP POST and ends at the first nonempty SSE content. The role frame is excluded. Confirm `ssd_prefix restore` in the **new** worker log and compare the response hashes. A cached-token count alone cannot identify the storage tier. A process restart alone does not clear the OS page cache. See [measurements](LONG_CONTEXT.md#ssd-restart-at-128k) for separate startup and cold-file timings.
+TTFT starts before the HTTP POST and ends at the first nonempty SSE content. The role frame is excluded. Confirm `ssd_prefix restore` in the **new** worker log and compare the response hashes. A cached-token count alone cannot identify the storage tier. A process restart alone does not clear the OS page cache. See [current measurements](LONG_CONTEXT.md#cpu-first-touch-at-128k) for separate startup and cold-file timings.
 
 ### Reproducing the cold-file check on Linux
 

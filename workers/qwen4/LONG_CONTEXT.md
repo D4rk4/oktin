@@ -1,5 +1,25 @@
 # Qwen4 MoE at 128K
 
+## CPU first touch at 128K
+
+This repeat of the [restart experiment](#ssd-restart-at-128k) uses [036d804](https://github.com/D4rk4/oktin/commit/036d80421af7f1a7c8757207e35bbfa5bd3283f0), including both weight digest reuse and CPU page preparation. The same 35B-A3B NVFP4 checkpoint and the same HTTP body were used on three machines. Each worker used one GPU, compact QSA, greedy sampling, no draft and no thinking. A cold request filled the cache, then a RAM hit preceded three fresh containers. The POST started after the endpoint became ready. TTFT ends on the first nonempty SSE content.
+
+| Host | Cold TTFT, s | RAM hit, ms | SSD TTFT, s (three restarts) | Median, s | Previous SSD median, s |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Thor | 23.447 | 33.6 | 3.348 / 3.251 / 3.244 | 3.251 | 4.767 |
+| GB10 A | 55.611 | 21.8 | 2.416 / 2.691 / 2.821 | 2.691 | 25.168 |
+| GB10 B | 54.878 | 22.0 | 2.457 / 2.749 / 2.745 | 2.745 | No prior run |
+
+| Host | Startup to ready, s | Profile fingerprint, ms | KV restore, s | Startup + TTFT estimate, s | First save, s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Thor | 81.097 | 27.2 | 3.204 | 84.341 | 6.057 |
+| GB10 A | 185.230 | 12.8 | 2.667 | 187.921 | 2.278 |
+| GB10 B | 179.614 | 12.7 | 2.720 | 182.363 | 2.242 |
+
+Startup, fingerprint and restore are medians over restarts. The estimate is the median of paired sums. Fingerprinting is included in startup. Restoring KV is included in HTTP TTFT. The first snapshot write happens after content starts streaming. All restarts reused all 11 weight digests, restored all 131072 prompt tokens and matched the device’s cold answer across 128 generated tokens. Both GB10s also matched the earlier GB10 control. Thor matched its own earlier control. The Thor and GB10 continuations differ after the correct retrieval code. The second GB10 ran the same worker image and native binary with a 78 GiB container limit.
+
+Every restart followed file-specific eviction with mincore reporting 0 of 691841 pages resident. The checksum still covers the entire 2,833,779,520-byte snapshot. No system-wide cache flush was performed. These timings apply to the exact repeat. A changed prompt can require extra prefill. The earlier series used a different revision. The [controlled copy and restore probes](#cold-safetensors-mappings-on-cuda) isolate the transfer change. [Per-run results](ssd_128k_transfer.json) include the matching response hashes and runtime flags.
+
 ## Cold SafeTensors mappings on CUDA
 
 The original [128K HTTP measurements](#ssd-restart-at-128k) include 24.771 s
