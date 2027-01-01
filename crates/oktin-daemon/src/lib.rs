@@ -565,6 +565,9 @@ impl DaemonState {
                 && let Some(ce) = cpu_guard.as_mut()
             {
                 ce.clear_kv();
+                if zdr.mode != oktin_protocol::ZdrMode::Standard {
+                    ce.configure_moe_prewarm(0, zdr.mode);
+                }
             }
             #[cfg(feature = "cuda")]
             {

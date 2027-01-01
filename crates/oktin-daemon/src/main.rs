@@ -503,6 +503,32 @@ fn cmd_up(args: &[String]) {
                 if !zdr.allow_kv_spill {
                     ce.set_zdr_strict(true);
                 }
+                if let Ok(raw) = env::var("OKTIN_MOE_PREWARM_MB") {
+                    match raw
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|mb| mb.checked_mul(1024 * 1024))
+                    {
+                        Some(bytes)
+                            if bytes > 0 && zdr.mode == oktin_protocol::ZdrMode::Standard =>
+                        {
+                            ce.configure_moe_prewarm(bytes, zdr.mode);
+                            if !ce.moe_cache.is_bypassed() {
+                                println!(
+                                    "MoE prewarm        : {} MiB per step",
+                                    bytes / (1024 * 1024)
+                                );
+                            }
+                        }
+                        Some(0) => (),
+                        Some(_) => {
+                            eprintln!("MoE prewarm is disabled in strict and ephemeral ZDR modes.")
+                        }
+                        None => eprintln!(
+                            "Ignoring invalid OKTIN_MOE_PREWARM_MB; expected a nonnegative MiB count."
+                        ),
+                    }
+                }
                 let mb = ce.memory_bytes() / (1024 * 1024);
                 println!(
                     "CPU {label} engine ready in {cpu_load_ms:.0} ms: {mb} MiB RAM ({} threads, {} layers)",

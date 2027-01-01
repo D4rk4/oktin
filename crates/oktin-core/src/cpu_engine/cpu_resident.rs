@@ -167,11 +167,6 @@ impl CpuResidentEngine {
         let cfg = CpuModelConfig::from_loader(loader, max_seq)?;
         let entries = loader.tensor_entries();
         let n_layers = loader.metadata().layer_count as usize;
-        let is_moe = entries.iter().any(|e| {
-            e.name.contains("experts.")
-                || e.name.contains("block_sparse_moe")
-                || e.name.contains(".mlp.gate.")
-        });
         let is_native_ternary = loader
             .metadata()
             .architectures
@@ -369,6 +364,11 @@ impl CpuResidentEngine {
             "{}",
             timings.into_inner().format_summary(t_load_start.elapsed())
         );
+        let is_moe = layers.iter().any(|layer| layer.moe.is_some());
+        let mut moe_cache = crate::moe_cache::MoeExpertCache::new(is_moe, 8);
+        if zdr_strict {
+            moe_cache.configure_prewarm(0, false);
+        }
         Ok(Self {
             cfg,
             embed,
@@ -388,7 +388,7 @@ impl CpuResidentEngine {
             prefill_chunk: PREFILL_CHUNK,
             yield_ms: 0,
             rng_state: 42,
-            moe_cache: crate::moe_cache::MoeExpertCache::new(is_moe, 8),
+            moe_cache,
             trim_level: oktin_hw::governor::TrimLevel::L0Normal,
             use_turbo_kv: false,
             is_native_ternary,
@@ -418,9 +418,79 @@ impl CpuResidentEngine {
         if strict {
             self.cold_stream_plan = None;
         }
+        self.moe_cache.configure_prewarm(0, !strict);
         for layer in &mut self.layers {
             layer.set_zdr_strict(strict);
         }
+    }
+
+    /// Opts in to a maximum number of existing expert-weight bytes per step.
+    /// Routing history is held only in RAM and only in standard ZDR mode.
+    pub fn configure_moe_prewarm(&mut self, budget_bytes: usize, mode: oktin_protocol::ZdrMode) {
+        self.moe_cache
+            .configure_prewarm(budget_bytes, mode == oktin_protocol::ZdrMode::Standard);
+    }
+
+    /// Seeds optional `(layer, expert, activation_count)` frequencies in memory.
+    /// Invalid experts and profiles submitted while prewarming is disabled are ignored.
+    /// The caller is responsible for matching the profile to the loaded model.
+    pub fn seed_moe_prewarm_profile(&mut self, profile: &[(usize, usize, u64)]) -> usize {
+        let mut accepted = 0;
+        for &(layer, expert_id, count) in profile {
+            let valid = self
+                .layers
+                .get(layer)
+                .and_then(|layer| layer.moe.as_ref())
+                .is_some_and(|moe| expert_id < moe.experts.len());
+            if valid
+                && self
+                    .moe_cache
+                    .seed_frequency(crate::moe_cache::ExpertKey { layer, expert_id }, count)
+            {
+                accepted += 1;
+            }
+        }
+        accepted
+    }
+
+    fn maybe_prewarm_hot_experts(&mut self) {
+        #[cfg(test)]
+        {
+            self.moe_cache.last_prewarm_bytes = 0;
+        }
+        if self.moe_cache.prewarm_configured()
+            && self.trim_level == oktin_hw::governor::TrimLevel::L0Normal
+        {
+            self.prewarm_hot_experts(oktin_hw::available_ram_mb());
+        }
+    }
+
+    fn prewarm_hot_experts(&mut self, available_mb: u64) -> usize {
+        let mut remaining = self.moe_cache.prewarm_budget(self.trim_level, available_mb);
+        let budget = remaining;
+        if remaining > 0 {
+            for key in self.moe_cache.hot_experts() {
+                let Some(expert) = self
+                    .layers
+                    .get(key.layer)
+                    .and_then(|layer| layer.moe.as_ref())
+                    .and_then(|moe| moe.experts.get(key.expert_id))
+                else {
+                    continue;
+                };
+                let bytes = expert.memory_bytes();
+                if bytes > 0 && bytes <= remaining {
+                    expert.touch_pages();
+                    remaining -= bytes;
+                }
+            }
+        }
+        let touched = budget - remaining;
+        #[cfg(test)]
+        {
+            self.moe_cache.last_prewarm_bytes = touched;
+        }
+        touched
     }
 
     fn forward_all_layers_moe(
@@ -429,6 +499,7 @@ impl CpuResidentEngine {
         start_pos: usize,
         cfg: &CpuModelConfig,
     ) {
+        self.maybe_prewarm_hot_experts();
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
             layer.forward_with_scratch_moe(
                 hidden,
@@ -1425,6 +1496,7 @@ impl CpuResidentEngine {
         batch: &oktin_backend::PagedBatch,
         hidden: &mut [f32],
     ) -> Result<(), String> {
+        self.maybe_prewarm_hot_experts();
         // validate_paged_batch established that the cache exists.
         let paged = self.paged.as_mut().expect("validated paged cache");
         for layer in &paged.layers {
@@ -2098,6 +2170,143 @@ mod tests {
 
     fn make_test_engine() -> CpuResidentEngine {
         make_test_engine_with_quant(false)
+    }
+
+    fn attach_test_moe(engine: &mut CpuResidentEngine) {
+        let hidden = engine.cfg.hidden;
+        let inter = engine.cfg.inter_dim;
+        let weight = |rows, cols| HostWeight::Bf16 {
+            data: [0u8, 0x3f].repeat(rows * cols),
+            out_dim: rows,
+            in_dim: cols,
+        };
+        let expert = || CpuMoeExpert {
+            gate_w: weight(inter, hidden),
+            up_w: weight(inter, hidden),
+            down_w: weight(hidden, inter),
+        };
+        engine.layers[0].moe = Some(CpuMoeBlock {
+            router: vec![0.1; 2 * hidden],
+            num_experts: 2,
+            hidden,
+            top_k: 1,
+            norm_topk_prob: true,
+            experts: vec![expert(), expert()],
+        });
+        engine.moe_cache = crate::moe_cache::MoeExpertCache::new(true, 8);
+    }
+
+    #[test]
+    fn inference_prewarms_recorded_hot_experts_without_changing_results() {
+        let mut enabled = make_test_engine();
+        let mut reference = make_test_engine();
+        attach_test_moe(&mut enabled);
+        attach_test_moe(&mut reference);
+        enabled.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Standard);
+        assert_eq!(
+            enabled.forward_logits(&[1], 0),
+            reference.forward_logits(&[1], 0)
+        );
+        assert!(!enabled.moe_cache.hot_experts().is_empty());
+        assert_eq!(
+            enabled.forward_logits(&[2], 1),
+            reference.forward_logits(&[2], 1)
+        );
+        if enabled
+            .moe_cache
+            .prewarm_budget(enabled.trim_level, oktin_hw::available_ram_mb())
+            > 0
+        {
+            assert!(enabled.moe_cache.last_prewarm_bytes > 0);
+        } else {
+            assert!(enabled.prewarm_hot_experts(8192) > 0);
+        }
+        enabled.set_trim_level(oktin_hw::governor::TrimLevel::L2EvictColdKv);
+        enabled.forward_logits(&[3], 2);
+        assert_eq!(enabled.moe_cache.last_prewarm_bytes, 0);
+        assert!(enabled.moe_cache.hot_experts().is_empty());
+        enabled.set_zdr_strict(true);
+        enabled.forward_logits(&[4], 3);
+        assert!(enabled.moe_cache.hot_experts().is_empty());
+        assert_eq!(enabled.moe_cache.resident_count(), 0);
+    }
+
+    #[test]
+    fn warm_start_profiles_are_memory_only_validated_and_disabled_by_strict_zdr() {
+        let mut engine = make_test_engine();
+        attach_test_moe(&mut engine);
+        engine.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Standard);
+        assert_eq!(
+            engine.seed_moe_prewarm_profile(&[(0, 1, 50), (100, 0, 3), (0, 9, 2)]),
+            1
+        );
+        assert_eq!(
+            engine.moe_cache.hot_experts()[0],
+            crate::moe_cache::ExpertKey {
+                layer: 0,
+                expert_id: 1
+            }
+        );
+        assert!(engine.prewarm_hot_experts(8192) > 0);
+        engine.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Strict);
+        assert!(engine.moe_cache.hot_experts().is_empty());
+        assert_eq!(engine.seed_moe_prewarm_profile(&[(0, 1, 50)]), 0);
+    }
+
+    #[test]
+    fn paged_inference_also_uses_the_bounded_prewarm_path() {
+        use oktin_backend::{PagedBackend, PagedBatch};
+        let mut engine = make_test_engine();
+        attach_test_moe(&mut engine);
+        engine.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Standard);
+        engine.prepare_paged(2, 8).unwrap();
+        let batch = |token, position| PagedBatch {
+            block_size: 2,
+            tokens: vec![token],
+            positions: vec![position],
+            seq_indices: vec![0],
+            block_tables: vec![vec![3]],
+            logits_rows: vec![0],
+        };
+        engine.forward_batch(&batch(1, 0)).unwrap();
+        assert!(!engine.moe_cache.hot_experts().is_empty());
+        engine.forward_batch(&batch(2, 1)).unwrap();
+        if engine
+            .moe_cache
+            .prewarm_budget(engine.trim_level, oktin_hw::available_ram_mb())
+            > 0
+        {
+            assert!(engine.moe_cache.last_prewarm_bytes > 0);
+            assert!(engine.moe_cache.last_prewarm_bytes <= 100_000);
+        }
+        engine.configure_moe_prewarm(1, oktin_protocol::ZdrMode::Standard);
+        assert_eq!(engine.prewarm_hot_experts(8192), 0);
+    }
+
+    #[test]
+    fn dense_models_bypass_prewarming_even_when_requested() {
+        let mut engine = make_test_engine();
+        engine.configure_moe_prewarm(100_000, oktin_protocol::ZdrMode::Standard);
+        assert!(!engine.moe_cache.prewarm_configured());
+        assert_eq!(engine.seed_moe_prewarm_profile(&[(0, 0, 42)]), 0);
+        engine.forward_logits(&[1], 0);
+        assert_eq!(engine.moe_cache.last_prewarm_bytes, 0);
+    }
+
+    #[test]
+    fn prewarm_touches_all_weight_formats_without_changing_values() {
+        let raw = [0u8, 0x3f].repeat(64);
+        let weights = [
+            HostWeight::from_bf16(&raw, 1, 64, false),
+            HostWeight::from_bf16(&raw, 1, 64, true),
+            HostWeight::from_bf16_with_tier(&raw, 1, 64, Some(QuantTier::Q3I64)).unwrap(),
+            HostWeight::from_bf16(&raw, 1, 64, false).to_ternary_158(),
+        ];
+        for weight in &weights {
+            let before = weight.row_f32(0);
+            weight.touch_pages();
+            assert_eq!(weight.row_f32(0), before);
+        }
     }
 
     fn make_test_engine_with_quant(use_q4: bool) -> CpuResidentEngine {
