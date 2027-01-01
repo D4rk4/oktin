@@ -115,7 +115,39 @@ static void test_attention() {
     puts("PASS interleaved partial M-RoPE, GQA, causal cache and output gating");
 }
 
+static void test_argmax() {
+    constexpr int n = 248320;
+    Array<float> scores(n);
+    Array<unsigned long long> work(256);
+    Array<unsigned> token(1);
+    auto expect = [&](unsigned expected) {
+        check(owl35_argmax(scores.p, n, work.p, token.p));
+        check(cudaDeviceSynchronize());
+        if (token[0] != expected) {
+            fprintf(stderr, "argmax got %u, expected %u\n",token[0],expected);
+            exit(1);
+        }
+    };
+    for (int i = 0; i < n; ++i) scores[i] = -3.2e38f;
+    expect(0);
+    scores[n-1] = -2.7e38f;
+    expect(n-1);
+    scores[31] = -0.f;
+    scores[65536] = 0.f;
+    expect(31);
+    scores[65536] = scores[759] = scores[100003] = 12.5f;
+    expect(759);
+    for (float invalid : {NAN, INFINITY, -INFINITY}) {
+        scores[n-1] = invalid;
+        expect(~0u);
+    }
+    scores[n-1] = 0.f;
+    expect(759);
+    puts("PASS checked GPU argmax, ties, extreme values and non-finite logits");
+}
+
 int main() {
+    test_argmax();
     test_gdn();
     test_attention();
 }

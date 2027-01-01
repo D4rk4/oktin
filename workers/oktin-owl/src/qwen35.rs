@@ -7,6 +7,22 @@ pub const FF: usize = 12288;
 pub const VOCAB: usize = 248320;
 pub const LAYERS: usize = 32;
 pub const CONTEXT: usize = 8192;
+pub const CHUNK: usize = 512;
+
+/// Keep text chunks aligned to the original prompt when an image ends in
+/// the middle of a chunk. Projection kernels switch at 64 (Q4) and 65 (BF16)
+/// rows. Only the linear projections see padding, never attention or GDN.
+pub fn prefill_rows(pos: usize, remaining: usize) -> (usize, usize) {
+    let offset = pos % CHUNK;
+    let rows = remaining.min(CHUNK - offset);
+    let logical = rows + offset;
+    let projection = if logical >= 64 && rows > 0 {
+        rows.max(logical.min(65))
+    } else {
+        rows
+    };
+    (rows, projection)
+}
 pub const IMAGE: u32 = 248056;
 pub const END: [u32; 2] = [248044, 248046];
 
@@ -112,6 +128,15 @@ pub fn check(grammar: Option<&str>, text: String) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suffix_preserves_original_projection_thresholds() {
+        assert_eq!(prefill_rows(1512, 57), (24, 65));
+        assert_eq!(prefill_rows(1536, 33), (33, 33));
+        assert_eq!(prefill_rows(2044, 55), (4, 65));
+        assert_eq!(prefill_rows(32, 32), (32, 64));
+        assert_eq!(prefill_rows(1024, 513), (512, 512));
+        assert_eq!(prefill_rows(12, 0), (0, 0));
+    }
     #[test]
     fn one_merger_and_no_deepstack() {
         let mut cfg = json!({"hidden_size":1152,"intermediate_size":4304,"num_heads":16,

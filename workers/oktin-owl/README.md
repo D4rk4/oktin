@@ -19,9 +19,19 @@ The original decoder requires a dense Qwen3-VL checkpoint with head dimension 12
 
 The hybrid path supports the dense `qwen3_5` 9B layout with 24 Gated DeltaNet layers and 8 gated full-attention layers. Each full-attention head has 256 channels and uses partial interleaved M-RoPE over the first 64 with sections [11,11,10]. The vision tower has a single merger. Other decoder sizes and MoE layouts are unsupported.
 
-Use the original sharded BF16 checkpoint. Oktin quantizes the large decoder projections to Q4 on the GPU at startup. Embeddings, LM head, small decay and beta projections, vision weights and attention KV stay in BF16. The recurrent state uses FP32. The decoder requires Ampere or newer with W4A16 enabled. It processes 512 tokens per chunk, with an 8192-token total budget including the answer. Small screenshots are scaled to about 1536 visual tokens to improve grounding. The upper bound is 2304. The worker resets convolution and recurrent state on each request. The Qwen3-VL prefix cache, persistent Q4 cache and decoder graphs are disabled for this path.
+Use the original sharded BF16 checkpoint. Oktin quantizes the large decoder projections to Q4 on the GPU at startup. Embeddings, LM head, small decay and beta projections, vision weights and attention KV stay in BF16. The recurrent state uses FP32. The decoder requires Ampere or newer with W4A16 enabled. It processes up to 512 tokens per chunk, with an 8192-token total budget including the answer. Small screenshots are scaled to about 1536 visual tokens to improve grounding. The upper bound is 2304. Persistent Q4 weight caching and decoder graphs remain disabled for this path.
 
 The worker uses greedy decoding with thinking disabled. For [owl-point](../owl-point/README.md) it validates a normalized pair in [0,1000] and converts `[-1,-1]` to `{"point_2d":null}`. The worker only proposes a point. It never clicks or types.
+
+### Qwen3.5 prefix reuse and token selection
+
+The worker keeps four recently used prefixes in memory. A hit requires identical image bytes and identical token IDs before the image embeddings. The snapshot ends at the last image embedding. The worker restores the grid, sequence position, attention KV, all 24 recurrent matrices and the three convolution history rows per GDN layer. It always processes the trailing text and generates a new answer. Even consecutive hits need a restore because generation advances the live recurrent state.
+
+Each device slot grows on demand, using 50.25 MiB for GDN plus 32 KiB per prefix token for KV. Prefixes over 2560 tokens bypass the cache. Four full slots take 521 MiB in addition to the live context. A low free-memory check can clear the cache before slot growth. The CPU keeps the original image bytes and prefix IDs for exact matching.
+
+Set `OKTIN_VL_FRAME_CACHE=0` or send `cache_prompt=false` to opt out. Text-only requests, opt-outs, inference errors and changes in tenant, user or session clear the snapshots. Anonymous callers within a tenant share a scope. Set `user` and `session_id` consistently or disable reuse if screenshots must not be retained. On a hit, `timings.cache_n` includes the leading text and image, `vision_cached` is true, `vision_ms` is zero and `graph_replay` is null.
+
+Greedy selection runs on the GPU. A two-stage reduction returns one 32-bit token ID. Tied logits select the smallest ID. Any non-finite logit fails the request.
 
 ## Build and run
 
@@ -73,7 +83,13 @@ nvcc -O3 -std=c++17 -arch=sm_86 --use_fast_math ../../crates/oktin-cuda/tests/fu
 The attention test compares sampled rows to an independent CPU calculation and checks all outputs for finiteness. The tower test compares fused and reference paths on a small irregular grid with synthetic weights. It also compares graph replay with direct execution after switching grids and changing frame contents. The resize, linear and packed tests check RGB bytes, BF16 results and integer dot products respectively. The FFN test compares quantized bytes, scales and bias to two independent projection calls followed by a scalar CUDA reference. Its timing excludes the scalar reference from the control. Model accuracy requires a separate end-to-end evaluation.
 
 
-The Qwen3.5 CUDA test compares the recurrent update with a scalar reference, checks chunk boundaries and state reset, and verifies causal GQA and M-RoPE on an irregular image grid. Run `compute-sanitizer --tool memcheck /tmp/oktin-qwen35` for device memory checks.
+The Qwen3.5 CUDA test checks greedy selection, compares the recurrent update with a scalar reference, checks chunk boundaries and state reset, and verifies causal GQA and M-RoPE on an irregular image grid. Run `compute-sanitizer --tool memcheck /tmp/oktin-qwen35` for device memory checks.
+
+With the Qwen3.5 worker running and caching enabled, exercise eviction, suffix parity and scope changes with five distinct local screenshots.
+
+```sh
+python3 tests/hybrid_cache.py --port 8080 a.png b.png c.png d.png e.png
+```
 
 For an end-to-end smoke test, run the Venus worker and owl-point, then pass the local [UI-Venus-2 grounding fixtures](https://github.com/inclusionAI/UI-Venus/tree/UI-Venus-2/models/grounding/test_cases) to the following command. Python is only needed for this optional client.
 
@@ -83,7 +99,20 @@ python3 tests/venus.py /path/to/UI-Venus/models/grounding/test_cases --port 8081
 
 The client compares returned pixel coordinates with each annotated bounding box. The three examples are a smoke test and do not estimate benchmark accuracy.
 
-### RTX A4000 smoke test
+### RTX A4000 prefix reuse replay
+
+The same 68 local point requests over 10 static screenshots were replayed on an RTX A4000. Request digests, order and target rectangles matched the archived run of 6ab353c. Both versions hit 68/68 boxes before geometric refinement. The final implementation reproduced every original and refined coordinate.
+
+| UI-Venus-2-9B | Mean | Median | p95 | First 10 distinct frames, mean | 58 revisits, mean | Sampled VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6ab353c | 2430.69 ms | 2625.86 ms | 2701.20 ms | 2387.08 ms | 2438.21 ms | 9186 MiB |
+| Four slots and GPU argmax | 1000.57 ms | 797.73 ms | 2635.52 ms | 2393.90 ms | 760.35 ms | 9656 MiB |
+
+These are client timings for serial loopback requests, excluding loading and cooldowns. VRAM is the largest worker sample at approximately 200 ms intervals. All 46 nonconsecutive returns and 12 consecutive repeats hit the cache. First appearances took about the same time. This comparison measures both changes together.
+
+Splitting prefill at the image boundary initially shifted one answer by 0.9 pixels. To keep the text suffix aligned to the original 512-token chunks, the worker preserves projection dispatch across a split with scratch padding. Attention and recurrent layers process only actual tokens.
+
+### RTX A4000 smoke test on 6ab353c
 
 Tested with the unmodified BF16 [UI-Venus-2-9B snapshot](https://huggingface.co/inclusionAI/UI-Venus-2-9B/tree/90d6dfe13ece735f82793635b69bcc10c710e2ab), CUDA 12.8.1 and SM86. All four shard hashes matched. The release worker reported ready after 42 seconds including loading and quantization. `nvidia-smi` reported 9180 MiB for the GPU process after loading and 9182 MiB after the requests. The peak during loading was not measured.
 

@@ -215,6 +215,58 @@ __global__ void attend(const float *q, const BF *kc, const BF *vc, float *out, S
     out[row + d] = (y / denom) * sigmoid(query[D + d]);
 }
 
+// Match the CPU greedy scan exactly, including ties and rejection of any NaN
+// or infinity. Integer ordering also preserves subnormal values with fast math.
+using Winner = unsigned long long;
+__device__ Winner rank_logit(float value, unsigned index) {
+    unsigned bits = __float_as_uint(value);
+    const unsigned magnitude = bits & 0x7fffffffu;
+    if (magnitude >= 0x7f800000u) return ~Winner(0);
+    if (!magnitude) bits = 0; // +0 and -0 tie
+    const unsigned ordered = bits & 0x80000000u ? ~bits : (bits ^ 0x80000000u);
+    return (Winner(ordered) << 32) | ~index;
+}
+
+template<bool Final>
+__global__ void best_token(const float *scores, int n, Winner *work, unsigned *out) {
+    __shared__ Winner warps[8];
+    int tid = threadIdx.x, lane = tid % 32;
+    Winner best = 0;
+    if constexpr (Final) {
+        best = work[tid];
+    } else {
+        for (int i = blockIdx.x * blockDim.x + tid; i < n; i += gridDim.x * blockDim.x)
+            best = max(best, rank_logit(scores[i], i));
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+        best = max(best, __shfl_xor_sync(0xffffffff, best, d));
+    if (!lane) warps[tid / 32] = best;
+    __syncthreads();
+    if (tid < 32) {
+        best = lane < 8 ? warps[lane] : 0;
+#pragma unroll
+        for (int d = 4; d; d >>= 1)
+            best = max(best, __shfl_xor_sync(0xffffffff, best, d));
+        if (!lane) {
+            if constexpr (Final)
+                *out = best == ~Winner(0) ? ~0u : ~unsigned(best);
+            else
+                work[blockIdx.x] = best;
+        }
+    }
+}
+
+extern "C" int owl35_argmax(const float *scores, int n, Winner *work, unsigned *token) {
+    best_token<false><<<256,256>>>(scores,n,work,token);
+    best_token<true><<<1,256>>>(scores,n,work,token);
+    return int(cudaGetLastError());
+}
+
+extern "C" int owl35_copy(void *dst, const void *src, size_t bytes) {
+    return int(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToDevice,0));
+}
+
 extern "C" int owl35_embed(const BF *table, const unsigned *ids, const float *image, float *x, Span s) {
     embed<<<s.count,256>>>(table, ids, image, x, s);
     return int(cudaGetLastError());

@@ -288,13 +288,13 @@ fn kv_tail_never_overlaps_the_live_sequence() {
 #[test]
 fn changes_of_user_or_session_cannot_reuse_kv() {
     let mut store = FrameCache::default();
-    store.select_scope("a", "s1");
+    assert!(store.select_scope("a", "s1"));
     store.insert(vec![9], &[1], (1, 1));
-    store.select_scope("a", "s1");
+    assert!(!store.select_scope("a", "s1"));
     assert!(store.lookup(&[9], &[1]).is_some());
-    store.select_scope("a", "s2");
+    assert!(store.select_scope("a", "s2"));
     assert!(store.lookup(&[9], &[1]).is_none());
     store.insert(vec![9], &[1], (1, 1));
-    store.select_scope("b", "s2");
+    assert!(store.select_scope("b", "s2"));
     assert!(store.lookup(&[9], &[1]).is_none());
 }

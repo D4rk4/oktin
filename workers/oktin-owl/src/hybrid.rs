@@ -1,9 +1,9 @@
-//! Single-sequence Qwen3.5-9B decoder. All tensor dimensions are checked before
-//! GPU upload. No prefix reuse: each request begins at position zero, resetting
-//! both the recurrent state and convolution history in the first chunk.
+//! Single-sequence Qwen3.5-9B decoder. A prefix ends after the last image
+//! embedding. Only the live sequence consumes the question and generated tokens.
+mod cache;
 use super::Tower;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use oktin_owl::{VisionSpec, prompt, qwen35};
+use oktin_owl::{FrameCache, VisionSpec, prompt, qwen35};
 use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
 use tokenizers::Tokenizer;
@@ -12,14 +12,14 @@ use oktin_cuda::resident::{DeviceBuf as Buf, DeviceWeight, GpuQ4Quantizer};
 use oktin_loader::{AdviceHint, ModelFormatLoader, SafeTensorsLoader, TensorDtype};
 use oktin_owl::{
     Result,
-    qwen35::{CONTEXT, FF, HIDDEN as H, LAYERS, VOCAB},
+    qwen35::{CHUNK, CONTEXT, FF, HIDDEN as H, LAYERS, VOCAB},
 };
 use std::{ffi::c_void, ptr};
 
-const CHUNK: usize = 512;
 const KV: usize = 1024;
 const HEADS: usize = 32;
 const QKV: usize = 8192;
+const MAX_PREFIX: usize = super::MAX_IMAGE_TOKENS + 256;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -62,6 +62,9 @@ unsafe extern "C" {
     ) -> i32;
     fn oktin_cuda_memcpy_h2d(dst: Raw, src: *const c_void, bytes: usize) -> i32;
     fn oktin_cuda_memcpy_d2h(dst: Raw, src: *const c_void, bytes: usize) -> i32;
+    fn owl35_argmax(scores: *const f32, n: i32, work: Raw, out: Raw) -> i32;
+    fn cudaMemsetAsync(dst: Raw, value: i32, bytes: usize, stream: Raw) -> i32;
+    fn owl35_copy(dst: Raw, src: *const c_void, bytes: usize) -> i32;
     fn oktin_swiglu_silu_mul(gate: *const f32, up: *const f32, out: F, n: i32) -> i32;
 }
 
@@ -120,11 +123,27 @@ struct Linear {
     k: usize,
 }
 impl Linear {
-    fn run(&self, x: &Buf, out: &Buf, rows: usize) -> Result<()> {
+    fn run(&self, x: &Buf, out: &Buf, active: usize, projection: usize) -> Result<()> {
+        let rows = if projection > active && matches!(self.weight, DeviceWeight::Q4 { .. }) {
+            active.max(64)
+        } else {
+            projection
+        };
+        assert!(active <= rows);
         assert!(rows * self.k * 4 <= x.bytes() && rows * self.n * 4 <= out.bytes());
         // SAFETY: the input/output buffers are distinct CUDA allocations. Matrix shape
         // was checked on upload, K is divisible by 64 and W4A16 is checked at load.
         unsafe {
+            // Padding belongs to scratch only. Keep the same GEMM backend as
+            // the unsplit batch without reading uninitialized input rows.
+            if rows > active {
+                check(cudaMemsetAsync(
+                    x.as_ptr().byte_add(active * self.k * 4),
+                    0,
+                    (rows - active) * self.k * 4,
+                    ptr::null_mut(),
+                ))?;
+            }
             let (n, k) = (self.n as i32, self.k as i32);
             check(if rows == 1 {
                 self.weight.gemv(x.as_f32_ptr(), out.as_f32_ptr(), n, k)
@@ -233,6 +252,8 @@ struct Scratch {
     beta: Buf,
     mixed: Buf,
     logits: Buf,
+    winners: Buf,
+    token: Buf,
 }
 impl Scratch {
     fn new() -> Result<Self> {
@@ -248,6 +269,8 @@ impl Scratch {
             beta: rows(HEADS)?,
             mixed: rows(H)?,
             logits: Buf::alloc(VOCAB * 4)?,
+            winners: Buf::alloc(256 * size_of::<u64>())?,
+            token: Buf::alloc(size_of::<u32>())?,
         })
     }
 }
@@ -258,7 +281,6 @@ pub struct Hybrid {
     head: Linear,
     scratch: Scratch,
     span: Span,
-    host_logits: Vec<f32>,
 }
 
 impl Hybrid {
@@ -284,52 +306,31 @@ impl Hybrid {
             head,
             scratch: Scratch::new()?,
             span: Span::default(),
-            host_logits: vec![0.; VOCAB],
         })
     }
 
-    pub fn prefill(
-        &mut self,
-        ids: &[u32],
-        image: Option<(usize, usize, usize, &Buf)>,
-    ) -> Result<u32> {
-        if ids.is_empty() || ids.len() > CONTEXT {
-            return Err("invalid context length".into());
+    fn consume(&mut self, ids: &[u32], plane: F) -> Result<()> {
+        if ids.is_empty() {
+            return Err("empty prefill".into());
         }
-        self.span = Span::default();
-        let plane = if let Some((first, h, w, buf)) = image {
-            if h == 0
-                || w == 0
-                || h > CONTEXT
-                || w > CONTEXT
-                || first > ids.len()
-                || h * w > ids.len() - first
-                || buf.bytes() < h * w * H * 4
-            {
-                return Err("invalid image span".into());
-            }
-            self.span.first = first as i32;
-            self.span.height = h as i32;
-            self.span.width = w as i32;
-            buf.as_f32_ptr()
-        } else {
-            ptr::null_mut()
-        };
-        for chunk in ids.chunks(CHUNK) {
-            self.forward(chunk, plane)?;
+        let mut rest = ids;
+        while !rest.is_empty() {
+            let (rows, projection) = qwen35::prefill_rows(self.span.pos as usize, rest.len());
+            self.forward(&rest[..rows], plane, projection)?;
+            rest = &rest[rows..];
         }
-        self.next()
+        Ok(())
     }
 
     pub fn decode(&mut self, token: u32) -> Result<u32> {
-        self.forward(&[token], ptr::null_mut())?;
+        self.forward(&[token], ptr::null_mut(), 1)?;
         self.next()
     }
 
-    fn forward(&mut self, ids: &[u32], image: F) -> Result<()> {
+    fn forward(&mut self, ids: &[u32], image: F, projection: usize) -> Result<()> {
         let n = ids.len();
         if n == 0
-            || n > CHUNK
+            || !(n..=CHUNK).contains(&projection)
             || self.span.pos as usize + n > CONTEXT
             || ids.iter().any(|&id| id as usize >= VOCAB)
         {
@@ -381,10 +382,10 @@ impl Hybrid {
                         history,
                         state,
                     } => {
-                        qkv.run(&t.norm, &t.left, n)?;
-                        z.run(&t.norm, &t.right, n)?;
-                        a.run(&t.norm, &t.value, n)?;
-                        b.run(&t.norm, &t.beta, n)?;
+                        qkv.run(&t.norm, &t.left, n, projection)?;
+                        z.run(&t.norm, &t.right, n, projection)?;
+                        a.run(&t.norm, &t.value, n, projection)?;
+                        b.run(&t.norm, &t.beta, n, projection)?;
                         check(owl35_gdn(
                             left,
                             right,
@@ -409,9 +410,9 @@ impl Hybrid {
                         kc,
                         vc,
                     } => {
-                        q.run(&t.norm, &t.left, n)?;
-                        k.run(&t.norm, &t.right, n)?;
-                        v.run(&t.norm, &t.value, n)?;
+                        q.run(&t.norm, &t.left, n, projection)?;
+                        k.run(&t.norm, &t.right, n, projection)?;
+                        v.run(&t.norm, &t.value, n, projection)?;
                         check(owl35_attention(
                             left,
                             right,
@@ -425,12 +426,12 @@ impl Hybrid {
                         ))?;
                     }
                 }
-                layer.output.run(&t.mixed, &t.residual, n)?;
+                layer.output.run(&t.mixed, &t.residual, n, projection)?;
                 check(owl35_norm(x, residual, layer.post.as_ptr(), norm, s.count))?;
-                layer.gate.run(&t.norm, &t.left, n)?;
-                layer.up.run(&t.norm, &t.right, n)?;
+                layer.gate.run(&t.norm, &t.left, n, projection)?;
+                layer.up.run(&t.norm, &t.right, n, projection)?;
                 check(oktin_swiglu_silu_mul(left, right, norm, (n * FF) as i32))?;
-                layer.down.run(&t.norm, &t.residual, n)?;
+                layer.down.run(&t.norm, &t.residual, n, projection)?;
                 skip = residual;
             }
             let last = (n - 1) * H;
@@ -446,29 +447,29 @@ impl Hybrid {
         Ok(())
     }
 
-    fn next(&mut self) -> Result<u32> {
+    fn next(&self) -> Result<u32> {
         let t = &self.scratch;
-        self.head.run(&t.norm, &t.logits, 1)?;
-        // SAFETY: both arrays have VOCAB f32 elements, synchronous download.
+        self.head.run(&t.norm, &t.logits, 1, 1)?;
+        let mut token = 0u32;
+        // SAFETY: scratch holds VOCAB floats, 256 reduction keys and one ID.
+        // The synchronous copy waits for both reductions on stream 0.
         unsafe {
+            check(owl35_argmax(
+                t.logits.as_f32_ptr(),
+                VOCAB as i32,
+                t.winners.as_ptr(),
+                t.token.as_ptr(),
+            ))?;
             check(oktin_cuda_memcpy_d2h(
-                self.host_logits.as_mut_ptr().cast(),
-                t.logits.as_ptr(),
-                VOCAB * 4,
+                ptr::from_mut(&mut token).cast(),
+                t.token.as_ptr(),
+                size_of::<u32>(),
             ))?;
         }
-        let mut best = f32::NEG_INFINITY;
-        let mut index = 0;
-        for (i, &value) in self.host_logits.iter().enumerate() {
-            if !value.is_finite() {
-                return Err("non-finite Qwen3.5 logit".into());
-            }
-            if value > best {
-                index = i;
-                best = value;
-            }
+        if token as usize >= VOCAB {
+            return Err("non-finite Qwen3.5 logit".into());
         }
-        Ok(index as u32)
+        Ok(token)
     }
 }
 
@@ -477,6 +478,7 @@ pub struct Worker {
     tok: Tokenizer,
     tower: Tower,
     decoder: Hybrid,
+    cache: cache::PrefixCache,
 }
 impl Worker {
     pub fn load(path: &Path, tok: Tokenizer, config: &Value, spec: VisionSpec) -> Result<Self> {
@@ -503,10 +505,19 @@ impl Worker {
             tok,
             tower,
             decoder,
+            cache: cache::PrefixCache::default(),
         })
     }
 
     pub fn complete(&mut self, req: &Value) -> Result<Value> {
+        let result = self.infer(req);
+        if result.is_err() {
+            self.cache.clear();
+        }
+        result
+    }
+
+    fn infer(&mut self, req: &Value) -> Result<Value> {
         let start = Instant::now();
         let (before, after, raw) = prompt(req)?;
         let grammar = req["grammar"].as_str().or_else(|| {
@@ -520,22 +531,61 @@ impl Worker {
         let tail = self.tok.encode(qwen35::prompt_tail(&after, point), false)?;
         let mut replay = None;
         let mut vision_ms = 0.;
-        let image = if let Some(raw) = raw {
-            let time = Instant::now();
-            let (h, w, hit) = self.tower.encode(&STANDARD.decode(raw)?, true)?;
-            replay = Some(hit);
-            vision_ms = time.elapsed().as_secs_f64() * 1000.;
-            let first = ids.len();
-            ids.extend(std::iter::repeat_n(qwen35::IMAGE, h * w));
-            Some((first, h, w, &self.tower.planes))
+        let mut cache_n = 0;
+        let enabled = raw.is_some()
+            && req["cache_prompt"] != false
+            && std::env::var("OKTIN_VL_FRAME_CACHE").as_deref() != Ok("0");
+        if enabled {
+            // Runner::handle already includes the Edge tenant in the user key.
+            self.cache.select_scope(
+                req["user"].as_str().unwrap_or_default(),
+                req["session_id"].as_str().unwrap_or_default(),
+            );
         } else {
-            None
-        };
-        ids.extend_from_slice(tail.get_ids());
-        if ids.len() + limit > CONTEXT {
+            self.cache.clear();
+        }
+        self.decoder.span = Span::default();
+        if let Some(raw) = raw {
+            let image = STANDARD.decode(raw)?;
+            let time = Instant::now();
+            let cached = self.cache.lookup(&image, &ids);
+            let (h, w) = if let Some((_, grid)) = cached {
+                grid
+            } else {
+                let (h, w, hit) = self.tower.encode(&image, true)?;
+                replay = Some(hit);
+                vision_ms = time.elapsed().as_secs_f64() * 1000.;
+                (h, w)
+            };
+            let first = ids.len();
+            if first + h * w + tail.len() + limit > CONTEXT {
+                return Err("context limit exceeded".into());
+            }
+            self.decoder.span.first = first as i32;
+            self.decoder.span.height = h as i32;
+            self.decoder.span.width = w as i32;
+            ids.extend(std::iter::repeat_n(qwen35::IMAGE, h * w));
+            if let Some((slot, _)) = cached {
+                self.cache.restore(slot, &mut self.decoder, ids.len())?;
+                cache_n = ids.len();
+            } else {
+                if self.tower.planes.bytes() < h * w * H * size_of::<f32>() {
+                    return Err("invalid image plane".into());
+                }
+                self.decoder.consume(&ids, self.tower.planes.as_f32_ptr())?;
+                if enabled {
+                    self.cache
+                        .save(image, &ids[..first], (h, w), &self.decoder)?;
+                }
+            }
+        } else if ids.len() + tail.len() + limit > CONTEXT {
             return Err("context limit exceeded".into());
         }
-        let mut next = self.decoder.prefill(&ids, image)?;
+        // Use the same chunk boundary on a miss, a hit and an uncached request.
+        // The text suffix, including vision_end, is always processed afresh.
+        let count = ids.len() + tail.len();
+        self.decoder.consume(tail.get_ids(), ptr::null_mut())?;
+        let mut next = self.decoder.next()?;
         let prefill_ms = start.elapsed().as_secs_f64() * 1000. - vision_ms;
         let decode = Instant::now();
         let mut answer = Vec::new();
@@ -559,9 +609,9 @@ impl Worker {
         Ok(json!({
             "id":"chatcmpl-owl","object":"chat.completion","model":self.model_id,
             "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":finish}],
-            "usage":{"prompt_tokens":ids.len(),"completion_tokens":answer.len(),"total_tokens":ids.len()+answer.len()},
+            "usage":{"prompt_tokens":count,"completion_tokens":answer.len(),"total_tokens":count+answer.len()},
             "timings":{"predicted_ms":decode.elapsed().as_secs_f64()*1000.,"prefill_ms":prefill_ms,
-                       "vision_ms":vision_ms,"graph_replay":replay,"vision_cached":false,"cache_n":0}
+                       "vision_ms":vision_ms,"graph_replay":replay,"vision_cached":cache_n>0,"cache_n":cache_n}
         }))
     }
 }
