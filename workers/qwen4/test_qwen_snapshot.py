@@ -252,6 +252,20 @@ class SnapshotTest(unittest.TestCase):
                     same(src.attn.keys[:4], dst.attn.keys[:4])
                     same(src.attn.values[:4], dst.attn.values[:4])
 
+    def test_multiple_draft_feature_layers_with_and_without_sliding_window(self):
+        for indexed, window in ((True, 4), (False, None)):
+            with self.subTest(indexed=indexed):
+                draft = SimpleNamespace(layers=(0, 2), indexed=window is not None, window=5)
+                model = Target()
+                result, hidden = prefill(model, [2, 4, 6, 8, 10, 12, 14], 3, indexed, draft)
+                point = _Point(7, tuple(s.clone() for s in model.prefix_states()), hidden, result)
+                packed = self.save_and_open(snapshot_tensors(model, point, indexed=indexed))
+                loaded = restore_tensors(Target(), 7, packed, indexed=indexed,
+                                         draft=draft.layers, window=window)
+                self.assertEqual(loaded.hidden.shape, (window or 7, 8))
+                same(loaded.hidden, hidden)
+                same(loaded.result, result)
+
     def test_dense_snapshots_never_persist_stale_qsa_index_data(self):
         model = Target()
         for layer in model.layers[1:]:

@@ -1,6 +1,7 @@
 """Private, opt-in Qwen4 endpoint snapshots. Files contain sensitive model state."""
 import fcntl
 import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,17 @@ def _json(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
 
 
+def _runtime_versions():
+    versions = {}
+    for package in ("flashinfer-python", "vllm", "triton", "mjolnir", "nvidia-cutlass-dsl",
+                    "flash-linear-attention", "safetensors"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = None
+    return versions
+
+
 def _fingerprint():
     import torch
 
@@ -40,7 +52,8 @@ def _fingerprint():
     flags = {k: v for k, v in os.environ.items()
              if k.startswith(("OKTIN_Q4_", "OKTIN_CUDA_")) or
              k in ("OKTIN_CONTEXT", "OKTIN_SPECULATIVE", "OKTIN_GRAPHS", "Q4_ENCODER_SHA256")}
-    h.update(_json((flags, torch.__version__, torch.version.cuda, torch.cuda.get_device_capability())))
+    h.update(_json((flags, _runtime_versions(), torch.__version__, torch.version.cuda,
+                    torch.cuda.get_device_capability(), torch.cuda.get_device_name())))
     source = Path(__file__).parent
     files = sorted(source.glob("*.py")) + [Path(os.getenv("OKTIN_NATIVE", "/opt/oktin/libqwen4_native.so"))]
     for key in ("OKTIN_MODEL_DIR", "OKTIN_DFLASH2_DIR"):
