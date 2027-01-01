@@ -41,6 +41,11 @@ The daemon tokenizes the formatted prompt before admission. An explicit `max_tok
 
 ## Inference metrics
 
+Build with `cargo build -p oktin-daemon --release --features inference-metrics`
+to add per-engine counters. The `kv-ssd` feature includes them. Default builds
+retain host metrics and the existing queue and memory fields. These feature
+choices keep the standard CPU distribution within its size budget.
+
 `oktin metrics --format json` and `oktin metrics --format prometheus` query the daemon's existing IPC `memory.stats` response. Add `--socket <path>` to select a different daemon. `oktin_inference_available` is zero when no compatible response is available; inference values are then omitted. Existing host metrics remain available.
 
 The `inference` object in IPC is a process-lifetime aggregate. It counts completed requests, prompt, cached and output tokens; TTFT sample count and microseconds; decode tokens after the first token and microseconds; and speculative tokens proposed and accepted when the engine reports them. Cache hit ratio is cached prompt tokens divided by prompt tokens. Decode throughput is total decode tokens divided by total decode time, measured from the first token to generation completion and including token delivery time. TTFT includes tokenization and queue time. Speculation totals include reported rounds from requests that later cancel; request and token totals count completed requests only. Ratios without a denominator are `null` in IPC and omitted from CLI metrics.

@@ -338,42 +338,45 @@ fn loader_prefix_reuse_follows_the_ipc_connection() {
         drop(reader);
         handler.join().unwrap();
     }
-    let (client, server) = ipc_pair();
-    let shared = Arc::clone(&state);
-    let handler = thread::spawn(move || oktin_daemon::handle_connection(server, shared));
-    let mut reader = BufReader::new(client);
-    reader
-        .get_mut()
-        .write_all(
-            br#"{"id":"stats","method":"memory.stats"}
+    #[cfg(feature = "inference-metrics")]
+    {
+        let (client, server) = ipc_pair();
+        let shared = Arc::clone(&state);
+        let handler = thread::spawn(move || oktin_daemon::handle_connection(server, shared));
+        let mut reader = BufReader::new(client);
+        reader
+            .get_mut()
+            .write_all(
+                br#"{"id":"stats","method":"memory.stats"}
 "#,
-        )
-        .unwrap();
-    let mut stats = String::new();
-    assert_ne!(reader.read_line(&mut stats).unwrap(), 0);
-    assert_eq!(
-        extract_json_f64(&stats, "inference_completed_requests"),
-        Some(4.0)
-    );
-    assert_eq!(
-        extract_json_f64(&stats, "inference_prompt_tokens"),
-        Some(12.0)
-    );
-    assert_eq!(
-        extract_json_f64(&stats, "inference_cached_tokens"),
-        Some(4.0)
-    );
-    assert_eq!(
-        extract_json_f64(&stats, "inference_output_tokens"),
-        Some(4.0)
-    );
-    assert_eq!(
-        extract_json_f64(&stats, "inference_ttft_samples"),
-        Some(4.0)
-    );
-    assert!(!stats.contains("one two three"));
-    drop(reader);
-    handler.join().unwrap();
+            )
+            .unwrap();
+        let mut stats = String::new();
+        assert_ne!(reader.read_line(&mut stats).unwrap(), 0);
+        assert_eq!(
+            extract_json_f64(&stats, "inference_completed_requests"),
+            Some(4.0)
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_prompt_tokens"),
+            Some(12.0)
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_cached_tokens"),
+            Some(4.0)
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_output_tokens"),
+            Some(4.0)
+        );
+        assert_eq!(
+            extract_json_f64(&stats, "inference_ttft_samples"),
+            Some(4.0)
+        );
+        assert!(!stats.contains("one two three"));
+        drop(reader);
+        handler.join().unwrap();
+    }
     drop(state);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
@@ -417,6 +420,7 @@ fn memory_stats_remains_responsive_while_the_inference_engine_is_locked() {
     handler.join().unwrap();
 }
 
+#[cfg(feature = "inference-metrics")]
 #[test]
 fn cpu_speculation_updates_aggregate_acceptance_counters() {
     use oktin_ipc::extract_json_f64;

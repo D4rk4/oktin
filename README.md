@@ -58,7 +58,7 @@ oktin parity --all-backends                  # 18-op accuracy & live backend par
 oktin zdr --check --json                     # verify strict zero data retention
 oktin inspect Qwen/Qwen3-1.7B --json         # header-only compat & RAM/VRAM estimate
 oktin bench --model qwen3-1.7b --device gpu --runs 2 --json
-oktin metrics --format json                 # process-local inference and host metrics
+oktin metrics --format json                 # host metrics + inference with --features inference-metrics
 echo "Hi" | oktin -q                         # quiet piped stdout for scripts/bots
 echo "Hi" | oktin --json-stream              # NDJSON stream (<think> / <tool_call> parsed)
 ```

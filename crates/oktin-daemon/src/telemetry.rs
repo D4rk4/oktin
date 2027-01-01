@@ -69,6 +69,9 @@ impl InferenceTelemetry {
         ttft_us: u64,
         total_us: u64,
     ) {
+        if !cfg!(feature = "inference-metrics") {
+            return;
+        }
         self.prompt.fetch_add(prompt as u64, Ordering::Relaxed);
         self.cached
             .fetch_add(cached.min(prompt) as u64, Ordering::Relaxed);
@@ -87,6 +90,9 @@ impl InferenceTelemetry {
     }
 
     pub(crate) fn speculative(&self, stats: &oktin_protocol::SpeculativeStats) {
+        if !cfg!(feature = "inference-metrics") {
+            return;
+        }
         self.proposed
             .fetch_add(stats.proposed as u64, Ordering::Relaxed);
         self.accepted
@@ -135,7 +141,7 @@ impl InferenceTelemetry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "inference-metrics"))]
 mod tests {
     use super::*;
     use oktin_ipc::extract_json_f64;

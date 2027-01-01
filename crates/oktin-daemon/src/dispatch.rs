@@ -1403,9 +1403,12 @@ pub(crate) fn dispatch_request(
                 line.push_str(&service.metrics());
             }
             line.push_str(&format!(
-                ",\"memory_snapshot_available\":{memory_available},\"inference\":"
+                ",\"memory_snapshot_available\":{memory_available}"
             ));
-            line.push_str(&crate::telemetry::snapshot(state));
+            if cfg!(feature = "inference-metrics") {
+                line.push_str(",\"inference\":");
+                line.push_str(&crate::telemetry::snapshot(state));
+            }
             line.push('}');
             let _ = write_ndjson_line(writer, &line);
         }

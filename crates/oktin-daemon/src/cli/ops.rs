@@ -77,27 +77,33 @@ pub fn cmd_metrics(args: &[String]) {
     let mut response = None;
     if let Ok(mut client) = IpcClient::connect_at(socket) {
         daemon_up = 1;
-        let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
-        let request = Request {
-            id: "metrics".into(),
-            method: Method::MemoryStats,
-            model: None,
-            prompt: None,
-            system: None,
-            target_id: None,
-        };
-        if client.send_request(&request).is_ok()
-            && let Ok(Some(line)) = client.read_line()
-            && extract_json_bool(&line, "ok") == Some(true)
-            && extract_json_string(&line, "event").as_deref() == Some("memory")
-            && line.contains("\"inference\":{")
-        {
-            response = Some(line);
+        if cfg!(feature = "inference-metrics") {
+            let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+            let request = Request {
+                id: "metrics".into(),
+                method: Method::MemoryStats,
+                model: None,
+                prompt: None,
+                system: None,
+                target_id: None,
+            };
+            if client.send_request(&request).is_ok()
+                && let Ok(Some(line)) = client.read_line()
+                && extract_json_bool(&line, "ok") == Some(true)
+                && extract_json_string(&line, "event").as_deref() == Some("memory")
+                && line.contains("\"inference\":{")
+            {
+                response = Some(line);
+            }
         }
     }
     let available = usize::from(response.is_some());
     if format.eq_ignore_ascii_case("json") {
-        let inference = render_inference_metrics(response.as_deref(), true);
+        let inference = if cfg!(feature = "inference-metrics") {
+            render_inference_metrics(response.as_deref(), true)
+        } else {
+            String::new()
+        };
         println!(
             "{{\"oktin_daemon_up\":{},\"oktin_ram_total_mb\":{},\"oktin_ram_available_mb\":{},\"oktin_psi_memory_some\":{:.2},\"oktin_trim_level\":{},\"oktin_inference_available\":{}{}}}",
             daemon_up,
@@ -125,7 +131,9 @@ pub fn cmd_metrics(args: &[String]) {
     println!("oktin_trim_level {}", plan.trim_level.as_u8());
     println!("# TYPE oktin_inference_available gauge");
     println!("oktin_inference_available {available}");
-    print!("{}", render_inference_metrics(response.as_deref(), false));
+    if cfg!(feature = "inference-metrics") {
+        print!("{}", render_inference_metrics(response.as_deref(), false));
+    }
 }
 
 pub fn cmd_monitor(args: &[String]) {
