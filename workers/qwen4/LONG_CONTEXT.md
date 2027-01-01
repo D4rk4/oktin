@@ -1,8 +1,8 @@
-# Qwen4 MoE on Jetson AGX Thor at 128K
+# Qwen4 MoE at 128K
 
-The [AGX1 prefill measurements](#agx1-prefill-with-fewer-intermediate-tensors) include a single run with **326/400** and **22.7618 s** to first content on a cold 131072-token prompt. Earlier experiments below isolate precision and performance changes.
+The [HTTP prefill measurements](#sm110-prefill-with-fewer-intermediate-tensors) include a single run with **326/400** and **22.7618 s** to first content on a cold 131072-token prompt. Earlier experiments below isolate precision and performance changes.
 
-## Gate arithmetic and compact attention on AGX1
+## Gate arithmetic and compact attention on SM110
 
 The January 2027 experiments use a single client, the RadixArk NVFP4 35B-A3B checkpoint, context 262144, DFlash2 up to seven proposals, greedy decoding and thinking disabled. The benchmark checks the token IDs of 14 prompts, runs three short requests and measures the time to the first nonempty HTTP response fragment of a 131072-token prompt with zero cached tokens. Four generated programs have 100 checks each. The two thresholds apply to one configuration.
 
@@ -188,7 +188,7 @@ For each MoE layer, feed 252 recorded decode activations from each run to the sa
 
 A separate CUDA event profile of the GDN-only replay averaged 902.79 ms per full model block of 4096 tokens over blocks 5–31 (zero-based). The first block and the first large-index block at index 4 have substantial initialization costs. QSA took 278.07 ms including 177.99 ms for compact attention and 65.45 ms for selection. HC mixing and residual updates took 237.03 ms. GDN took 194.34 ms including 16.80 ms for the output. MoE took 162.49 ms including 136.10 ms for the routed experts. The profile includes instrumentation overhead. Use HTTP to measure TTFT.
 
-### AGX1 prefill with fewer intermediate tensors
+### SM110 prefill with fewer intermediate tensors
 
 Keep the common overrides from the block FP8 comparison above, including BF16 QKVZ and BF16 shared experts. Enable only the GDN output among the two side projections. Keep the native index reduction order. The middle row below uses the new index, sparse attention and HC step. The final row also enables the GDN, shared addition, PLE and last-layer changes.
 
@@ -197,7 +197,7 @@ export OKTIN_Q4_FP8_GDN_OUT=1 OKTIN_Q4_FP8_SHARED=0 OKTIN_Q4_FP8_QKVZ=0
 export OKTIN_Q4_PAIRED_INDEX=0 OKTIN_Q4_HC_STEP=1 OKTIN_Q4_PREFILL_IO=1
 ```
 
-| AGX1 HTTP profile | Cold TTFT (s) | Repeat (s) | Median code tok/s | Paint | Deps | Log | Limit | Total |
+| SM110 HTTP profile | Cold TTFT (s) | Repeat (s) | Median code tok/s | Paint | Deps | Log | Limit | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | vLLM, archived | 24.8681 | 0.3549 | 128.36 | 23 | 97 | 100 | 100 | 320 |
 | Previous GDN output FP8 run | 28.2098 | 0.0531 | — | 100 | 100 | 26 | 100 | 326 |
@@ -223,7 +223,7 @@ The index still stores up to 512 MiB of scores. On the measured final slice of l
 
 For focused checks on Thor with the checkpoint and native bridge available, run `python3 -m unittest test_hc_step test_fast_qsa test_prefill_io test_prefix` from this directory. The tests cover exact low-precision boundaries, ties, partial groups, convolution history and the first visible suffix after a cache-only append.
 
-### AGX1 short verification and pooled index
+### SM110 short verification and pooled index
 
 Use the HC step and prefill I/O profile above with the following additional opt-ins. All six switches default to off. The target retains BF16 QKVZ and shared experts, block FP8 GDN output, the same full vocabulary decision and the same cache and rewind rules.
 
@@ -241,7 +241,7 @@ At 131072 tokens, 254 large index calls formerly wrote 73.828125 GiB of FP32 sco
 
 To compare the same 28 widths across strategies, unset `OKTIN_Q4_POOLED_INDEX` and run `python3 bench_pooled_index.py` on Thor. The benchmark checks the full ordered group IDs, runs the strategies in both orders and weights them by the number of calls. Pass `--tensors` with a saved layer-3 pair to use checkpoint queries and successively truncated keys. The filtering and selection references are [LiteTopK](https://arxiv.org/abs/2607.11976) by Ziqi Yin, Jianyang Gao, Peiqi Yin, Jiangneng Li and Gao Cong and [RadiK](https://arxiv.org/abs/2501.14336) by Yifei Li, Bole Zhou, Jiejing Zhang, Xuechao Wei, Yinghan Li and Yingda Chen.
 
-| AGX1 HTTP profile | Cold TTFT (s) | Repeat (s) | Median code tok/s | Checks |
+| SM110 HTTP profile | Cold TTFT (s) | Repeat (s) | Median code tok/s | Checks |
 |---|---:|---:|---:|---:|
 | Archived vLLM | 24.8681 | 0.3549 | 128.36 | 320 |
 | Earlier HC and prefill I/O | 22.7618 | 0.0553 | 105.36 | 326 |
@@ -252,9 +252,9 @@ To compare the same 28 widths across strategies, unset `OKTIN_Q4_POOLED_INDEX` a
 
 The fixed-range experiment wrote 26.39453125 GiB of scores but increased cold TTFT by 316.1 ms against the earlier test. The next experiment refined only 1024 groups on shorter rows, changed the HC launch shape, trimmed the cache-only projection and fused bulk rotation. It wrote 35.2890625 GiB. The paired candidate retained the original HC kernel and used direct selection through 16384 groups. Several settings changed together. These times do not isolate the impact of a single kernel.
 
-For the last two rows the control and candidate ran sequentially on AGX1 in the same container image with a fresh worker and cold prefix cache for each. Both passed the same 14 input token digests. The 14 output strings and cache hit counts matched, including six exact document answers and 100/100/26/100 program checks. The four candidate code rates were 102.32, 118.12, 132.98, 117.67 tokens/s in paint, deps, log and limit order. The control and candidate each generated 2115 tokens across these four tasks and accepted 1677 draft tokens. The rejected counts were 529 and 551. These are individual series. They do not establish timing variance. The candidate remained below the archived vLLM code rate. vLLM generated different programs. The 4096-group version passed 137 worker tests on Thor and another 32 checks with the experimental settings active. The paired candidate passed 140 and 37 respectively. The two versions are alternatives. Neither satisfied the cold latency requirement against the existing Oktin profile.
+For the last two rows the control and candidate ran sequentially on SM110 in the same container image with a fresh worker and cold prefix cache for each. Both passed the same 14 input token digests. The 14 output strings and cache hit counts matched, including six exact document answers and 100/100/26/100 program checks. The four candidate code rates were 102.32, 118.12, 132.98, 117.67 tokens/s in paint, deps, log and limit order. The control and candidate each generated 2115 tokens across these four tasks and accepted 1677 draft tokens. The rejected counts were 529 and 551. These are individual series. They do not establish timing variance. The candidate remained below the archived vLLM code rate. vLLM generated different programs. The 4096-group version passed 137 worker tests on Thor and another 32 checks with the experimental settings active. The paired candidate passed 140 and 37 respectively. The two versions are alternatives. Neither satisfied the cold latency requirement against the existing Oktin profile.
 
-### AGX1 fused HC up projection and DFlash2 verification
+### SM110 fused HC up projection and DFlash2 verification
 
 For the measured build, start with the 4096-group threshold and the six settings in the short verification section. Add the four optional settings below. The target still uses BF16 for QKVZ and shared experts and block FP8 for the GDN output.
 
@@ -267,7 +267,7 @@ export OKTIN_Q4_DRAFT_RING=1 OKTIN_Q4_DRAFT_COMPACT=1
 - The verifier and single-token path share a smaller first interval after each doubling above 128K. At 131073 tokens both score 33792 groups. Tests compare ordered IDs and FP32 scores, including ties.
 - The draft reads its circular KV cache directly and searches 98304 base vocabulary rows plus 4096 recent rows. Its sliding-window kernel uses online normalization from [FlashAttention](https://arxiv.org/abs/2205.14135) by Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra and Christopher Ré. Only the target commits tokens.
 
-In one fresh AGX1 HTTP series, all 14 input digests, output strings and cache hit counts matched the earlier HC and prefill I/O run. Cold TTFT to first content was **22.3392 s** on 131072 input tokens with zero cached tokens. The repeat used all 131072 cached tokens and took 0.0555 s. Six document answers matched exactly.
+In one fresh SM110 HTTP series, all 14 input digests, output strings and cache hit counts matched the earlier HC and prefill I/O run. Cold TTFT to first content was **22.3392 s** on 131072 input tokens with zero cached tokens. The repeat used all 131072 cached tokens and took 0.0555 s. Six document answers matched exactly.
 
 | Program | Checks passed out of 100 | Tokens/s after first content |
 |---|---:|---:|
@@ -278,7 +278,7 @@ In one fresh AGX1 HTTP series, all 14 input digests, output strings and cache hi
 
 The total was **326/400**. The median of the four rates was **121.19 tokens/s**, 7.17 below the archived vLLM median. The verifier accepted 1675 proposals and rejected 543 across 2115 output tokens. The worker suite passed 142 tests on Thor, with a separate 50-test run under the measured flags. These timings describe one series and do not estimate run-to-run variance.
 
-### AGX1 column layout and on-device verification
+### SM110 column layout and on-device verification
 
 Start with the fused HC and DFlash2 profile above. Enable the two additional opt-ins for the draft and CUDA graph verifier.
 
@@ -293,9 +293,9 @@ export OKTIN_Q4_DRAFT_FUSED=1 OKTIN_Q4_GRAPH_COMMIT=1
 
 From the worker directory, run `python3 -m unittest test_verify_io test_prefill_io test_draft_fused test_draft_speed test_graph_commit test_speculative` on Thor. These tests cover masked suffixes, ties, group boundaries, partial rejections, graph reuse and the two key layouts.
 
-One AGX1 HTTP series used the same 14 input token digests and a fresh worker. The cold 131072-token request had zero cached tokens and 22.2611 s to the first nonempty fragment. The repeat reused the entire prompt and took 0.0582 s. All 14 response strings and prefix hit counts matched the previous run. All six retrieval answers matched.
+One SM110 HTTP series used the same 14 input token digests and a fresh worker. The cold 131072-token request had zero cached tokens and 22.2611 s to the first nonempty fragment. The repeat reused the entire prompt and took 0.0582 s. All 14 response strings and prefix hit counts matched the previous run. All six retrieval answers matched.
 
-| AGX1 HTTP series | Cold TTFT (s) | Paint (tok/s) | Deps (tok/s) | Log (tok/s) | Limit (tok/s) | Median (tok/s) | Checks |
+| SM110 HTTP series | Cold TTFT (s) | Paint (tok/s) | Deps (tok/s) | Log (tok/s) | Limit (tok/s) | Median (tok/s) | Checks |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 2a50cabc | 22.3392 | 107.50 | 122.33 | 138.59 | 120.05 | 121.19 | 326/400 |
 | Updated verifier | 22.2611 | 119.11 | 134.91 | 152.44 | 132.22 | 133.565 | 326/400 |
@@ -304,7 +304,7 @@ The rate for each program excludes its first content fragment. The four programs
 
 The four scores were 100, 100, 26 and 100. The first long request exposed a separate startup cost after first content. Seven more shapes of each of the group completion and column scoring kernels compiled while it was generating. It ran at 22.82 tokens/s on the first request and 97.28 tokens/s on its cached repeat. Neither of these two rates contributes to the code median. All 152 worker tests passed on Thor. A separate 60-test run used the measured settings.
 
-## Reducing memory traffic on AGX1
+## Reducing memory traffic on SM110
 
 This earlier comparison predates the precision and prefill changes above. Each of the four long-context programs gets 100 checks. Only the vLLM reference in the following table reached **320/400**.
 
@@ -372,7 +372,7 @@ The optional QSA kernel follows [FlashAttention](https://arxiv.org/abs/2205.1413
 
 [LiteTopK](https://arxiv.org/abs/2607.11976) by Ziqi Yin, Jianyang Gao, Peiqi Yin, Jiangneng Li and Gao Cong motivated filtering close to the indexer. [RadiK](https://arxiv.org/abs/2501.14336) by Yifei Li, Bole Zhou, Jiejing Zhang, Xuechao Wei, Yinghan Li and Yingda Chen motivated radix selection. Each CTA computes all four index heads for eight queries over up to 4096 groups. A warp selects each query's exact local top 512 after causal masking. It retains source order for the merge. Every discarded candidate already loses to 512 in its own segment. The final gather emits all scores above the cutoff by increasing group ID, followed by just enough equal scores in that same ID order. This matches the tested CUDA PyTorch `topk(sorted=False)` path. At 4096 × 32768 the shortlist scratch uses 128 MiB in place of the 512 MiB score matrix. Up to 4096 groups need no global shortlist.
 
-Below are synthetic CUDA event medians in milliseconds on AGX1, SM_110a, CUDA 13.2 and PyTorch 2.14.0. The attention fixture uses BF16 K/V for 131072 positions. The grouped variant chooses 512 groups of four consecutive positions per query and shares 384 groups across queries. The random variant samples each position independently. Both include mask and tail checks. The index control times scoring, causal masking and PyTorch selection. Its fused counterpart includes the shortlist merge. These measurements exclude checkpoint loading, other layers and HTTP.
+Below are synthetic CUDA event medians in milliseconds on SM110 with an SM_110a build, CUDA 13.2 and PyTorch 2.14.0. The attention fixture uses BF16 K/V for 131072 positions. The grouped variant chooses 512 groups of four consecutive positions per query and shares 384 groups across queries. The random variant samples each position independently. Both include mask and tail checks. The index control times scoring, causal masking and PyTorch selection. Its fused counterpart includes the shortlist merge. These measurements exclude checkpoint loading, other layers and HTTP.
 
 | Operation | Queries | Input | Original ms | Fused ms |
 | --- | ---: | --- | ---: | ---: |
@@ -391,11 +391,11 @@ Below are synthetic CUDA event medians in milliseconds on AGX1, SM_110a, CUDA 13
 
 BF16 outputs matched bitwise at 32, 33, 128 and 4096 queries. Every selected ID matched in order across the tested shapes, including all-zero scores, cutoff ties, incomplete groups and segment tails. The fused selector slowed down on some short batches, so worker dispatch starts at 2048 queries. See the [worker instructions](README.md#optional-sparse-prefill-fusion) for both switches and [the test](../../crates/oktin-cuda/tests/qwen4_qsa.py) to rerun the comparison. An end-to-end claim still requires the fixed HTTP workload, matched logits and the program checks.
 
-An offline worker replay on AGX1 with both switches enabled used the same 14 input digests and generated the 11 long answers with the [stable suffix](https://github.com/D4rk4/oktin/pull/1) at `2efd111`, the FP32 indexed head, 4096-token chunks and DFlash2. The worker called the fused selector 320 times and the fused attention kernel 410 times. All 11 answer texts, token counts, accepted counts and proposal counts matched the earlier staged run. The texts and token counts also matched the archived HTTP capture. Rescoring the saved results for those identical programs gave 21, 79, 94 and 100 checks, **294/400**. The four programs are still below the 320-check floor. This replay staged lexical rows from host memory and bypassed HTTP. Its one cold first-token observation was 66.24 s versus 65.14 s in the earlier staged diagnostic. These separate runs do not demonstrate a full-request speedup. The original HTTP times above remain the reference.
+An offline worker replay on SM110 with both switches enabled used the same 14 input digests and generated the 11 long answers with the [stable suffix](https://github.com/D4rk4/oktin/pull/1) at `2efd111`, the FP32 indexed head, 4096-token chunks and DFlash2. The worker called the fused selector 320 times and the fused attention kernel 410 times. All 11 answer texts, token counts, accepted counts and proposal counts matched the earlier staged run. The texts and token counts also matched the archived HTTP capture. Rescoring the saved results for those identical programs gave 21, 79, 94 and 100 checks, **294/400**. The four programs are still below the 320-check floor. This replay staged lexical rows from host memory and bypassed HTTP. Its one cold first-token observation was 66.24 s versus 65.14 s in the earlier staged diagnostic. These separate runs do not demonstrate a full-request speedup. The original HTTP times above remain the reference.
 
 In a second diagnostic, each of the ten real sparse-attention layers processed the same last 4096 input rows ending at position 131072 with both paths. Each layer ran once per path as warm-up, then two measured pairs with reversed order. Whole-layer BF16 outputs were bitwise identical for every pair. CUDA event means summed across those ten layers were 410.52 → 392.79 ms for sparse attention and 319.66 → 303.48 ms for indexing, including preparation and row expansion. The ten complete layers, including their non-attention work, took 1070.05 → 1036.20 ms. This comparison covers one block. The earlier blocks have fewer groups to score.
 
-### Differences in the measured runtimes on AGX1
+### Differences in the measured runtimes on SM110
 
 The reference container used a Thor build with Mjolnir patches, vLLM `0.34.0rc1.dev1133+g647a76866`. The startup log reported 40 FlashInfer CuteDSL W4A4 expert layers, 160 FP8 projections including shared experts and GDN projections, and 81 FP8 down plus 81 MXFP8 up projections in the hyper-connections. The ten main QSA caches used FP8 E4M3. GDN used Triton/FLA for prefill. The runtime enabled adaptive verification and a screened target vocabulary head. The head first uses FP8 bounds to discard rows that cannot reach top-k, then evaluates the remaining rows with the BF16 weights. Eligibility depends on sampling options. Oktin screens the draft and computes the full target vocabulary. Its short indexed verifier still gathers selected BF16 K/V rows and uses per-token matrix products. Both engines can use graphs and speculative verification.
 
@@ -405,7 +405,7 @@ Matching the 400 test cases by ID gives 293 joint passes, 79 joint failures, 27 
 
 ### First divergence with a fixed prefix
 
-An offline diagnostic replayed the dependency prompt (131167 tokens) one layer at a time on AGX1. The first 126976 tokens were common. For the next 4096 rows, path A used one block and path B used 3968 + 128. Both then processed the same 95 remaining prompt tokens, followed by the same first 63 output tokens one at a time. Both used the indexed FP32 target head. No drafter was involved. The two paths used the reference attention and index kernels on the differing suffix. Earlier common blocks ran with fusion enabled.
+An offline diagnostic replayed the dependency prompt (131167 tokens) one layer at a time on SM110. The first 126976 tokens were common. For the next 4096 rows, path A used one block and path B used 3968 + 128. Both then processed the same 95 remaining prompt tokens, followed by the same first 63 output tokens one at a time. Both used the indexed FP32 target head. No drafter was involved. The two paths used the reference attention and index kernels on the differing suffix. Earlier common blocks ran with fusion enabled.
 
 At layer 0 the normalized inputs for the final 128 rows matched exactly. The first measured difference was the hyper-connection down projection (8192 to 260). The BF16 result after division by four differed in 10880 of 33280 elements, with maximum absolute difference 0.5. Replaying the up projection with identical inputs gave identical results. The mixed input to GDN differed in 42444 of 262144 elements. The eight-expert **sets** differed for 21 of the 128 rows at layer 0. By the first sparse attention layer (index 3), the 512-group sets differed on every one of those rows. The input to the selector had already changed.
 
@@ -452,7 +452,7 @@ None of the nine configurations reached 320/400. The earlier 294/400 run with th
 
 #### Kernel checks
 
-On AGX1 the worker discovery suite passed 72 tests, including the shared DFlash2 table and window rollover. The CUDA bridge passed three Rust tests. The standalone layer, selected-group, recurrence and expert checks also passed. Timings below are individual observations on a shared Thor.
+On SM110 the worker discovery suite passed 72 tests, including the shared DFlash2 table and window rollover. The CUDA bridge passed three Rust tests. The standalone layer, selected-group, recurrence and expert checks also passed. Timings below are individual observations on a shared Thor.
 
 - **Hyper-Connection.** Both strict GEMM and fixed HC produced identical first-mixer values across 4096 versus 3968 + 128 rows on the dependency prompt. Fixed HC also matched suffixes of length 9, 95, 128, 129, 512 and 3968 in synthetic down and up projections. It makes both products use the same matrix geometry and casts their FP32 outputs back to BF16. It leaves the single-token and short-block kernels intact. This check covers the mixer only. Model quality still depends on arithmetic elsewhere.
 - **Screened target.** At widths 1–8, CUDA graph replay kept the dense argmax and exact retained scores for both BF16 and FP32 output, including ties and changed inputs. For eight random inputs and the real head, the FP32 graph kept 3.58% of tiles and took 2.53 ms versus 4.09 ms for the full projection. The retention fraction depends on the inputs.
@@ -491,7 +491,7 @@ We repeated the host-staged 294/400 run with target screening enabled, the origi
 
 On the synthetic eight-row verification fixture, applying the fused PV kernel to the reference probabilities changed 23 BF16 output elements. Using the fused softmax on the reference scores followed by the reference PV changed two. The complete fused path changed 25. Batching QK in PyTorch also changed some scores. `OKTIN_Q4_BATCHED_PV=1` therefore preserves the original K gather and QK product and gathers V directly into the batched layout. On the tested Thor build this matched the original outputs at widths 1–8. The eight-row graph took 0.67 ms versus 0.85 ms for the original path and 0.11 ms for the fully fused kernel. Check numerical agreement again after changing the hardware or PyTorch version.
 
-We then ran three fresh HTTP sequences on AGX1 with W4A32, both prefill fusions, the screened indexed FP32 head and batched PV. Each used a fresh prefix cache and new verification graphs. We checked all 14 token-ID digests and ran every generated program in the same sandbox. As above, suffix means [D4rk4/oktin#1](https://github.com/D4rk4/oktin/pull/1) at `2efd111` in the harness. The run without that suffix used the schedule in this PR.
+We then ran three fresh HTTP sequences on SM110 with W4A32, both prefill fusions, the screened indexed FP32 head and batched PV. Each used a fresh prefix cache and new verification graphs. We checked all 14 token-ID digests and ran every generated program in the same sandbox. As above, suffix means [D4rk4/oktin#1](https://github.com/D4rk4/oktin/pull/1) at `2efd111` in the harness. The run without that suffix used the schedule in this PR.
 
 | Extra options | Cold TTFT (s) | Repeat (ms) | Code tok/s | Retrieval / 7 | Paint | Deps | Log | Limit | Checks / 400 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -516,13 +516,13 @@ OKTIN_PREFILL_CHUNK=4096 OKTIN_Q4_FUSED_TOPK=1 OKTIN_Q4_FUSED_QSA=1 \
   VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=512 python3 bench_parity.py
 ```
 
-On AGX1 the joined 257-output router and separate 256-output router selected different expert sets on 656 rows. Scoring the same logits with PyTorch and vLLM changed zero sets, including 2170 ties across the cutoff. The joined and separate projections differed from a double-precision product rounded through FP32 to BF16 on 655 and 3 rows respectively. A split-router replay scored 177/400. Leave it disabled.
+On SM110 the joined 257-output router and separate 256-output router selected different expert sets on 656 rows. Scoring the same logits with PyTorch and vLLM changed zero sets, including 2170 ties across the cutoff. The joined and separate projections differed from a double-precision product rounded through FP32 to BF16 on 655 and 3 rows respectively. A split-router replay scored 177/400. Leave it disabled.
 
 On layer 3, identical prepared index tensors yielded identical sets. Starting from the same projections, the original preparation displaced 5266 groups across 3417 rows. The order of rounding at rotation matters. For the real component round the sine product first. For the imaginary component round the sine product on queries and the cosine product on compressed keys. The probe reports the two components separately, in the order neither product, left only, right only, both. These boundaries were observed on this compiler and device. Check them again when changing either.
 
 The Thor option reproduced all 4096 sets after passing through the worker's streaming index. One index query component outside the rotated prefix still differed. Against a double-precision rotation and score on every 16th row, the reference displaced 354 groups, the default 394 and fully widened rotation 306. This check starts at the BF16-normalized input and covers only rotation and scoring. It does not measure generated answer quality.
 
-The control from the earlier W4A4, screened-head, short-QSA and stable-suffix experiment scored 230 (22/100/8/100) in 45.8799 s to first token. Adding only `OKTIN_Q4_THOR_ROPE=1` to that configuration scored 248 (38/100/10/100) in 48.9511 s on AGX1. We checked all 14 HTTP prompt digests. The first 131072-token request reused zero tokens. The repeat reused the entire prompt and took 71.6 ms to first token. The code generation median was 94.61 tokens/s. These are single runs. Neither configuration meets the joint quality and latency requirements.
+The control from the earlier W4A4, screened-head, short-QSA and stable-suffix experiment scored 230 (22/100/8/100) in 45.8799 s to first token. Adding only `OKTIN_Q4_THOR_ROPE=1` to that configuration scored 248 (38/100/10/100) in 48.9511 s on SM110. We checked all 14 HTTP prompt digests. The first 131072-token request reused zero tokens. The repeat reused the entire prompt and took 71.6 ms to first token. The code generation median was 94.61 tokens/s. These are single runs. Neither configuration meets the joint quality and latency requirements.
 
 On the identical final block in the differential test, scoring and selecting took 26.25 ms in Oktin and 5.84 ms in vLLM. Sparse BF16 attention with the same indices took 34.43 ms versus 15.56 ms. The latter includes the output gate. An FP8 KV microbenchmark with unit scales took 13.69 ms in vLLM. These timings exclude projections, key preparation and all HTTP overhead.
 
@@ -585,7 +585,7 @@ Token arrays, truncation and speculative acceptance can be checked independently
 
 On one bank of 256 real experts, random routes and a 4096-token batch, median routed MLP time fell from 182.55 to 19.09 ms. The output norm relative error was 2.50e-6 and 0.2361% of the final BF16 elements changed. The 128-token control used the original route kernel. Repeated launches with the same inputs matched. At 4096 tokens the new GDN recurrence took 7.18 ms versus 17.04 ms with exact output and state. These microbenchmarks exclude projection and host time.
 
-The new index kernel writes one FP32 score per compressed key instead of four. At 4096 queries and 32768 keys this reduces the intermediate from 2 GiB to 512 MiB. It took about 3.8 ms in isolation on AGX1. We kept the four trained heads, all candidates, the causal mask and the 512 winning groups. On a near tie, a different FP32 reduction can still swap keys at the cutoff. The long-prefill tests include partial tiles, a known top-512 set, a single valid key in the last column and non-aligned verification after rejection.
+The new index kernel writes one FP32 score per compressed key instead of four. At 4096 queries and 32768 keys this reduces the intermediate from 2 GiB to 512 MiB. It took about 3.8 ms in isolation on SM110. We kept the four trained heads, all candidates, the causal mask and the 512 winning groups. On a near tie, a different FP32 reduction can still swap keys at the cutoff. The long-prefill tests include partial tiles, a known top-512 set, a single valid key in the last column and non-aligned verification after rejection.
 
 ### Precision controls on identical prompts
 
@@ -605,14 +605,14 @@ The final four-tap convolution kernel below the input projection uses separate r
 
 The source comparison used [npushkarev's TensorFold changes for MiaAI-Lab, PR #257](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/257) and the [v1.6.1 changelog](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/blob/1035d44/CHANGELOG.md). The PR labels the patches 0119 and 0120. In revision `1035d44` these are [0129, E4M3 MoE](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/blob/1035d44/zig/patches-upstream/0129-dsv41-0129-x3gm-fp8-qmma.patch) and [0130, BF16 down outputs, router and workspace](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/blob/1035d44/zig/patches-upstream/0130-dsv41-0130-pf-bf16y-router-tc-ws-keep.patch). The original workload is DeepSeek-V4.1-Flash with EXL3 and two GB10 devices. That system's throughput cannot be compared directly to a single SM_110 with NVFP4 Qwen4.
 
-We tested the following changes in isolation on AGX1. We did not enable any of the precision-reducing variants in the worker.
+We tested the following changes in isolation on SM110. We did not enable any of the precision-reducing variants in the worker.
 
 - BF16 down outputs halve the temporary from 256 to 128 MiB at 4096 tokens. With the same bank of real experts, random activations and routes, nine timed iterations per kernel gave 19.16 ms for FP32 and 18.63 ms for BF16. The relative L2 output difference was 0.00159. After the final BF16 cast, 37.02% of the values differed. Storing FP32 pairs instead was bitwise exact but took 19.18 ms versus 19.16 ms.
 - The worker already batches the router as a matrix multiply. On 4096 random rows with 257 outputs including the shared gate, switching the output from BF16 to FP32 changed the top-eight set for 227 rows. This tests rounding sensitivity, not which routing precision is best.
 - In a synthetic check of 1600 allocations at fixed size, the PyTorch allocator returned the same device address every time. Creating a 320 MiB scratch tensor at 4096 tokens took a median 1.54 microseconds of host time versus 0.90 for a persistent view. The potential savings over 40 layers and 32 blocks are under one millisecond at those medians. Reserved memory and first-use costs can differ on other workloads.
 - Four real layer-zero experts with random BF16 inputs were tested in a software E4M3 proxy. We normalized each activation and dequantized weight row by its maximum absolute value over 448, rounded to E4M3 and then computed FP32 projections. Relative L2 output differences were 6.09–6.41%. This is neither an implementation nor a throughput measurement of the EXL3 kernel. NVFP4 uses a different per-16 scale layout. Its decoded products cannot in general be represented exactly in E4M3.
 
-## Original matched DFlash2 comparison on AGX1
+## Original matched DFlash2 comparison on SM110
 
 One client sent the same 14 HTTP requests in the same order to each server on the same Jetson AGX Thor (SM_110). Only one inference server ran at a time. We verified all 14 token arrays against the same SHA-256 digests before timing. Three short requests preceded a cold 131,072-token prompt, an immediate repeat, four questions, four programming tasks with the document attached and a final repeat. The long requests span 131,072–131,180 input tokens. This is one sequence of runs, with no estimate of run-to-run variance.
 

@@ -19,16 +19,19 @@ The loader accepts the `qwen4_moe_text`, `qwen4_moe`, `qwen4_exp_text` and `qwen
 | Output gate | Sigmoid or SiLU |
 | Indexed attention | One index KV head, aligned compressed blocks, partial NeoX RoPE |
 
-Tested end to end on Jetson AGX Thor with RadixArk/Qwen4-35B-A3B-NVFP4. Other compatible shapes have kernel coverage only. Unsupported quantization layouts and missing tensors fail at startup. SM_110 uses the same tiled BF16 Tensor Core projection for 1–8 rows at input widths 2048 and 4096 when the output is at least 2048 and divisible by 16. Single-row projections outside these tile sizes can use BF16 GEMV. The 8192-wide hyper-connection down projection uses one fixed reduction order for 1–8 tokens and 256 or 260 outputs. Other shapes fall back to PyTorch. The routed kernel reads packed weights and accumulates in FP32. It implements weight-only inference, with different rounding from W4A4 engines.
+Unsupported quantization layouts and missing tensors fail at startup. SM_110 uses the same tiled BF16 Tensor Core projection for 1–8 rows at input widths 2048 and 4096 when the output is at least 2048 and divisible by 16. Single-row projections outside these tile sizes can use BF16 GEMV. The 8192-wide hyper-connection down projection uses one fixed reduction order for 1–8 tokens and 256 or 260 outputs. Other shapes fall back to PyTorch. The routed kernel reads packed weights and accumulates in FP32. It implements weight-only inference, with different rounding from W4A4 engines.
 
 ## Run
 
-Build from the repository root. Supply a CUDA development image for the host architecture with nvcc, a C++17 compiler, Python, CUDA PyTorch with GQA support, safetensors, tiktoken and its local file loading dependencies. The hardware checks used CUDA 13.2 and PyTorch 2.14.
+Build from the repository root. Supply a CUDA development image for the host architecture with nvcc, a C++17 compiler, Python, CUDA PyTorch with GQA support, safetensors, tiktoken and its local file loading dependencies. Set `OKTIN_CUDA_ARCH` to an nvcc target for the GPU that will run the worker. When building on the target machine with a CUDA-enabled PyTorch installation, the command below reads its compute capability. For a cross-build, export the destination target first. The default W4A32 expert kernel reads packed weights directly. Check the additional requirements before enabling optional backends.
 
 ```sh
+if [ -z "${OKTIN_CUDA_ARCH:-}" ]; then
+  OKTIN_CUDA_ARCH=$(python3 -c 'import torch; print("sm_%d%d" % torch.cuda.get_device_capability())') || exit 1
+fi
 docker build -f workers/qwen4/Containerfile \
   --build-arg CUDA_TORCH_IMAGE="$CUDA_TORCH_IMAGE" \
-  --build-arg OKTIN_CUDA_ARCH=sm_110 -t oktin-q4 .
+  --build-arg OKTIN_CUDA_ARCH="$OKTIN_CUDA_ARCH" -t oktin-q4 .
 docker run --rm --name oktin-q4 --runtime=nvidia \
   -e NVIDIA_VISIBLE_DEVICES=all \
   -v "$CHECKPOINT:/model:ro" -e OKTIN_MODEL_DIR=/model \
@@ -89,7 +92,7 @@ Each control defaults to off. The table lists dependencies. Use the SM_110a brid
 | `OKTIN_Q4_CUTE_GDN=1` | GDN bulk | Use the same preparation followed by the CuTe DSL chunk operator. Takes precedence over FLA. Both modes require the same installed build and reject `OKTIN_Q4_CHUNK_GDN=1`. |
 | `OKTIN_Q4_FP8_HC=1` | Hyper-connection mixers | Opt into 128 × 128 block FP8 down and MXFP8 up on the Qwen4Exp Thor build. Requires its mjolnir, FlashInfer and vLLM operators, FP32 gates, padded HC and no fixed panels. Leaves GDN QKVZ precision unchanged. |
 | `OKTIN_Q4_HC_STEP=1` | Thor prefill, 512–4096 rows aligned to 16 | Combine the residual update, stream RMS and block FP8 packing. Requires FP8 HC. Verification and rewind keep their existing paths. |
-| `OKTIN_Q4_PREFILL_IO=1` | Thor prefill, 512–4096 rows | Fuse shared-expert addition and dilated PLE convolution with adjacent operations. Requires FP32 gates. Fuse GDN packing only for an actual block-FP8 output projection. With HC step, skip unused last-layer outputs outside snapshots and draft history. See the [AGX1 measurements](LONG_CONTEXT.md#agx1-prefill-with-fewer-intermediate-tensors). |
+| `OKTIN_Q4_PREFILL_IO=1` | Thor prefill, 512–4096 rows | Fuse shared-expert addition and dilated PLE convolution with adjacent operations. Requires FP32 gates. Fuse GDN packing only for an actual block-FP8 output projection. With HC step, skip unused last-layer outputs outside snapshots and draft history. See the [prefill measurements](LONG_CONTEXT.md#sm110-prefill-with-fewer-intermediate-tensors). |
 | `OKTIN_Q4_FP8_QKVZ=1` | GDN bulk | Requires split GDN. Use E4M3 per row and per output channel for 128–4096 QKVZ rows aligned to 16. Keep A, B and small inputs in BF16. Requires extra weight memory. |
 | `OKTIN_Q4_BLOCK_QKVZ=1` | Target GDN | Pack QKVZ in 128 × 128 E4M3 blocks and quantize each activation in groups of 128 at every width, including one token. Keep A and B in BF16. Requires the Thor vLLM operators. Incompatible with `FP8_QKVZ`. |
 | `OKTIN_Q4_SIDE_FP8=1` | Target ModelOpt mixed NVFP4 checkpoints | Reproduce the optional Qwen4Exp online policy on Thor. Pack GDN QKVZ and output, QSA QKV with indexer and output, and shared-expert gate/up and down. Excludes A/B, router, shared gate, draft and HC. Plain NVFP4 retains its BF16 projections. Leave explicit QKVZ, GDN output, shared and legacy output overrides off. |
@@ -147,9 +150,9 @@ One worker keeps at most three checkpoints for one token sequence. An exact repe
 
 Inspect `usage.prompt_tokens_details.cached_tokens` in JSON or the final SSE usage chunk (`stream_options.include_usage=true`). The worker also reports hits to Edge. For speculative requests the completion details count accepted and rejected candidates presented to the target.
 
-## Jetson AGX Thor measurements
+## Single-client HTTP benchmarks
 
-These are single-client HTTP measurements on one SM_110 GPU with RadixArk/Qwen4-35B-A3B-NVFP4, greedy decoding and thinking disabled. Three 51-token prompts each requested 384 tokens of Python code. Decode rate is 383 divided by elapsed seconds from first content to the final stream event. TTFT and decode are separate medians. These short requests do not measure throughput under load or long-context performance.
+The HTTP runs used CUDA 13.2 and PyTorch 2.14 on one Jetson AGX Thor GPU (SM110) with RadixArk/Qwen4-35B-A3B-NVFP4, greedy decoding and thinking disabled. Three 51-token prompts each requested 384 tokens of Python code. Decode rate is 383 divided by elapsed seconds from first content to the final stream event. TTFT and decode are separate medians. These short requests do not measure throughput under load or long-context performance.
 
 | Engine | Tokens/s | TTFT (ms) | Code checks |
 | --- | ---: | ---: | ---: |
