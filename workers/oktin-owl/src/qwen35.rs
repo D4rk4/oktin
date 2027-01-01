@@ -9,6 +9,17 @@ pub const LAYERS: usize = 32;
 pub const CONTEXT: usize = 8192;
 pub const CHUNK: usize = 512;
 
+/// Absorb only a short fragment completing the current chunk. Leave at
+/// least one live text token so prefill can produce the first answer.
+pub fn prefix_extension(end: usize, tail: usize, point: bool) -> usize {
+    let gap = end.next_multiple_of(CHUNK) - end;
+    if point && gap <= 8 && gap < tail {
+        gap
+    } else {
+        0
+    }
+}
+
 /// Only non-initial text chunks can replay. Vision embeddings and GDN
 /// resets stay eager. The current position and grid live in device memory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -159,6 +170,16 @@ pub fn check(grammar: Option<&str>, text: String) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extend_only_short_shared_point_fragments() {
+        assert_eq!(prefix_extension(1534, 55, true), 2);
+        assert_eq!(prefix_extension(2044, 56, true), 4);
+        assert_eq!(prefix_extension(2040, 9, true), 8);
+        assert_eq!(prefix_extension(1512, 55, true), 0);
+        assert_eq!(prefix_extension(2044, 4, true), 0);
+        assert_eq!(prefix_extension(1534, 55, false), 0);
+        assert_eq!(prefix_extension(2048, 55, true), 0);
+    }
     #[test]
     fn graph_keys_separate_reset_output_and_attention_capacity() {
         let key = GraphKey::for_chunk;

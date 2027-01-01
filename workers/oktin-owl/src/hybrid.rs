@@ -1,5 +1,5 @@
-//! Single-sequence Qwen3.5-9B decoder. A prefix ends after the last image
-//! embedding. Only the live sequence consumes the question and generated tokens.
+//! Single-sequence Qwen3.5-9B decoder. A snapshot can include a short,
+//! exactly matched text fragment after the last image embedding.
 mod cache;
 mod graph;
 use super::Tower;
@@ -699,18 +699,10 @@ impl Worker {
             self.cache.clear();
         }
         self.decoder.span = Span::default();
+        let mut extension = 0;
         if let Some(raw) = raw {
             let image = STANDARD.decode(raw)?;
-            let time = Instant::now();
-            let cached = self.cache.lookup(&image, &ids);
-            let (h, w) = if let Some((_, grid)) = cached {
-                grid
-            } else {
-                let (h, w, hit) = self.tower.encode(&image, true)?;
-                replay = Some(hit);
-                vision_ms = time.elapsed().as_secs_f64() * 1000.;
-                (h, w)
-            };
+            let (_, (h, w)) = Tower::layout(&image, true)?;
             let first = ids.len();
             if first + h * w + tail.len() + limit > CONTEXT {
                 return Err("context limit exceeded".into());
@@ -719,26 +711,32 @@ impl Worker {
             self.decoder.span.height = h as i32;
             self.decoder.span.width = w as i32;
             ids.extend(std::iter::repeat_n(qwen35::IMAGE, h * w));
-            if let Some((slot, _)) = cached {
+            extension = qwen35::prefix_extension(ids.len(), tail.len(), point);
+            ids.extend_from_slice(&tail.get_ids()[..extension]);
+            // Include the complete token sequence and the actual image boundary
+            // in the key. Image pad IDs alone cannot delimit untrusted input.
+            if let Some((slot, _)) = self.cache.lookup(&image, &ids, first) {
                 self.cache.restore(slot, &mut self.decoder, ids.len())?;
                 cache_n = ids.len();
             } else {
+                let time = Instant::now();
+                let (_, _, hit) = self.tower.encode(&image, true)?;
+                replay = Some(hit);
+                vision_ms = time.elapsed().as_secs_f64() * 1000.;
                 if self.tower.planes.bytes() < h * w * H * size_of::<f32>() {
                     return Err("invalid image plane".into());
                 }
                 self.decoder.consume(&ids, self.tower.planes.as_f32_ptr())?;
                 if enabled {
-                    self.cache
-                        .save(image, &ids[..first], (h, w), &self.decoder)?;
+                    self.cache.save(image, &ids, (h, w), &self.decoder)?;
                 }
             }
         } else if ids.len() + tail.len() + limit > CONTEXT {
             return Err("context limit exceeded".into());
         }
-        // Use the same chunk boundary on a miss, a hit and an uncached request.
-        // The text suffix, including vision_end, is always processed afresh.
-        let count = ids.len() + tail.len();
-        self.decoder.consume(tail.get_ids(), ptr::null_mut())?;
+        let suffix = &tail.get_ids()[extension..];
+        let count = ids.len() + suffix.len();
+        self.decoder.consume(suffix, ptr::null_mut())?;
         let mut next = self.decoder.next()?;
         let prefill_ms = start.elapsed().as_secs_f64() * 1000. - vision_ms;
         let decode = Instant::now();

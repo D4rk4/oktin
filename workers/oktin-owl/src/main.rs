@@ -106,7 +106,7 @@ impl Tower {
             planes,
         })
     }
-    fn encode(&mut self, bytes: &[u8], hybrid: bool) -> Result<(usize, usize, bool)> {
+    fn layout(bytes: &[u8], hybrid: bool) -> Result<((u32, u32), (usize, usize))> {
         let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         let (width, height) = reader.into_dimensions()?;
         let (h, w) = if hybrid {
@@ -117,6 +117,10 @@ impl Tower {
         if h * w > MAX_IMAGE_TOKENS {
             return Err("image grid exceeds workspace".into());
         }
+        Ok(((width, height), (h, w)))
+    }
+    fn encode(&mut self, bytes: &[u8], hybrid: bool) -> Result<(usize, usize, bool)> {
+        let ((width, height), (h, w)) = Self::layout(bytes, hybrid)?;
         let rgb = image::load_from_memory(bytes)?.into_rgb8();
         if rgb.dimensions() != (width, height) {
             return Err("unexpected decoded dimensions".into());

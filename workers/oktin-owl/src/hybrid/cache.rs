@@ -73,8 +73,12 @@ impl PrefixCache {
         &mut self,
         image: &[u8],
         prefix: &[u32],
+        first: usize,
     ) -> Option<(usize, (usize, usize))> {
-        self.keys.lookup(image, prefix)
+        let mut key = Vec::with_capacity(prefix.len() + 1);
+        key.push(first as u32);
+        key.extend_from_slice(prefix);
+        self.keys.lookup(image, &key)
     }
 
     pub(super) fn restore(&self, slot: usize, decoder: &mut Hybrid, tokens: usize) -> Result<()> {
@@ -97,10 +101,13 @@ impl PrefixCache {
         if tokens > MAX_PREFIX {
             return Ok(());
         }
-        if tokens != prefix.len() + grid.0 * grid.1 {
-            return Err("hybrid snapshot must end at the image boundary".into());
+        if tokens != prefix.len() || tokens < decoder.span.first as usize + grid.0 * grid.1 {
+            return Err("invalid hybrid snapshot boundary".into());
         }
-        let slot = self.keys.insert(image, prefix, grid);
+        let mut key = Vec::with_capacity(tokens + 1);
+        key.push(decoder.span.first as u32);
+        key.extend_from_slice(prefix);
+        let slot = self.keys.insert(image, &key, grid);
         let entry = &mut self.snapshots[slot];
         let bytes = decoder.regions(tokens).map(|(_, size)| size).sum::<usize>();
         if entry.as_ref().is_none_or(|buf| buf.bytes() < bytes) {
