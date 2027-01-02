@@ -323,7 +323,7 @@ impl Drop for Model {
 }
 impl Model {
     pub fn load(source: &dyn Tensors, context: usize, slots: usize) -> Result<Self> {
-        if !(2..=131072).contains(&context) || !(1..=4).contains(&slots) {
+        if !(2..=133120).contains(&context) || !(1..=4).contains(&slots) {
             return Err("unsupported Qwen4 context or slot count".into());
         }
         let context = context.next_multiple_of(4);

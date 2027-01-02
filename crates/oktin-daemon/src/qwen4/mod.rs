@@ -191,7 +191,13 @@ fn execute(
             a.pos += n;
             let at_prompt = a.next.is_none();
             let ready = a.pos >= a.job.prompt.len();
-            if at_prompt && need && a.job.tenant.is_some() {
+            // Retain a shared chunk boundary across edits to the final prompt.
+            // A new tail can cross the next chunk without sharing it.
+            if at_prompt
+                && need
+                && a.job.tenant.is_some()
+                && (ready || slot.cache.checkpoints[1].is_none())
+            {
                 let bank = usize::from(!ready);
                 model.checkpoint(i, bank)?;
                 slot.cache.checkpoints[bank] =
@@ -229,9 +235,9 @@ pub(super) fn serve(
     let count = cfg.scheduler.max_num_seqs;
     let ctx = cfg.max_model_len;
     let queue = cfg.scheduler.max_queue_depth;
-    if count > MAX_SLOTS || ctx > 131072 || cfg.capacity() < count * ctx || queue > 256 {
+    if count > MAX_SLOTS || ctx > 133120 || cfg.capacity() < count * ctx || queue > 256 {
         return Err(
-            "Qwen4 requires 1–4 complete KV slots, <=131072 tokens per slot and queue depth <=256"
+            "Qwen4 requires 1–4 complete KV slots, <=133120 tokens per slot and queue depth <=256"
                 .into(),
         );
     }

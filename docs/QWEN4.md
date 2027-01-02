@@ -43,7 +43,9 @@ spill and speculative decoding are outside this path.
 
 ## Memory and scheduling
 
-Each slot holds 131072 tokens including the template and generated tokens.
+The default slot holds 131072 tokens including the template and generated tokens.
+Use `--max-model-len 133120` for the single-client long-context benchmark
+with a 131072-token input and up to 2048 tokens of output headroom.
 Four slots require about 11.6 GiB for BF16 attention KV and index data alone,
 in addition to weights, recurrent state, work buffers and CUDA allocations.
 Allow roughly 56 GiB of device memory for this configuration, plus host and
@@ -110,3 +112,25 @@ OKTIN_QWEN4_MODEL="$MODEL" OKTIN_CUDA_ARCH=blackwell cargo test --release \
 
 The standalone conversion check also covers every packed quartet of FP4
 values and 65 signed activation inputs including ties and saturation.
+
+## Sequential 128K quality matrix
+
+Start a fresh daemon with one slot, `--max-model-len 133120`, a 4096-token
+batch budget and prefix reuse enabled on a trusted loopback service.
+Use a fresh output directory for each run.
+
+```sh
+bash scripts/qwen4-matrix.sh run-matrix 18888
+```
+
+This replays 14 synthetic requests in order, with greedy decoding and
+reasoning disabled. It verifies the aggregate SHA-256 of the token arrays
+before generation. The four programming requests share the long inventory
+and allow 1536 output tokens each. The six retrieval checks exclude the
+question about shelf 5189, which lies beyond the input cut.
+
+The script only collects responses. To compare with the historical quality
+matrix, evaluate the four programs from `answers.jsonl` in isolated,
+network-free sandboxes using the original 100 cases per task (seed 74113).
+Do not execute the generated code on the host. A short-prompt or
+reasoning-enabled run is a different benchmark.

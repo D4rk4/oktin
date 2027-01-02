@@ -52,11 +52,11 @@ struct Work {
     float probs[M * 8], input[M * H], routed[M * H];
     union {
         float experts[M * 8 * (512 + 2048)];
-        uint2 candidates[M * 8 * 512];
+        uint2 candidates[M * 9 * 512];
     } scratch;
     int64_t complete[M], chosen[M * 512], rows[M * 2051];
     uint8_t valid[M * 2051];
-    unsigned spill[128 * 8 * 4112];
+    unsigned spill[128 * 9 * 4112];
     float logits[4 * V];
 };
 #define TRY(call)                                                                                  \
@@ -89,6 +89,11 @@ int mm(cublasHandle_t h, const B *x, const B *w, B *y, int n, int k, int r) {
         if (rc != cudaErrorNotSupported)
             return rc;
     }
+    // cuBLAS may change its split-K reduction when a slot finishes. Keep
+    // the same shape for all decode widths. Every operand is a Work panel
+    // with room for M rows. Outputs are produced in ascending order, so
+    // each subsequent projection replaces any temporary padding it needs.
+    n = max(n, 4);
     const float a = 1, b = 0;
     auto status =
         cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, r, n, k, &a, w, CUDA_R_16BF, k, x, CUDA_R_16BF, k,
