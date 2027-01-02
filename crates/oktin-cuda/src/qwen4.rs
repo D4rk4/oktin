@@ -1,4 +1,4 @@
-//! Native forward execution for the ModelOpt Qwen4 35B-A3B checkpoint.
+//! Native forward execution for the ModelOpt Qwen4 35B-A3B and Flash Next checkpoints.
 //! The caller owns a single thread and serializes all access to a dedicated
 //! CUDA stream. Small per-request state snapshots share append-only KV rows.
 use crate::{
@@ -13,8 +13,43 @@ pub const MAX_ROWS: usize = 4096;
 pub const MAX_SLOTS: usize = 4;
 const H: usize = 2048;
 const S: usize = 8192;
+const EOS: u32 = 248044;
+const FLASH_SHARD_ROWS: usize = 2_500_012;
+const FLASH_HEAD_WIDTH: usize = 160;
 type Ptr = *mut c_void;
 type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Variant {
+    Moe,
+    Flash,
+}
+impl Variant {
+    fn hidden(self) -> usize {
+        if self == Self::Flash { 2560 } else { H }
+    }
+    fn streams(self) -> usize {
+        self.hidden() * 4
+    }
+    fn rank(self) -> usize {
+        if self == Self::Flash { 320 } else { 256 }
+    }
+    fn layers(self) -> usize {
+        if self == Self::Flash { 48 } else { 40 }
+    }
+    fn experts(self) -> usize {
+        if self == Self::Flash { 512 } else { 256 }
+    }
+    fn intermediate(self) -> usize {
+        if self == Self::Flash { 640 } else { 512 }
+    }
+    fn values(self) -> usize {
+        if self == Self::Flash { 48 } else { 32 }
+    }
+    fn attn_width(self) -> usize {
+        if self == Self::Flash { 6144 } else { 4096 }
+    }
+}
 
 #[repr(C)]
 struct Batch {
@@ -40,14 +75,44 @@ unsafe extern "C" {
     fn oq_mix(work: Ptr, handle: Ptr, w: *const Ptr, n: i32, width: i32) -> i32;
     fn oq_lexical(work: Ptr, handle: Ptr, w: *const Ptr, b: *const Batch) -> i32;
     fn oq_delta(work: Ptr, handle: Ptr, w: *const Ptr, b: *const Batch, layer: i32) -> i32;
-    fn oq_attention(work: Ptr, handle: Ptr, w: *const Ptr, b: *const Batch, layer: i32) -> i32;
+    fn oq_attention(
+        work: Ptr,
+        handle: Ptr,
+        w: *const Ptr,
+        b: *const Batch,
+        layer: i32,
+        kv_only: i32,
+    ) -> i32;
     fn oq_moe(work: Ptr, handle: Ptr, w: *const Ptr, n: i32) -> i32;
+    fn oq_lt_size() -> usize;
+    fn oq_lt_pack(table: Ptr, sf: Ptr) -> i32;
     fn oq_pack_head(screen: Ptr, head: Ptr) -> i32;
     fn oq_screen_size() -> usize;
     fn oq_greedy_head(a: Ptr, screen: Ptr, head: Ptr, n: i32) -> i32;
     fn oq_logits(work: Ptr, head: Ptr, n: i32) -> i32;
     fn oq_argmax(work: Ptr, n: i32, dst: *mut u32) -> i32;
     fn oq_download(work: Ptr, n: i32, dst: *mut f32) -> i32;
+    fn oq38_work_size() -> usize;
+    fn oq38_state_size() -> usize;
+    fn oq38_set_stream(stream: Ptr);
+    fn oq38_stage(work: Ptr, ids: *const u32, n: i32) -> i32;
+    fn oq38_embed(work: Ptr, table: Ptr, n: i32) -> i32;
+    fn oq38_mix(work: Ptr, handle: Ptr, w: *const Ptr, n: i32, width: i32) -> i32;
+    fn oq38_lexical_stage(work: Ptr, rows: *const u8, n: i32) -> i32;
+    fn oq38_lexical(work: Ptr, handle: Ptr, w: *const Ptr, b: *const Batch) -> i32;
+    fn oq38_delta(work: Ptr, handle: Ptr, w: *const Ptr, b: *const Batch, layer: i32) -> i32;
+    fn oq38_attention(
+        work: Ptr,
+        handle: Ptr,
+        w: *const Ptr,
+        b: *const Batch,
+        layer: i32,
+        kv_only: i32,
+    ) -> i32;
+    fn oq38_moe(work: Ptr, handle: Ptr, w: *const Ptr, n: i32) -> i32;
+    fn oq38_logits(work: Ptr, head: Ptr, n: i32) -> i32;
+    fn oq38_argmax(work: Ptr, n: i32, dst: *mut u32) -> i32;
+    fn oq38_download(work: Ptr, n: i32, dst: *mut f32) -> i32;
     fn oktin_cuda_stream_create_detached(stream: *mut Ptr) -> i32;
     fn oktin_cuda_stream_destroy(stream: Ptr) -> i32;
     fn oktin_cuda_stream_sync(stream: Ptr) -> i32;
@@ -56,6 +121,59 @@ unsafe extern "C" {
     fn oktin_cuda_graph_end_and_instantiate(stream: Ptr, graph: *mut Ptr, exec: *mut Ptr) -> i32;
     fn oktin_cuda_graph_launch(exec: Ptr, stream: Ptr) -> i32;
     fn oktin_cuda_graph_destroy(graph: Ptr, exec: Ptr) -> i32;
+}
+
+#[derive(Clone, Copy)]
+struct Runtime {
+    work_size: unsafe extern "C" fn() -> usize,
+    state_size: unsafe extern "C" fn() -> usize,
+    set_stream: unsafe extern "C" fn(Ptr),
+    stage: unsafe extern "C" fn(Ptr, *const u32, i32) -> i32,
+    embed: unsafe extern "C" fn(Ptr, Ptr, i32) -> i32,
+    mix: unsafe extern "C" fn(Ptr, Ptr, *const Ptr, i32, i32) -> i32,
+    lexical: unsafe extern "C" fn(Ptr, Ptr, *const Ptr, *const Batch) -> i32,
+    delta: unsafe extern "C" fn(Ptr, Ptr, *const Ptr, *const Batch, i32) -> i32,
+    attention: unsafe extern "C" fn(Ptr, Ptr, *const Ptr, *const Batch, i32, i32) -> i32,
+    moe: unsafe extern "C" fn(Ptr, Ptr, *const Ptr, i32) -> i32,
+    logits: unsafe extern "C" fn(Ptr, Ptr, i32) -> i32,
+    argmax: unsafe extern "C" fn(Ptr, i32, *mut u32) -> i32,
+    download: unsafe extern "C" fn(Ptr, i32, *mut f32) -> i32,
+}
+impl Runtime {
+    fn for_variant(variant: Variant) -> Self {
+        match variant {
+            Variant::Moe => Self {
+                work_size: oq_work_size,
+                state_size: oq_state_size,
+                set_stream: oq_set_stream,
+                stage: oq_stage,
+                embed: oq_embed,
+                mix: oq_mix,
+                lexical: oq_lexical,
+                delta: oq_delta,
+                attention: oq_attention,
+                moe: oq_moe,
+                logits: oq_logits,
+                argmax: oq_argmax,
+                download: oq_download,
+            },
+            Variant::Flash => Self {
+                work_size: oq38_work_size,
+                state_size: oq38_state_size,
+                set_stream: oq38_set_stream,
+                stage: oq38_stage,
+                embed: oq38_embed,
+                mix: oq38_mix,
+                lexical: oq38_lexical,
+                delta: oq38_delta,
+                attention: oq38_attention,
+                moe: oq38_moe,
+                logits: oq38_logits,
+                argmax: oq38_argmax,
+                download: oq38_download,
+            },
+        }
+    }
 }
 
 fn check(name: &str, rc: i32) -> Result<()> {
@@ -86,11 +204,21 @@ fn clear(b: &DeviceBuf, stream: Ptr) -> Result<()> {
 
 pub trait Tensors {
     fn tensor(&self, name: &str, dtype: &str, shape: &[usize]) -> Result<&[u8]>;
+    /// An owning immutable view; required for Flash's file-backed PLE shards.
+    fn mapped_tensor(
+        &self,
+        _name: &str,
+        _dtype: &str,
+        _shape: &[usize],
+    ) -> Result<Option<Box<dyn AsRef<[u8]> + Send + Sync>>> {
+        Ok(None)
+    }
 }
 
 struct Upload<'a> {
     tensors: &'a dyn Tensors,
     keep: Vec<DeviceBuf>,
+    variant: Variant,
 }
 impl Upload<'_> {
     fn keep(&mut self, buf: DeviceBuf) -> Ptr {
@@ -123,24 +251,31 @@ impl Upload<'_> {
         self.weight(&format!("{p}{key}.weight"), "BF16", dims)
     }
     fn mixer(&mut self, p: &str, inject: bool) -> Result<[Ptr; 4]> {
-        Ok([
-            self.bf(p, "hc_norm", &[S])?,
-            self.bf(p, "input_mix_weight_down", &[256, S])?,
-            self.bf(p, "input_mix_weight_up", &[S, 256])?,
+        let s = self.variant.streams();
+        let rank = self.variant.rank();
+        let weights = [
+            self.bf(p, "hc_norm", &[s])?,
+            self.bf(p, "input_mix_weight_down", &[rank, s])?,
+            self.bf(p, "input_mix_weight_up", &[s, rank])?,
             if inject {
-                self.bf(p, "block_inject_weight", &[4, S])?
+                self.bf(p, "block_inject_weight", &[4, s])?
             } else {
                 null_mut()
             },
-        ])
+        ];
+        Ok(weights)
     }
     fn experts(&mut self, p: &str) -> Result<Ptr> {
-        let shape = Shape::new(H, 512).map_err(|e| e.to_string())?;
-        let mut bytes = Vec::with_capacity(256 * 3 * (shape.weight_bytes() + shape.scale_bytes()));
+        let h = self.variant.hidden();
+        let m = self.variant.intermediate();
+        let count = self.variant.experts();
+        let shape = Shape::new(h, m).map_err(|e| e.to_string())?;
+        let mut bytes =
+            Vec::with_capacity(count * 3 * (shape.weight_bytes() + shape.scale_bytes()));
         let mut scales = Vec::new();
         let mut activation = [0f32; 2];
-        for i in 0..256 {
-            for (mat, r, k) in [("gate", 512, H), ("up", 512, H), ("down", H, 512)] {
+        for i in 0..count {
+            for (mat, r, k) in [("gate", m, h), ("up", m, h), ("down", h, m)] {
                 let base = format!("{p}experts.{i}.{mat}_proj.");
                 bytes.extend_from_slice(self.data(&format!("{base}weight"), "U8", &[r, k / 2])?);
                 bytes.extend_from_slice(self.data(
@@ -176,8 +311,8 @@ impl Upload<'_> {
             matrix.input_scale = activation[usize::from(i % 3 == 2)];
             Ok::<_, String>(matrix)
         };
-        let mut experts = Vec::with_capacity(256);
-        for i in 0..256 {
+        let mut experts = Vec::with_capacity(count);
+        for i in 0..count {
             experts.push(Expert {
                 gate: matrix(i * 3)?,
                 up: matrix(i * 3 + 1)?,
@@ -187,43 +322,63 @@ impl Upload<'_> {
         Ok(self.keep(nvfp4::upload_experts(&experts).map_err(|e| e.to_string())?))
     }
     fn layer(&mut self, i: usize) -> Result<Layer> {
+        let h = self.variant.hidden();
+        let m = self.variant.intermediate();
+        let experts = self.variant.experts();
+        let values = self.variant.values();
+        let attention = self.variant.attn_width();
+        let streams = self.variant.streams();
         let base = format!("model.language_model.layers.{i}.");
         let a = self.mixer(&format!("{base}attn_hyper_connection."), true)?;
         let b = self.mixer(&format!("{base}mlp_hyper_connection."), true)?;
         let p = &format!("{base}mlp.");
-        let mlp = [
-            self.bf(p, "gate", &[256, H])?,
-            self.bf(p, "shared_expert_gate", &[1, H])?,
-            self.bf(p, "shared_expert.gate_proj", &[512, H])?,
-            self.bf(p, "shared_expert.up_proj", &[512, H])?,
-            self.bf(p, "shared_expert.down_proj", &[H, 512])?,
+        let mut mlp = [
+            self.bf(p, "gate", &[experts, h])?,
+            self.bf(p, "shared_expert_gate", &[1, h])?,
+            self.bf(p, "shared_expert.gate_proj", &[m, h])?,
+            self.bf(p, "shared_expert.up_proj", &[m, h])?,
+            self.bf(p, "shared_expert.down_proj", &[h, m])?,
             self.experts(p)?,
+            null_mut(),
         ];
+        // SAFETY: size is a constant from the linked CUDA implementation.
+        if self.variant == Variant::Moe
+            && std::env::var("OKTIN_Q4_LT").is_ok_and(|v| v == "1")
+            && unsafe { oq_lt_size() } != 0
+        {
+            let sf = alloc(256 * 3 * 65536)?;
+            // SAFETY: the validated table contains 256 experts, each with
+            // three projections and 65536 scale bytes per projection.
+            check("pack grouped scales", unsafe {
+                oq_lt_pack(mlp[5], sf.as_ptr())
+            })?;
+            mlp[6] = self.keep(sf);
+        }
         let attn = if i % 4 == 3 {
             let p = &format!("{base}self_attn.");
             [
-                self.bf(p, "q_proj", &[S, H])?,
-                self.bf(p, "k_proj", &[512, H])?,
-                self.bf(p, "v_proj", &[512, H])?,
-                self.bf(p, "indexer.index_qk_proj", &[640, H])?,
+                self.bf(p, "q_proj", &[2 * attention, h])?,
+                self.bf(p, "k_proj", &[512, h])?,
+                self.bf(p, "v_proj", &[512, h])?,
+                self.bf(p, "indexer.index_qk_proj", &[640, h])?,
                 self.bf(p, "q_norm", &[256])?,
                 self.bf(p, "k_norm", &[256])?,
                 self.bf(p, "indexer.q_layernorm", &[128])?,
                 self.bf(p, "indexer.k_layernorm", &[128])?,
-                self.bf(p, "o_proj", &[H, 4096])?,
+                self.bf(p, "o_proj", &[h, attention])?,
             ]
         } else {
             let p = &format!("{base}linear_attn.");
             [
-                self.bf(p, "in_proj_qkv", &[S, H])?,
-                self.bf(p, "in_proj_z", &[4096, H])?,
-                self.bf(p, "in_proj_a", &[32, H])?,
-                self.bf(p, "in_proj_b", &[32, H])?,
-                self.weight(&format!("{p}A_log"), "BF16", &[32])?,
-                self.weight(&format!("{p}dt_bias"), "BF16", &[32])?,
-                self.bf(p, "conv1d", &[S, 1, 4])?,
+                self.bf(p, "in_proj_qkv", &[streams, h])?,
+                self.bf(p, "in_proj_z", &[values * 128, h])?,
+                self.bf(p, "in_proj_a", &[values, h])?,
+                self.bf(p, "in_proj_b", &[values, h])?,
+                self.weight(&format!("{p}A_log"), "BF16", &[values])?,
+                self.weight(&format!("{p}dt_bias"), "BF16", &[values])?,
+                self.bf(p, "conv1d", &[streams, 1, 4])?,
                 self.bf(p, "norm", &[128])?,
-                self.bf(p, "out_proj", &[H, 4096])?,
+                self.bf(p, "out_proj", &[h, values * 128])?,
             ]
         };
         Ok(Layer { a, b, attn, mlp })
@@ -268,20 +423,128 @@ impl Upload<'_> {
             self.bf(p, "conv1d", &[S, 1, 4])?,
         ])
     }
+
+    fn flash_lexical(&mut self) -> Result<([Ptr; 11], CpuPle)> {
+        let p = "model.language_model.layers.1.ple.";
+        let e = &format!("{p}ple_embedding.");
+        let mult = read_i64s::<3>(self.data(&format!("{e}layer_multipliers"), "I64", &[3])?)?;
+        let sizes =
+            read_i64s::<16>(self.data(&format!("{e}ngram_heads_vocab_sizes"), "I64", &[16])?)?;
+        let offsets =
+            read_i64s::<16>(self.data(&format!("{e}ngram_heads_offsets"), "I64", &[16])?)?;
+        let capacity = (128 * FLASH_SHARD_ROWS) as i64;
+        for (&size, &offset) in sizes.iter().zip(&offsets) {
+            if size < 1 || offset < 0 || size > capacity || offset > capacity - size {
+                return Err("invalid Flash lexical row range".into());
+            }
+        }
+        let mut shards = Vec::with_capacity(128);
+        for i in 0..128 {
+            let name = format!("{e}ngram_embedding.shard_{i}.weight");
+            let shard = self
+                .tensors
+                .mapped_tensor(&name, "F8_E4M3", &[FLASH_SHARD_ROWS, FLASH_HEAD_WIDTH])?
+                .ok_or("Flash PLE requires owning memory-mapped tensors")?;
+            if shard.as_ref().as_ref().len() != FLASH_SHARD_ROWS * FLASH_HEAD_WIDTH {
+                return Err(format!("invalid size for {name}"));
+            }
+            shards.push(shard);
+        }
+        let h = self.variant.hidden();
+        let s = self.variant.streams();
+        // Flash stores the PLE tensor scale in BF16. Widen it exactly
+        // before passing it to the common FP32 dequantization path.
+        let raw = self.data(&format!("{e}ngram_embedding.weight_scale"), "BF16", &[1])?;
+        let scale = f32::from_bits(u32::from(u16::from_le_bytes([raw[0], raw[1]])) << 16);
+        if !scale.is_finite() || scale <= 0. {
+            return Err("invalid Flash PLE weight scale".into());
+        }
+        let weights = [
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            self.upload(&scale.to_ne_bytes())?,
+            self.bf(p, "key_proj", &[s, h])?,
+            self.bf(p, "value_proj", &[h, h])?,
+            self.bf(p, "norm_key", &[s])?,
+            self.bf(p, "norm_query", &[s])?,
+            self.bf(p, "norm_conv", &[s])?,
+            self.bf(p, "conv1d", &[s, 1, 4])?,
+        ];
+        Ok((
+            weights,
+            CpuPle {
+                shards,
+                mult,
+                sizes,
+                offsets,
+            },
+        ))
+    }
+}
+
+fn read_i64s<const N: usize>(data: &[u8]) -> Result<[i64; N]> {
+    if data.len() != N * 8 {
+        return Err("invalid lexical metadata".into());
+    }
+    let mut out = [0; N];
+    for (dst, bytes) in out.iter_mut().zip(data.as_chunks::<8>().0) {
+        *dst = i64::from_le_bytes(*bytes);
+    }
+    Ok(out)
+}
+
+struct CpuPle {
+    shards: Vec<Box<dyn AsRef<[u8]> + Send + Sync>>,
+    mult: [i64; 3],
+    sizes: [i64; 16],
+    offsets: [i64; 16],
+}
+impl CpuPle {
+    fn rows(&self, id: u32, prev: [u32; 2]) -> [usize; 16] {
+        let mut rows = [0; 16];
+        let mut hash = self.mult[0].wrapping_mul(i64::from(id));
+        let mut visible = true;
+        for k in 1..=2 {
+            let prior = prev[2 - k];
+            visible &= prior != EOS;
+            let prior = if visible { prior } else { EOS };
+            hash ^= self.mult[k].wrapping_mul(i64::from(prior));
+            for h in (k - 1) * 8..k * 8 {
+                rows[h] = (hash.rem_euclid(self.sizes[h]) + self.offsets[h]) as usize;
+            }
+        }
+        rows
+    }
+
+    fn gather(&self, ids: &[u32], mut prev: [u32; 2], out: &mut Vec<u8>) -> [u32; 2] {
+        for &id in ids {
+            for row in self.rows(id, prev) {
+                let shard = self.shards[row / FLASH_SHARD_ROWS].as_ref().as_ref();
+                let start = (row % FLASH_SHARD_ROWS) * FLASH_HEAD_WIDTH;
+                out.extend_from_slice(&shard[start..start + FLASH_HEAD_WIDTH]);
+            }
+            prev = [prev[1], id];
+        }
+        prev
+    }
 }
 
 struct Layer {
     a: [Ptr; 4],
     b: [Ptr; 4],
     attn: [Ptr; 9],
-    mlp: [Ptr; 6],
+    mlp: [Ptr; 7],
 }
 struct Session {
     kv: DeviceBuf,
     state: DeviceBuf,
-    saved: [DeviceBuf; 2],
+    saved: [DeviceBuf; 3],
     pos: usize,
-    marks: [Option<usize>; 2],
+    marks: [Option<usize>; 3],
+    prev: [u32; 2],
+    saved_prev: [Option<[u32; 2]>; 3],
 }
 struct DecodeGraph {
     slots: Vec<usize>,
@@ -291,6 +554,9 @@ struct DecodeGraph {
 }
 pub struct Model {
     _weights: Vec<DeviceBuf>,
+    cpu_ple: Option<CpuPle>,
+    variant: Variant,
+    runtime: Runtime,
     layers: Vec<Layer>,
     embed: Ptr,
     head: Ptr,
@@ -323,41 +589,66 @@ impl Drop for Model {
 }
 impl Model {
     pub fn load(source: &dyn Tensors, context: usize, slots: usize) -> Result<Self> {
+        Self::load_variant(source, context, slots, Variant::Moe)
+    }
+    pub fn load_flash(source: &dyn Tensors, context: usize, slots: usize) -> Result<Self> {
+        Self::load_variant(source, context, slots, Variant::Flash)
+    }
+    fn load_variant(
+        source: &dyn Tensors,
+        context: usize,
+        slots: usize,
+        variant: Variant,
+    ) -> Result<Self> {
         if !(2..=133120).contains(&context) || !(1..=4).contains(&slots) {
             return Err("unsupported Qwen4 context or slot count".into());
         }
         let context = context.next_multiple_of(4);
+        let runtime = Runtime::for_variant(variant);
         let mut u = Upload {
             tensors: source,
             keep: Vec::new(),
+            variant,
         };
-        let embed = u.bf("model.language_model.", "embed_tokens", &[VOCAB, H])?;
-        let head = u.bf("", "lm_head", &[VOCAB, H])?;
-        // SAFETY: this is the exact workspace size of the linked CUDA ABI.
-        let screen = u.keep(alloc(unsafe { oq_screen_size() })?);
-        // SAFETY: head has VOCAB x H entries, both buffers live through load.
-        check("pack vocabulary", unsafe { oq_pack_head(screen, head) })?;
+        let hidden = variant.hidden();
+        let embed = u.bf("model.language_model.", "embed_tokens", &[VOCAB, hidden])?;
+        let head = u.bf("", "lm_head", &[VOCAB, hidden])?;
+        let screen = if variant == Variant::Moe {
+            // SAFETY: these buffers match the 35B vocabulary packing ABI.
+            let screen = u.keep(alloc(unsafe { oq_screen_size() })?);
+            check("pack vocabulary", unsafe { oq_pack_head(screen, head) })?;
+            screen
+        } else {
+            null_mut()
+        };
         let final_mix = u.mixer("model.language_model.hyper_connection_mixer.", false)?;
-        let lexical = u.lexical()?;
+        let (lexical, cpu_ple) = if variant == Variant::Flash {
+            let (weights, ple) = u.flash_lexical()?;
+            (weights, Some(ple))
+        } else {
+            (u.lexical()?, None)
+        };
         let mut layers = Vec::new();
-        for i in 0..40 {
+        for i in 0..variant.layers() {
             layers.push(u.layer(i)?);
             if i % 4 == 3 {
-                eprintln!("Qwen4: loaded {}/40 layers", i + 1);
+                eprintln!("Qwen4: loaded {}/{} layers", i + 1, variant.layers());
             }
         }
         // SAFETY: no arguments or side effects, sizes come from the compiled CUDA ABI.
-        let (scratch, sz) = unsafe { (oq_work_size(), oq_state_size()) };
+        let (scratch, sz) = unsafe { ((runtime.work_size)(), (runtime.state_size)()) };
         let work = alloc(scratch)?;
         let positions = alloc(MAX_SLOTS * std::mem::size_of::<i32>())?;
         let mut sessions = Vec::new();
         for _ in 0..slots {
             let s = Session {
-                kv: alloc(10 * context * 1184 * 2)?,
+                kv: alloc((variant.layers() / 4) * context * 1184 * 2)?,
                 state: alloc(sz)?,
-                saved: [alloc(sz)?, alloc(sz)?],
+                saved: [alloc(sz)?, alloc(sz)?, alloc(sz)?],
                 pos: 0,
-                marks: [None; 2],
+                marks: [None; 3],
+                prev: [EOS; 2],
+                saved_prev: [None; 3],
             };
             sessions.push(s);
         }
@@ -380,6 +671,9 @@ impl Model {
         }
         let mut model = Self {
             _weights: u.keep,
+            cpu_ple,
+            variant,
+            runtime,
             layers,
             embed,
             head,
@@ -390,7 +684,8 @@ impl Model {
             handle,
             stream,
             positions,
-            graph_enabled: std::env::var_os("OKTIN_NO_CUDA_GRAPH").is_none(),
+            graph_enabled: variant == Variant::Moe
+                && std::env::var_os("OKTIN_NO_CUDA_GRAPH").is_none(),
             graphs: Vec::new(),
             graph_disabled: Vec::new(),
             warmed: [[false; 2]; MAX_SLOTS],
@@ -404,7 +699,9 @@ impl Model {
     }
     pub fn reset(&mut self, slot: usize, wipe: bool) -> Result<()> {
         let s = self.sessions.get_mut(slot).ok_or("invalid slot")?;
-        s.marks = [None; 2];
+        s.marks = [None; 3];
+        s.saved_prev = [None; 3];
+        s.prev = [EOS; 2];
         s.pos = 0;
         clear(&s.state, self.stream)?;
         if wipe {
@@ -423,6 +720,7 @@ impl Model {
             self.stream,
         )?;
         s.marks[bank] = Some(s.pos);
+        s.saved_prev[bank] = Some(s.prev);
         Ok(())
     }
     pub fn restore(&mut self, slot: usize, bank: usize) -> Result<usize> {
@@ -435,44 +733,72 @@ impl Model {
             .ok_or("missing cache checkpoint")?;
         copy(&s.state, &s.saved[bank], self.stream)?;
         s.pos = end;
-        for mark in &mut s.marks {
+        s.prev = s.saved_prev[bank].ok_or("missing lexical checkpoint")?;
+        for (mark, prev) in s.marks.iter_mut().zip(&mut s.saved_prev) {
             if mark.is_some_and(|p| p > end) {
                 *mark = None;
+                *prev = None;
             }
         }
         Ok(end)
     }
-    fn forward(&self, batch: &Batch, logits: bool) -> Result<()> {
+    fn forward(&self, batch: &Batch, logits: bool, lexical: Option<&[u8]>) -> Result<()> {
         let a = self.work.as_ptr();
         let h = self.handle;
         let n = batch.count * batch.width;
         // SAFETY: all weights and session pointers are owned by this model. The
         // caller validates the batch and holds its buffers through stream sync.
         unsafe {
-            check("embed", oq_embed(a, self.embed, n))?;
+            check("embed", (self.runtime.embed)(a, self.embed, n))?;
             for (i, l) in self.layers.iter().enumerate() {
                 if i == 1 {
-                    check("lexical", oq_lexical(a, h, self.lexical.as_ptr(), batch))?;
+                    if self.variant == Variant::Flash {
+                        let rows = lexical.ok_or("missing Flash lexical rows")?;
+                        check(
+                            "stage lexical rows",
+                            oq38_lexical_stage(a, rows.as_ptr(), n),
+                        )?;
+                    }
+                    check(
+                        "lexical",
+                        (self.runtime.lexical)(a, h, self.lexical.as_ptr(), batch),
+                    )?;
                 }
-                check("attention mixer", oq_mix(a, h, l.a.as_ptr(), n, 0))?;
+                check(
+                    "attention mixer",
+                    (self.runtime.mix)(a, h, l.a.as_ptr(), n, 0),
+                )?;
                 if i % 4 == 3 {
+                    // With no consumer of the final hidden rows, only KV and
+                    // pooled keys are live. Checkpoints always request logits.
+                    let kv_only = !logits && i + 1 == self.layers.len();
                     check(
                         "QSA",
-                        oq_attention(a, h, l.attn.as_ptr(), batch, (i / 4) as i32),
+                        (self.runtime.attention)(
+                            a,
+                            h,
+                            l.attn.as_ptr(),
+                            batch,
+                            (i / 4) as i32,
+                            kv_only as i32,
+                        ),
                     )?;
+                    if kv_only {
+                        break;
+                    }
                 } else {
                     check(
                         "GDN",
-                        oq_delta(a, h, l.attn.as_ptr(), batch, (i - i / 4) as i32),
+                        (self.runtime.delta)(a, h, l.attn.as_ptr(), batch, (i - i / 4) as i32),
                     )?;
                 }
-                check("MLP mixer", oq_mix(a, h, l.b.as_ptr(), n, 0))?;
-                check("experts", oq_moe(a, h, l.mlp.as_ptr(), n))?;
+                check("MLP mixer", (self.runtime.mix)(a, h, l.b.as_ptr(), n, 0))?;
+                check("experts", (self.runtime.moe)(a, h, l.mlp.as_ptr(), n))?;
             }
             if logits {
                 check(
                     "final mixer",
-                    oq_mix(a, h, self.final_mix.as_ptr(), batch.count, batch.width),
+                    (self.runtime.mix)(a, h, self.final_mix.as_ptr(), batch.count, batch.width),
                 )?;
             }
         }
@@ -486,7 +812,7 @@ impl Model {
                 oktin_cuda_graph_abort_capture(self.stream);
                 return Err(e);
             }
-            if let Err(e) = self.forward(batch, logits) {
+            if let Err(e) = self.forward(batch, logits, None) {
                 oktin_cuda_graph_abort_capture(self.stream);
                 return Err(e);
             }
@@ -551,6 +877,22 @@ impl Model {
             batch.caches[i] = slot.kv.as_ptr();
             batch.starts[i] = slot.pos as i32;
         }
+        // Gather file-backed rows before issuing GPU work. Keep both the
+        // gathered buffer and its mmap owners alive until the stream drains.
+        let mut next_prev = [[EOS; 2]; MAX_SLOTS];
+        let lexical = if let Some(ple) = &self.cpu_ple {
+            let mut rows = Vec::with_capacity(ids.len() * self.variant.hidden());
+            for (i, &slot) in slots.iter().enumerate() {
+                next_prev[i] = ple.gather(
+                    &ids[i * width..(i + 1) * width],
+                    self.sessions[slot].prev,
+                    &mut rows,
+                );
+            }
+            Some(rows)
+        } else {
+            None
+        };
         let a = self.work.as_ptr();
         let n = ids.len() as i32;
         let graph_eligible =
@@ -567,8 +909,8 @@ impl Model {
         // Every input pointer stays live until the unconditional stream synchronization below.
         let dispatched = (|| -> Result<()> {
             unsafe {
-                oq_set_stream(self.stream);
-                check("stage tokens", oq_stage(a, ids.as_ptr(), n))?;
+                (self.runtime.set_stream)(self.stream);
+                check("stage tokens", (self.runtime.stage)(a, ids.as_ptr(), n))?;
                 let mut exec = null_mut();
                 if graph_eligible {
                     check(
@@ -622,24 +964,28 @@ impl Model {
                 if exec.is_null() {
                     batch.positions = null_mut();
                     eager = true;
-                    self.forward(&batch, logits)?;
+                    self.forward(&batch, logits, lexical.as_deref())?;
                 } else {
                     check("graph launch", oktin_cuda_graph_launch(exec, self.stream))?;
                 }
                 if let Some(tokens) = greedy {
-                    check(
-                        "greedy head",
-                        oq_greedy_head(a, self.screen, self.head, count as i32),
-                    )?;
+                    if self.variant == Variant::Moe {
+                        check(
+                            "greedy head",
+                            oq_greedy_head(a, self.screen, self.head, count as i32),
+                        )?;
+                    } else {
+                        check("head", (self.runtime.logits)(a, self.head, count as i32))?;
+                    }
                     check(
                         "greedy selection",
-                        oq_argmax(a, count as i32, tokens.as_mut_ptr()),
+                        (self.runtime.argmax)(a, count as i32, tokens.as_mut_ptr()),
                     )?;
                 } else if logits {
-                    check("head", oq_logits(a, self.head, count as i32))?;
+                    check("head", (self.runtime.logits)(a, self.head, count as i32))?;
                     check(
                         "download logits",
-                        oq_download(a, count as i32, result.as_mut_ptr()),
+                        (self.runtime.download)(a, count as i32, result.as_mut_ptr()),
                     )?;
                 }
             }
@@ -655,9 +1001,72 @@ impl Model {
         if eager && width == 1 {
             self.warmed[count - 1][logits as usize] = true;
         }
-        for &id in slots {
+        for (i, &id) in slots.iter().enumerate() {
+            if self.cpu_ple.is_some() {
+                self.sessions[id].prev = next_prev[i];
+            }
             self.sessions[id].pos += width;
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod flash_ple_tests {
+    use super::*;
+
+    fn table() -> CpuPle {
+        let mut bytes = vec![0u8; 8 * FLASH_HEAD_WIDTH];
+        for row in 0..8 {
+            bytes[row * FLASH_HEAD_WIDTH..(row + 1) * FLASH_HEAD_WIDTH].fill(row as u8);
+        }
+        CpuPle {
+            shards: vec![Box::new(bytes)],
+            mult: [1, 3, 5],
+            sizes: [8; 16],
+            offsets: [0; 16],
+        }
+    }
+
+    #[test]
+    fn hashes_respect_eos_and_ngram_order() {
+        let ple = table();
+        assert_eq!(
+            ple.rows(7, [10, 11]),
+            [6, 6, 6, 6, 6, 6, 6, 6, 4, 4, 4, 4, 4, 4, 4, 4]
+        );
+        assert_eq!(
+            ple.rows(7, [10, EOS]),
+            [3, 3, 3, 3, 3, 3, 3, 3, 7, 7, 7, 7, 7, 7, 7, 7]
+        );
+    }
+
+    #[test]
+    fn hashes_wrap_signed_products_before_remainder() {
+        let mut ple = table();
+        ple.mult = [i64::MAX, i64::MIN, i64::MAX - 2];
+        ple.sizes = [13; 16];
+        assert_eq!(
+            ple.rows(248319, [248318, 248317]),
+            [7, 7, 7, 7, 7, 7, 7, 7, 11, 11, 11, 11, 11, 11, 11, 11]
+        );
+    }
+
+    #[test]
+    fn gather_is_chunk_and_checkpoint_invariant() {
+        let ple = table();
+        let ids = [7, EOS, 8, 2];
+        let mut whole = Vec::new();
+        let end = ple.gather(&ids, [10, 11], &mut whole);
+        let mut split = Vec::new();
+        let saved = ple.gather(&ids[..2], [10, 11], &mut split);
+        let split_end = ple.gather(&ids[2..], saved, &mut split);
+        let mut replay = Vec::new();
+        let replay_end = ple.gather(&ids[2..], saved, &mut replay);
+        assert_eq!(whole, split);
+        assert_eq!(replay, whole[2 * 16 * FLASH_HEAD_WIDTH..]);
+        assert_eq!(end, [8, 2]);
+        assert_eq!(split_end, end);
+        assert_eq!(replay_end, end);
     }
 }

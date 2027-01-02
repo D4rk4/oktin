@@ -1,14 +1,14 @@
-# Qwen4 35B-A3B NVFP4 on Blackwell
+# Qwen4 35B-A3B and Qwen3.8 Flash Next NVFP4 on Blackwell
 
 The CUDA build of `oktin serve` detects a local ModelOpt checkpoint with
-`model_type=qwen4_moe`. Rust loads the indexed SafeTensors shards, validates
-the layout, runs byte BPE from `tiktoken.model`, schedules requests and owns
+`model_type=qwen4_moe` or `model_type=qwen4_exp`. Rust loads the indexed SafeTensors shards, validates
+the layout, runs byte BPE, schedules requests and owns
 the GPU allocations. The model path runs inside the daemon. The only other
 process in the example is the Rust HTTP gateway.
 
 ## Build and run
 
-Use a CUDA 13 toolkit with cuBLAS and a compatible driver. Set
+Use a CUDA 13 toolkit with cuBLAS, cuBLASLt and a compatible driver. Set
 `OKTIN_CUDA_ARCH=blackwell` to compile the generic Blackwell targets listed by
 nvcc and include PTX. The two toolkits tested produced SM 100, 103, 110, 120
 and 121 code. Each host CPU architecture needs its own build. For a smaller
@@ -41,6 +41,24 @@ Keep the socket in a private directory. Use `Qwen/Qwen4-35B-A3B` or
 model discovery use the Edge endpoints. Tool calls, multimodal inputs, SSD
 spill and speculative decoding are outside this path.
 
+## Flash Next
+
+Use the RadixArk Qwen3.8-Flash-Next-NVFP4 checkpoint and the same commands
+with `--max-num-seqs 1` and `--max-model-len 133120`. The Flash path uses the
+48-layer text model, 512 routed experts and 10 routes per token. Its ByteLevel
+BPE loader reads `tokenizer.json` and recognizes the pinned text template.
+Use `Qwen/Qwen3.8-Flash-Next` or `RadixArk/Qwen3.8-Flash-Next-NVFP4`.
+Reasoning efforts are off, low, medium and xhigh. The tokenizer does not
+normalize decomposed Unicode to NFC. For consistent comparisons, use NFC
+input and verify the input hashes.
+
+Flash Next keeps its 51.2 GB FP8 lexical table file-backed. Rust gathers
+the required rows and stages them on the GPU. Keep the local checkpoint
+immutable and accessible until shutdown. Use fast local storage. The
+first access to a cold lexical page may stall the request. This path
+runs without graph replay or vocabulary screening. The four-slot memory
+estimate below applies only to 35B.
+
 ## Memory and scheduling
 
 The default slot holds 131072 tokens including the template and generated tokens.
@@ -56,7 +74,7 @@ Equal-width rows share projections and routed experts across requests.
 Decode consumes one row per active sequence before the remaining budget is
 divided between prefill requests. The CPU selects the longest matching idle
 slot within a tenant, breaking ties by least recent use. Each slot retains
-its prompt boundary and a recent chunk boundary, with independent recurrent
+its prompt boundary and two reusable chunk boundaries, with independent recurrent
 state and logits. Exact matches can sample immediately. An edited suffix
 resumes from a matching checkpoint and overwrites subsequent KV rows.
 Reuse is opportunistic, in memory, and limited to the stored prompt prefix.
@@ -70,11 +88,15 @@ diff and jq. Use a fresh output directory and a cold cache for the long test.
 ```sh
 target/release/examples/qwen4_bench 18888 trial1
 bash scripts/qwen4-long.sh http://127.0.0.1:18888 run-128k
-nvcc -std=c++17 --use_fast_math -arch=sm_121 crates/oktin-cuda/tests/blackwell.cu -o check-pair
+nvcc -O3 -std=c++17 --use_fast_math -arch=sm_121 crates/oktin-cuda/tests/gdn.cu -o check-gdn
+./check-gdn
+nvcc -std=c++17 --use_fast_math -arch=sm_121 crates/oktin-cuda/tests/blackwell.cu -lcublasLt -o check-pair
 ./check-pair
 ```
 
-Select the target GPU for the standalone test. It checks all 256 packed
+Select the target GPU for both tests. The GDN test compares the outputs
+and recurrent state after 513 tokens for 32 and 48 value heads. The
+conversion test checks all 256 packed
 E2M1 bytes with 127 nonnegative finite E4M3FN scales against an independent
 host calculation. This isolates conversion errors from differences in
 routing, activation precision and sampling.
@@ -88,13 +110,19 @@ BF16 MMA tiles of 16, 32 or 64 routes. Both use the checkpoint's packed
 weights. Set `OKTIN_Q4_WEIGHT_ONLY=1` before starting the daemon to compare
 against the previous weight-only expert path.
 
-For greedy decode, an INT8 estimate and bounds on the quantization error
+For 35B only, `OKTIN_Q4_LT=1` enables grouped native FP4 prefill for
+panels of at least 512 rows when built with cuBLAS 13.4 or newer.
+It uses about 1.9 GiB extra for swizzled scales. If no suitable heuristic
+is available, the portable MMA path handles the panel. Weight-only mode
+takes precedence. This optimization was measured on Thor.
+
+For greedy 35B decode, an INT8 estimate and bounds on the quantization error
 discard vocabulary tiles that cannot contain the winner. The remaining
 tiles use the original BF16 weights with FP32 scores. Only the winning
 token ID returns to the host. Prompt checkpoints and non-greedy requests
 always compute the full vocabulary.
 
-Single-token steps use CUDA graphs while every selected slot is in the
+Single-token 35B steps use CUDA graphs while every selected slot is in the
 dense window. The graph key includes slot order. Inputs and positions are
 updated on the execution stream before replay. Prefill and sparse decode
 use ordinary launches. Set `OKTIN_NO_CUDA_GRAPH=1` to disable replay.
@@ -120,7 +148,9 @@ batch budget and prefix reuse enabled on a trusted loopback service.
 Use a fresh output directory for each run.
 
 ```sh
-bash scripts/qwen4-matrix.sh run-matrix 18888
+bash scripts/qwen4-matrix.sh run-matrix 18888 35
+# For a separate Flash Next server run
+bash scripts/qwen4-matrix.sh run-flash 18888 38
 ```
 
 This replays 14 synthetic requests in order, with greedy decoding and

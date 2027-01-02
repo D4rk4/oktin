@@ -1,7 +1,7 @@
 // Blackwell long prefill. Keep the decode XOR reduction order, with
 // four logical lanes packed into each thread. Replay remains unchanged.
 constexpr int pw = 8;
-constexpr int v_rows = pw * 4, hk = 16, hv = 32, dk = 128, dv = 128;
+constexpr int v_rows = pw * 4, hk = 16, dk = 128, dv = 128;
 
 struct alignas(16) Step {
     alignas(16) float q[4][32], k[4][32];
@@ -22,6 +22,7 @@ __device__ __forceinline__ float reduce8(float2 a, float2 b) {
 // One warp stages one time step. The transposed low lane bits give the
 // eight consumers a contiguous float4 and preserve each logical lane's
 // original four elements, separated by 32 columns.
+template <int hv>
 __device__ __forceinline__ void stage_step(Gdn p, Step &step, int t, int head, int base) {
     const int lane = threadIdx.x;
     const auto *x = p.qkv + size_t(t) * (2 * hk * dk + hv * dv);
@@ -50,6 +51,7 @@ __device__ __forceinline__ void stage_step(Gdn p, Step &step, int t, int head, i
     }
 }
 
+template <int hv>
 __global__ void prefill_recurrent(Gdn p) {
 #if defined(__CUDA_ARCH__)
     __shared__ Step batch[pw];
@@ -65,7 +67,7 @@ __global__ void prefill_recurrent(Gdn p) {
     }
     for (int start = 0; start < p.tokens; start += pw) {
         if (start + warp < p.tokens)
-            stage_step(p, batch[warp], start + warp, head, base);
+            stage_step<hv>(p, batch[warp], start + warp, head, base);
         __syncthreads();
 #pragma unroll 1
         for (int t = 0; t < min(pw, p.tokens - start); ++t) {

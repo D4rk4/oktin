@@ -20,6 +20,14 @@ use wire::Output;
 
 struct Weights(Checkpoint);
 impl Tensors for Weights {
+    fn mapped_tensor(
+        &self,
+        name: &str,
+        ty: &str,
+        dims: &[usize],
+    ) -> Result<Option<Box<dyn AsRef<[u8]> + Send + Sync>>, String> {
+        Ok(Some(Box::new(self.0.mapped_tensor(name, ty, dims)?)))
+    }
     fn tensor(&self, name: &str, ty: &str, dims: &[usize]) -> Result<&[u8], String> {
         self.0.tensor(name, ty, dims)
     }
@@ -41,7 +49,7 @@ struct Active {
 struct Cache {
     tenant: Option<String>,
     prompt: Vec<u32>,
-    checkpoints: [Option<(usize, Vec<f32>)>; 2],
+    checkpoints: [Option<(usize, Vec<f32>)>; 3],
     age: u64,
 }
 impl Cache {
@@ -191,14 +199,16 @@ fn execute(
             a.pos += n;
             let at_prompt = a.next.is_none();
             let ready = a.pos >= a.job.prompt.len();
-            // Retain a shared chunk boundary across edits to the final prompt.
-            // A new tail can cross the next chunk without sharing it.
-            if at_prompt
-                && need
-                && a.job.tenant.is_some()
-                && (ready || slot.cache.checkpoints[1].is_none())
-            {
-                let bank = usize::from(!ready);
+            if at_prompt && need && a.job.tenant.is_some() {
+                // Keep both a common boundary and its continuation. After
+                // restoring a shorter prefix, longer marks are invalidated.
+                let bank = if ready {
+                    0
+                } else if slot.cache.checkpoints[1].is_none() {
+                    1
+                } else {
+                    2
+                };
                 model.checkpoint(i, bank)?;
                 slot.cache.checkpoints[bank] =
                     Some((a.pos, scores[r * VOCAB..(r + 1) * VOCAB].to_vec()));
@@ -261,7 +271,17 @@ pub(super) fn serve(
     let shared =
         policy.allow_prefix_cache && args.iter().any(|s| s == "--prefix-cache-single-tenant");
     let tok = Arc::new(Tokenizer::load(path)?);
-    let mut model = Model::load(&Weights(Checkpoint::open(path)?), ctx, count)?;
+    let weights = Weights(Checkpoint::open(path)?);
+    let flash = weights.0.variant() == oktin_loader::qwen4::Variant::FlashNext;
+    if flash != tok.is_flash() {
+        return Err("checkpoint and tokenizer family differ".into());
+    }
+    let mut model = if flash {
+        Model::load_flash(&weights, ctx, count)?
+    } else {
+        Model::load(&weights, ctx, count)?
+    };
+    drop(weights);
     let server = Arc::new(IpcServer::bind_at(socket).map_err(|e| e.to_string())?);
     let (sender, rx) = sync_channel::<Job>(queue);
     for _ in 0..(count + queue).min(32) {
@@ -321,7 +341,7 @@ mod tests {
         let c = Cache {
             prompt: vec![1, 2, 3],
             tenant: Some("a".into()),
-            checkpoints: [Some((3, vec![])), Some((2, vec![]))],
+            checkpoints: [Some((3, vec![])), Some((2, vec![])), None],
             age: 0,
         };
         assert_eq!(c.best(None, &[1, 2, 3]), None);

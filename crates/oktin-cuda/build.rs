@@ -197,6 +197,8 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/nvfp4_activation.cuh");
     println!("cargo:rerun-if-changed=kernels/nvfp4_prefill.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen4_gdn_prefill.cuh");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_lt.cuh");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_flash.cuh");
     println!("cargo:rerun-if-changed=kernels/config_arch.cuh");
     println!("cargo:rerun-if-changed=kernels/config_sm75.cuh");
     println!("cargo:rerun-if-changed=kernels/config_sm80.cuh");
@@ -313,6 +315,7 @@ fn main() {
         println!("cargo::metadata=blackwell=1");
         kernels.extend([
             "qwen4_runtime",
+            "qwen38_runtime",
             "qwen4_gdn",
             "qwen4_gemv",
             "qwen4_qsa",
@@ -422,6 +425,7 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=cudart");
     if blackwell {
         println!("cargo:rustc-link-lib=dylib=cublas");
+        println!("cargo:rustc-link-lib=dylib=cublasLt");
     }
     if !cfg!(target_os = "windows") {
         println!("cargo:rustc-link-lib=dylib=stdc++");

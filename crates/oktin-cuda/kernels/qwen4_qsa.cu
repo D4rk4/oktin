@@ -213,7 +213,7 @@ template <int Parts>
 __device__ __forceinline__ void value_product(
         const uint16_t *prob, const uint4 *values, const int64_t *rows,
         const uint8_t *valid, __nv_bfloat16 *output, int kv, int context,
-        uint4 vbuf[4][16 * pv_stride * Parts], int prefix = tiles - 1) {
+        uint4 vbuf[4][16 * pv_stride * Parts], int prefix = tiles - 1, int live = heads) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int group = lane / 4, p = lane % 4;
     const int row = (lane / 16) * 8 + lane % 8, col = 2 * warp + (lane / 8) % 2;
@@ -244,6 +244,7 @@ __device__ __forceinline__ void value_product(
     }
 #pragma unroll
     for (int part = 0; part < Parts; ++part) {
+        if (2 * p >= live) continue;
         const int dim = part * pv_cols + warp * 16 + group;
         auto *dst = output + 2 * p * 256 + dim;
         dst[0] = __float2bfloat16_rn(c[part].x);
@@ -285,18 +286,24 @@ static_assert(heads * width * sizeof(float) >= 4 * 16 * chunks * sizeof(uint4));
 __global__ void fused(const uint4 *__restrict__ q, const uint4 *__restrict__ keys,
                       const uint4 *__restrict__ values, const int64_t *__restrict__ rows,
                       const uint8_t *__restrict__ valid, __nv_bfloat16 *__restrict__ output,
-                      int context, int verify) {
+                      int context, int verify, int ratio) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ uint4 arena[];
     __shared__ float scratch[2][softmax_warps];
-    const int batch = blockIdx.x, kv = batch % 2;
+    // Each CTA owns at most eight queries for a KV head. For a 12:1
+    // ratio, duplicate lanes only on input and suppress their stores.
+    const int groups = (ratio + heads - 1) / heads;
+    const int batch = blockIdx.x / groups, kv = batch % 2;
+    const int first = blockIdx.x % groups * heads;
+    const int live = min(heads, ratio - first);
+    const int offset = batch * ratio + first;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     rows += (batch / 2) * width;
     valid += (batch / 2) * width;
     uint4 *kbuf = arena + (warp % fused_warps) * 16 * chunks;
     uint4 *qbuf = arena + k_vectors;
     float *scores = reinterpret_cast<float *>(arena + qk_vectors);
-    stage(qbuf + slot<chunks>(warp, lane), q + (batch * heads + warp) * chunks + lane);
+    stage(qbuf + slot<chunks>(warp, lane), q + (offset + warp % live) * chunks + lane);
     asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
     __syncthreads();
 
@@ -339,7 +346,7 @@ __global__ void fused(const uint4 *__restrict__ q, const uint4 *__restrict__ key
     __syncthreads();
     auto *vbuf = reinterpret_cast<uint4 (*)[16 * chunks]>(arena + qk_vectors);
     value_product<2>(reinterpret_cast<const uint16_t *>(prob), values, rows, valid,
-                     output + batch * heads * 256, kv, context, vbuf, prefix);
+                     output + offset * 256, kv, context, vbuf, prefix, live);
 #endif
 }
 }  // namespace oktin_qsa
@@ -382,7 +389,8 @@ extern "C" int oktin_qwen4_qsa(const void *q, const void *keys, const void *valu
 
 static int fused_launch(const void *q, const void *keys, const void *values,
                         const int64_t *rows, const uint8_t *valid, void *out,
-                        int n, int context, cudaStream_t stream, int verify) {
+                        int n, int context, cudaStream_t stream, int verify, int ratio) {
+    if (ratio != 8 && ratio != 12) return cudaErrorInvalidValue;
     if (!q || !keys || !values || !rows || !valid || !out ||
         n < 1 || n > 4096 ||
         context < 1 || context > 1048576 ||
@@ -404,10 +412,10 @@ static int fused_launch(const void *q, const void *keys, const void *values,
         rc = cudaFuncSetAttribute(fused, cudaFuncAttributeMaxDynamicSharedMemorySize, fused_bytes);
         if (rc != cudaSuccess) return rc;
     }
-    fused<<<2 * n, softmax_threads, fused_bytes, stream>>>(
+    fused<<<2 * n * ((ratio + heads - 1) / heads), softmax_threads, fused_bytes, stream>>>(
         static_cast<const uint4 *>(q), static_cast<const uint4 *>(keys),
         static_cast<const uint4 *>(values), rows, valid, static_cast<__nv_bfloat16 *>(out),
-        context, verify);
+        context, verify, ratio);
     return cudaGetLastError();
 }
 
@@ -415,12 +423,12 @@ static int fused_launch(const void *q, const void *keys, const void *values,
 extern "C" int oktin_qwen4_qsa_fused(const void *q, const void *keys, const void *values,
                                      const int64_t *rows, const uint8_t *valid, void *out,
                                      int n, int context, cudaStream_t stream) {
-    return fused_launch(q, keys, values, rows, valid, out, n, context, stream, n <= 8);
+    return fused_launch(q, keys, values, rows, valid, out, n, context, stream, n <= 8, 8);
 }
 
 // Dense grouped attention retains FP32 QK scores even for single-token decode.
 extern "C" int oktin_qwen4_qsa_fused_mode(const void *q, const void *keys, const void *values,
                                           const int64_t *rows, const uint8_t *valid, void *out,
-                                          int n, int context, int verify, cudaStream_t stream) {
-    return fused_launch(q, keys, values, rows, valid, out, n, context, stream, verify);
+                                          int n, int context, int verify, int ratio, cudaStream_t stream) {
+    return fused_launch(q, keys, values, rows, valid, out, n, context, stream, verify, ratio);
 }

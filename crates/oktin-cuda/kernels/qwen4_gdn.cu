@@ -167,9 +167,12 @@ int launch(const void *qkv, const float *decay, const float *beta, float *state,
           static_cast<__nv_bfloat16 *>(out), tokens, heads_k, heads_v, dim_v};
     auto s = static_cast<cudaStream_t>(stream);
 #ifdef OKTIN_THOR_GDN
-    if (!Replay && tokens >= 512 && tokens <= 4096 && heads_k == hk && heads_v == hv &&
+    if (!Replay && tokens >= 512 && tokens <= 4096 && heads_k == hk && (heads_v == 32 || heads_v == 48) &&
         dim_k == dk && dim_v == dv) {
-        prefill_recurrent<<<dim3(dv / v_rows, hv), dim3(32, pw), 0, s>>>(p);
+        if (heads_v == 32)
+            prefill_recurrent<32><<<dim3(dv / v_rows, 32), dim3(32, pw), 0, s>>>(p);
+        else
+            prefill_recurrent<48><<<dim3(dv / v_rows, 48), dim3(32, pw), 0, s>>>(p);
         return int(cudaGetLastError());
     }
 #endif

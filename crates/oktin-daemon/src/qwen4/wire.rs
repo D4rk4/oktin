@@ -3,8 +3,11 @@ use oktin_loader::json_min::{JsonValue as Value, parse_json};
 use std::collections::BTreeMap;
 use std::io;
 type Obj = BTreeMap<String, Value>;
-const NAME: &str = "Qwen/Qwen4-35B-A3B";
-const NAMES: [&str; 2] = [NAME, "RadixArk/Qwen4-35B-A3B-NVFP4"];
+const FLASH: [&str; 2] = [
+    "Qwen/Qwen3.8-Flash-Next",
+    "RadixArk/Qwen3.8-Flash-Next-NVFP4",
+];
+const NAMES: [&str; 2] = ["Qwen/Qwen4-35B-A3B", "RadixArk/Qwen4-35B-A3B-NVFP4"];
 
 pub(super) struct Output {
     tx: SyncSender<String>,
@@ -124,7 +127,7 @@ fn prompt(obj: &Obj, tok: &Tokenizer) -> Result<Vec<u32>, String> {
     let effort = if thinking {
         opts.get("reasoning_effort")
             .and_then(Value::as_str)
-            .unwrap_or("high")
+            .unwrap_or(if tok.is_flash() { "medium" } else { "high" })
     } else {
         "off"
     };
@@ -154,9 +157,11 @@ fn handle(
     cache: bool,
     shared: bool,
 ) -> Result<Option<String>, String> {
+    let names = if tok.is_flash() { FLASH } else { NAMES };
+    let root = names[0];
     let descriptor = |n: &str| {
         format!(
-            r#"{{"id":"{n}","object":"model","root":"{NAME}","created":0,"owned_by":"oktin","max_model_len":{ctx}}}"#
+            r#"{{"id":"{n}","object":"model","root":"{root}","created":0,"owned_by":"oktin","max_model_len":{ctx}}}"#
         )
     };
     if req.method == Method::Ping {
@@ -164,20 +169,20 @@ fn handle(
     }
     if req.method == Method::ModelsList {
         if let Some(n) = req.model {
-            if !NAMES.contains(&n.as_str()) {
+            if !names.contains(&n.as_str()) {
                 return Err("unknown model".into());
             }
             return Ok(Some(descriptor(&n)));
         }
         return Ok(Some(format!(
             r#"{{"object":"list","data":[{}]}}"#,
-            NAMES.map(descriptor).join(",")
+            names.map(descriptor).join(",")
         )));
     }
     let data = parse_json(req.prompt.as_deref().ok_or("missing request body")?)?;
     let obj = data.as_object().ok_or("expected JSON object")?;
-    let name = obj.get("model").and_then(Value::as_str).unwrap_or(NAME);
-    if !NAMES.contains(&name) {
+    let name = obj.get("model").and_then(Value::as_str).unwrap_or(root);
+    if !names.contains(&name) {
         return Err("unknown model".into());
     }
     if req.method == Method::Detokenize {
@@ -276,7 +281,7 @@ fn handle(
             .and_then(|v| v.get("include_usage"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        thinking: ids.last() == Some(&THINK),
+        thinking: ids.iter().rev().find(|&&id| id == THINK || id == FINISH) == Some(&THINK),
         reason: String::new(),
         content: String::new(),
         tail: Vec::new(),

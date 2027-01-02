@@ -1,5 +1,5 @@
 // Standalone GPU check for the exact conversion used by the grouped MMA path.
-// Build with nvcc -std=c++17 -arch=sm_XXX tests/blackwell.cu -o check.
+// Build with nvcc -std=c++17 -arch=sm_XXX tests/blackwell.cu -lcublasLt -o check.
 #define OKTIN_NVFP4_PREFILL_MMA
 #include "../kernels/nvfp4_moe.cu"
 #include <cstdio>

@@ -1,6 +1,9 @@
 // Decode path for the routed MLP of Qwen4 MoE. Keep ModelOpt weights
 // packed, and accumulate in FP32. Routing and the BF16 shared expert are external.
 #include <cuda_runtime.h>
+#ifdef OKTIN_NVFP4_PREFILL_MMA
+#include <cublasLt.h>
+#endif
 #include <stdint.h>
 #if CUDART_VERSION >= 11080
 #include <cuda_fp8.h>
@@ -297,6 +300,7 @@ __global__ void sum_routes(Batch p, const float *down) {
 
 #ifdef OKTIN_NVFP4_PREFILL_MMA
 #include "nvfp4_activation.cuh"
+#include "nvfp4_flash.cuh"
 #endif
 
 #ifdef OKTIN_TCGEN05
@@ -563,3 +567,5 @@ extern "C" int oktin_nvfp4_moe_tcgen05(const void *table, int count, const float
     return int(cudaSuccess);
 #endif
 }
+
+#include "nvfp4_lt.cuh"

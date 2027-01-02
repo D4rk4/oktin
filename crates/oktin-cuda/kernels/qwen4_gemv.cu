@@ -284,7 +284,7 @@ extern "C" int oktin_qwen4_logits(const void *x, const void *w, float *out, int 
                                   int rows, int hidden, void *stream) {
     if (!x || !w || !out || (uintptr_t(x) | uintptr_t(w)) % alignof(uint4) ||
         uintptr_t(out) % alignof(float) || tokens < 1 || tokens > 8 ||
-        rows < 65536 || rows % 16 || (hidden != 2048 && hidden != 4096))
+        rows < 65536 || rows % 16 || (hidden != 2048 && hidden != 2560 && hidden != 4096))
         return int(cudaErrorInvalidValue);
     return launch_gemm<16, false, float>(x, w, out, tokens, rows, hidden,
                                         static_cast<cudaStream_t>(stream));
