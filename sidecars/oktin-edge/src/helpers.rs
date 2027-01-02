@@ -1,12 +1,21 @@
 use super::*;
 
+pub(crate) fn derive_edge_session_scope(seed: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in seed.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3u64);
+    }
+    hash | (1u64 << 63)
+}
+
 pub(crate) fn build_sampling_config(body_str: &str, check_json_mode: bool) -> Vec<String> {
-    let mut samp_parts: Vec<String> = Vec::with_capacity(7);
+    let mut samp_parts: Vec<String> = Vec::with_capacity(8);
     let defaults = [
         ("temperature", "0.0"),
         ("top_p", "1.0"),
         ("top_k", "0"),
-        ("repeat_penalty", "1.12"),
+        ("repeat_penalty", "1.0"),
         ("seed", "0"),
     ];
     for (key, default_val) in defaults {
@@ -16,7 +25,9 @@ pub(crate) fn build_sampling_config(body_str: &str, check_json_mode: bool) -> Ve
             samp_parts.push(format!("{key}={default_val}"));
         }
     }
-    if let Some(max_tokens) = parse_num_field(body_str, "max_tokens") {
+    if let Some(max_tokens) = parse_num_field(body_str, "max_completion_tokens")
+        .or_else(|| parse_num_field(body_str, "max_tokens"))
+    {
         samp_parts.push(format!("max_tokens={max_tokens}"));
     }
     if parse_top_level_bool(body_str, "loop_guard") == Some(true) {
@@ -258,7 +269,7 @@ pub(crate) fn write_inference_failure(
             | "unsupported_modality"
             | "invalid_token",
         ) => (400, "Bad Request", "invalid_request_error"),
-        Some("busy") => (503, "Service Unavailable", "server_error"),
+        Some("busy" | "memory_pressure") => (503, "Service Unavailable", "server_error"),
         _ => (502, "Bad Gateway", "api_error"),
     };
     let code = failure.code.as_deref().unwrap_or("inference_error");
@@ -329,21 +340,231 @@ pub(crate) fn write_http_response(
     Ok(())
 }
 
+fn extract_balanced_slice(s: &str, open: char, close: char) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, ch) in s.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&s[..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_object_array_slice<'a>(
+    json: &'a str,
+    key: &str,
+    target_depth: usize,
+) -> Option<&'a str> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut str_start: Option<usize> = None;
+    for (i, ch) in json.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+                if depth == target_depth
+                    && let Some(start) = str_start.take()
+                    && &json[start..i] == key
+                {
+                    let after_key = json[i + 1..].trim_start();
+                    if let Some(after_colon) = after_key.strip_prefix(':') {
+                        let arr = after_colon.trim_start();
+                        if arr.starts_with('[') {
+                            return extract_balanced_slice(arr, '[', ']');
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                if depth == target_depth {
+                    str_start = Some(i + 1);
+                }
+            }
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_object_field_raw<'a>(json: &'a str, key: &str, target_depth: usize) -> Option<&'a str> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut str_start: Option<usize> = None;
+    for (i, ch) in json.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+                if depth == target_depth
+                    && let Some(start) = str_start.take()
+                    && &json[start..i] == key
+                {
+                    let after_key = json[i + 1..].trim_start();
+                    if let Some(after_colon) = after_key.strip_prefix(':') {
+                        return Some(after_colon.trim_start());
+                    }
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                if depth == target_depth {
+                    str_start = Some(i + 1);
+                }
+            }
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn format_assistant_tool_calls(obj: &str) -> Vec<String> {
+    let Some(arr) = extract_object_array_slice(obj, "tool_calls", 1) else {
+        return Vec::new();
+    };
+    let mut calls = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut obj_start: Option<usize> = None;
+    for (i, ch) in arr.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 1 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 1
+                    && let Some(start) = obj_start.take()
+                {
+                    let tc = &arr[start..=i];
+                    let func = extract_object_field_raw(tc, "function", 1)
+                        .and_then(|v| {
+                            v.starts_with('{')
+                                .then(|| extract_balanced_slice(v, '{', '}'))
+                                .flatten()
+                        })
+                        .unwrap_or(tc);
+                    if let Some(name) = extract_json_string(func, "name") {
+                        let args_json = if let Some(raw_args) =
+                            extract_object_field_raw(func, "arguments", 1)
+                        {
+                            if raw_args.starts_with('{') {
+                                extract_balanced_slice(raw_args, '{', '}')
+                                    .unwrap_or("{}")
+                                    .to_string()
+                            } else if raw_args.starts_with('"') {
+                                extract_json_string(func, "arguments")
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| "{}".to_string())
+                            } else {
+                                "{}".to_string()
+                            }
+                        } else {
+                            "{}".to_string()
+                        };
+                        calls.push(format!(
+                            "<tool_call>\n{{\"name\": \"{}\", \"arguments\": {args_json}}}\n</tool_call>",
+                            oktin_ipc::escape_json(&name)
+                        ));
+                    }
+                }
+            }
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    calls
+}
+
 pub(crate) fn extract_prompt_from_messages(json: &str) -> String {
     if let Some(p) = extract_json_string(json, "prompt") {
         return p;
     }
-    // Parse top-level `"messages": [...]` to preserve multi-turn history and system instructions
-    // without matching `"messages"` inside string literals.
-    // Single user-only turn returns raw content so `dispatch.rs` applies the model's native template.
+    // Parse top-level `"tools": [...]` (OpenAI function-calling schema) when present.
+    let tools_block = extract_object_array_slice(json, "tools", 1).and_then(|arr| {
+        let trimmed = arr.trim();
+        let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?.trim();
+        if inner.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n\
+             <tools>\n{trimmed}\n</tools>\n\n\
+             For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
+             <tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>"
+        ))
+    });
+    // Parse top-level `"messages": [...]` to preserve multi-turn history, system instructions,
+    // assistant `tool_calls`, and `role: "tool"` responses without matching literals inside strings.
     let mut turns: Vec<(String, String)> = Vec::new();
-    let msg_arr = {
-        let mut found = None;
+    let msg_arr = extract_object_array_slice(json, "messages", 1);
+    if let Some(arr) = msg_arr {
         let mut depth = 0usize;
         let mut in_str = false;
         let mut esc = false;
-        let mut str_start: Option<usize> = None;
-        for (i, ch) in json.char_indices() {
+        let mut obj_start: Option<usize> = None;
+        for (i, ch) in arr.char_indices() {
             if in_str {
                 if esc {
                     esc = false;
@@ -351,99 +572,80 @@ pub(crate) fn extract_prompt_from_messages(json: &str) -> String {
                     esc = true;
                 } else if ch == '"' {
                     in_str = false;
-                    if depth == 1
-                        && let Some(start) = str_start.take()
-                        && &json[start..i] == "messages"
-                    {
-                        let after_key = json[i + 1..].trim_start();
-                        if let Some(after_colon) = after_key.strip_prefix(':') {
-                            let arr = after_colon.trim_start();
-                            if arr.starts_with('[') {
-                                found = Some(arr);
-                                break;
-                            }
-                        }
-                    }
                 }
                 continue;
             }
             match ch {
-                '"' => {
-                    in_str = true;
+                '"' => in_str = true,
+                '{' => {
                     if depth == 1 {
-                        str_start = Some(i + 1);
+                        obj_start = Some(i);
+                    }
+                    depth += 1;
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 1
+                        && let Some(start) = obj_start.take()
+                    {
+                        let obj = &arr[start..=i];
+                        let role =
+                            extract_json_string(obj, "role").unwrap_or_else(|| "user".to_string());
+                        let mut content = extract_json_string(obj, "content")
+                            .or_else(|| extract_json_string(obj, "text"))
+                            .unwrap_or_default();
+                        if role.eq_ignore_ascii_case("assistant") {
+                            for tc in format_assistant_tool_calls(obj) {
+                                if !content.is_empty() {
+                                    content.push('\n');
+                                }
+                                content.push_str(&tc);
+                            }
+                        }
+                        if let Some(img_url) = extract_json_string(obj, "url")
+                            && img_url.starts_with("data:image/")
+                        {
+                            if !content.is_empty() {
+                                content.push('\n');
+                            }
+                            content.push_str("[image:");
+                            content.push_str(&img_url);
+                            content.push(']');
+                        }
+                        if !content.is_empty() {
+                            if role.eq_ignore_ascii_case("tool") {
+                                turns.push((
+                                    "user".to_string(),
+                                    format!("<tool_response>\n{content}\n</tool_response>"),
+                                ));
+                            } else {
+                                turns.push((role, content));
+                            }
+                        }
                     }
                 }
-                '{' | '[' => depth += 1,
-                '}' | ']' => depth = depth.saturating_sub(1),
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
                 _ => {}
             }
         }
-        found
-    };
-    if let Some(arr) = msg_arr {
+    }
+    if let Some(block) = tools_block {
+        if let Some((_, sys_content)) = turns
+            .iter_mut()
+            .find(|(role, _)| role.eq_ignore_ascii_case("system"))
         {
-            {
-                let mut depth = 0usize;
-                let mut in_str = false;
-                let mut esc = false;
-                let mut obj_start: Option<usize> = None;
-                for (i, ch) in arr.char_indices() {
-                    if in_str {
-                        if esc {
-                            esc = false;
-                        } else if ch == '\\' {
-                            esc = true;
-                        } else if ch == '"' {
-                            in_str = false;
-                        }
-                        continue;
-                    }
-                    match ch {
-                        '"' => in_str = true,
-                        '{' => {
-                            if depth == 1 {
-                                obj_start = Some(i);
-                            }
-                            depth += 1;
-                        }
-                        '}' => {
-                            depth = depth.saturating_sub(1);
-                            if depth == 1
-                                && let Some(start) = obj_start.take()
-                            {
-                                let obj = &arr[start..=i];
-                                let role = extract_json_string(obj, "role")
-                                    .unwrap_or_else(|| "user".to_string());
-                                let mut content = extract_json_string(obj, "content")
-                                    .or_else(|| extract_json_string(obj, "text"))
-                                    .unwrap_or_default();
-                                if let Some(img_url) = extract_json_string(obj, "url")
-                                    && img_url.starts_with("data:image/")
-                                {
-                                    if !content.is_empty() {
-                                        content.push('\n');
-                                    }
-                                    content.push_str("[image:");
-                                    content.push_str(&img_url);
-                                    content.push(']');
-                                }
-                                if !content.is_empty() {
-                                    turns.push((role, content));
-                                }
-                            }
-                        }
-                        '[' => depth += 1,
-                        ']' => {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            if !sys_content.is_empty() {
+                sys_content.push_str("\n\n");
             }
+            sys_content.push_str(&block);
+        } else {
+            turns.insert(0, ("system".to_string(), block));
         }
     }
     if turns.len() == 1 && turns[0].0.eq_ignore_ascii_case("user") {
@@ -1181,5 +1383,49 @@ mod tests {
         assert!(gw.check_rate_limit("t1", 2.0));
         // 3rd rapid request should be rejected
         assert!(!gw.check_rate_limit("t1", 2.0));
+    }
+
+    #[test]
+    fn test_sampling_defaults_and_max_completion_tokens() {
+        let cfg = build_sampling_config(r#"{"max_completion_tokens":4096}"#, true);
+        assert!(cfg.iter().any(|s| s == "repeat_penalty=1.0"));
+        assert!(cfg.iter().any(|s| s == "max_tokens=4096"));
+
+        let override_cfg =
+            build_sampling_config(r#"{"repeat_penalty":1.15,"max_tokens":512}"#, false);
+        assert!(override_cfg.iter().any(|s| s == "repeat_penalty=1.15"));
+        assert!(override_cfg.iter().any(|s| s == "max_tokens=512"));
+    }
+
+    #[test]
+    fn test_extract_prompt_with_tools_and_tool_messages() {
+        let body = r#"{
+            "tools": [{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],
+            "messages": [
+                {"role":"user","content":"Check main.rs"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"main.rs\"}"}}]},
+                {"role":"tool","tool_call_id":"c1","content":"fn main() {}"}
+            ]
+        }"#;
+        let prompt = extract_prompt_from_messages(body);
+        assert!(prompt.starts_with("<|im_start|>system\n"));
+        assert!(prompt.contains("<tools>"));
+        assert!(prompt.contains("\"name\":\"read_file\""));
+        assert!(prompt.contains("<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\":\"main.rs\"}}\n</tool_call>"));
+        assert!(prompt.contains(
+            "<|im_start|>user\n<tool_response>\nfn main() {}\n</tool_response><|im_end|>"
+        ));
+        assert!(prompt.ends_with("<|im_start|>assistant\n"));
+    }
+
+    #[test]
+    fn test_derive_edge_session_scope_isolated_and_high_bit_set() {
+        let a1 = derive_edge_session_scope("tenant-a");
+        let a2 = derive_edge_session_scope("tenant-a");
+        let b = derive_edge_session_scope("tenant-b");
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
+        assert_ne!(a1 & (1u64 << 63), 0);
+        assert_ne!(b & (1u64 << 63), 0);
     }
 }

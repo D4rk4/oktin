@@ -121,39 +121,148 @@ pub(crate) const DEFAULT_REPETITION_WINDOW: usize = 128;
 
 pub use oktin_backend::math::{SamplingConfig, sample_logits};
 
-/// Returns the number of worker threads used for CPU inference.
-///
-/// Reserves 1 physical core for OS/desktop responsiveness on 4+ core machines (`cores - 1`)
-/// to avoid compositor stutter without giving up decode bandwidth. Override with `OKTIN_THREADS=<n>`.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static MAX_POOL_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the maximum number of threads spawned in the CPU pool.
+pub fn max_pool_threads() -> usize {
+    let _ = cpu_pool();
+    let max = MAX_POOL_WORKERS.load(Ordering::Relaxed);
+    if max > 0 {
+        max
+    } else {
+        rayon::current_num_threads().max(1)
+    }
+}
+
+/// Returns the currently active worker target controlled by the Elastic Governor.
+pub fn active_workers() -> usize {
+    let max = max_pool_threads();
+    let cur = ACTIVE_WORKERS.load(Ordering::Relaxed);
+    if cur == 0 { max } else { cur.clamp(1, max) }
+}
+
+/// Dynamically adjusts the live active worker budget without respawning threads.
+pub fn set_active_workers(n: usize) {
+    let max = max_pool_threads();
+    ACTIVE_WORKERS.store(n.clamp(1, max), Ordering::Relaxed);
+}
+
+/// Returns the number of worker threads currently active for CPU inference.
 pub fn cpu_threads() -> usize {
-    cpu_pool()
-        .map(|p| p.current_num_threads())
-        .unwrap_or_else(rayon::current_num_threads)
+    active_workers()
+}
+
+/// Parses comma-separated logical CPU IDs from `OKTIN_CPU_ORDER` (e.g., `"4,5,6,7"`).
+/// Ignores whitespace, empty segments, and invalid entries.
+pub(crate) fn parse_cpu_order(raw: &str) -> Vec<usize> {
+    raw.split(',')
+        .filter_map(|tok| tok.trim().parse::<usize>().ok())
+        .collect()
+}
+
+/// Orders heterogeneous CPU IDs with highest `cpu_capacity` (big/P-cores) first.
+/// Returns an empty `Vec` when capacities are homogeneous or fewer than 2 valid entries exist.
+pub(crate) fn parse_cpu_capacity_entries(entries: &[(usize, &str)]) -> Vec<usize> {
+    let mut parsed: Vec<(usize, u64)> = entries
+        .iter()
+        .filter_map(|&(cpu_id, raw)| {
+            let cap = raw.trim().parse::<u64>().ok()?;
+            (cap > 0).then_some((cpu_id, cap))
+        })
+        .collect();
+    if parsed.len() < 2 {
+        return Vec::new();
+    }
+    let first = parsed[0].1;
+    if parsed.iter().all(|&(_, cap)| cap == first) {
+        return Vec::new();
+    }
+    parsed.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    parsed.into_iter().map(|(cpu_id, _)| cpu_id).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_cpu_capacity_order() -> Vec<usize> {
+    let Ok(read_dir) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return Vec::new();
+    };
+    let mut raw_entries: Vec<(usize, String)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(cpu_str) = name_str.strip_prefix("cpu") else {
+            continue;
+        };
+        let Ok(cpu_id) = cpu_str.parse::<usize>() else {
+            continue;
+        };
+        if let Ok(cap) = std::fs::read_to_string(entry.path().join("cpu_capacity")) {
+            raw_entries.push((cpu_id, cap));
+        }
+    }
+    let refs: Vec<(usize, &str)> = raw_entries
+        .iter()
+        .map(|(id, s)| (*id, s.as_str()))
+        .collect();
+    parse_cpu_capacity_entries(&refs)
 }
 
 pub(crate) fn cpu_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
+        let mut cpu_order = std::env::var("OKTIN_CPU_ORDER")
+            .ok()
+            .map(|s| parse_cpu_order(&s))
+            .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        if cpu_order.is_empty() {
+            cpu_order = detect_linux_cpu_capacity_order();
+        }
+        let (cores, is_heterogeneous) = physical_cores_info();
+        let default_active = if is_heterogeneous {
+            cores.max(1)
+        } else if cores >= 4 {
+            cores - 1
+        } else {
+            cores.max(1)
+        };
         let n = std::env::var("OKTIN_THREADS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or_else(|| {
-                let (cores, is_heterogeneous) = physical_cores_info();
-                // On hybrid P/E-core CPUs, use full P-core count (E-cores handle OS/compositor).
-                if is_heterogeneous {
-                    cores.max(1)
-                } else if cores >= 4 {
-                    cores - 1
-                } else {
-                    cores.max(1)
+            .unwrap_or(default_active);
+        MAX_POOL_WORKERS.store(n.max(1), Ordering::Relaxed);
+        ACTIVE_WORKERS.store(n.max(1), Ordering::Relaxed);
+        let mut builder = rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("oktin-cpu-{i}"));
+        #[cfg(target_os = "linux")]
+        if !cpu_order.is_empty() {
+            builder = builder.start_handler(move |idx| {
+                const CPU_SET_WORDS: usize = 16; // 1024 CPUs (128 B Linux cpu_set_t)
+                const MAX_CPUS: usize = CPU_SET_WORDS * 64;
+                unsafe extern "C" {
+                    fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+                }
+                let target_cpu = cpu_order[idx % cpu_order.len()];
+                if target_cpu < MAX_CPUS {
+                    let mut mask = [0u64; CPU_SET_WORDS];
+                    mask[target_cpu / 64] = 1u64 << (target_cpu % 64);
+                    // SAFETY: `mask` is 128-byte initialized POD; `pid = 0` targets only the calling worker thread.
+                    unsafe {
+                        let _ = sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr());
+                    }
                 }
             });
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .thread_name(|i| format!("oktin-cpu-{i}"))
-            .build()
-            .ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = cpu_order;
+        builder.build().ok()
     })
     .as_ref()
 }
@@ -311,4 +420,33 @@ pub(crate) fn has_avx2_fma() -> bool {
     *FLAG.get_or_init(|| {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_cpu_capacity_entries, parse_cpu_order};
+
+    #[test]
+    fn parse_cpu_order_handles_whitespace_and_invalid_entries() {
+        assert_eq!(parse_cpu_order("4, 5,6 ,7"), vec![4, 5, 6, 7]);
+        assert_eq!(parse_cpu_order("0,,bad,-1,3"), vec![0, 3]);
+        assert!(parse_cpu_order("   ").is_empty());
+    }
+
+    #[test]
+    fn parse_cpu_capacity_orders_big_cores_first_and_skips_homogeneous() {
+        let hybrid = [
+            (0, "428\n"),
+            (1, "428"),
+            (4, "1024\n"),
+            (5, "1024"),
+            (6, "bad"),
+        ];
+        assert_eq!(parse_cpu_capacity_entries(&hybrid), vec![4, 5, 0, 1]);
+
+        let homogeneous = [(0, "1024"), (1, "1024"), (2, "1024")];
+        assert!(parse_cpu_capacity_entries(&homogeneous).is_empty());
+        assert!(parse_cpu_capacity_entries(&[(0, "1024")]).is_empty());
+        assert!(parse_cpu_capacity_entries(&[]).is_empty());
+    }
 }

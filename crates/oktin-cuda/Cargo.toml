@@ -11,6 +11,11 @@ description = "Clean-room CUDA backend for Oktin targeting NVIDIA GPUs (sm_75+) 
 default = []
 cuda = ["dep:oktin-backend", "dep:oktin-protocol", "dep:oktin-quant", "dep:oktin-scheduler", "dep:rayon"]
 nvrtc = ["cuda"]
+cuda-sm75-marlin = ["cuda"]
+cuda-sm120 = ["cuda"]
+cuda-turbo-block32 = ["cuda"]
+spec-experimental = []
+trellis-mul1 = ["cuda", "oktin-quant/trellis-mul1"]
 
 [dependencies]
 oktin-backend = { path = "../oktin-backend", optional = true }

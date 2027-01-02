@@ -457,3 +457,114 @@ kernel void argmax_sample_f32(
     }
     if (tid == 0u) out_idx[0] = s_idx[0];
 }
+
+// ============================================================================
+// PLAN-009: Online-softmax Flash-Decoding attention (P-027, P-038) & 2-pass argmax
+// ============================================================================
+
+kernel void fa_vec_decode_f32(
+    device const float* q           [[buffer(0)]],
+    device const float* k_cache     [[buffer(1)]],
+    device const float* v_cache     [[buffer(2)]],
+    device float* out_y             [[buffer(3)]],
+    constant uint& num_heads        [[buffer(4)]],
+    constant uint& num_kv_heads     [[buffer(5)]],
+    constant uint& head_dim         [[buffer(6)]],
+    constant uint& seq_len          [[buffer(7)]],
+    constant float& scale           [[buffer(8)]],
+    uint h                          [[threadgroup_position_in_grid]],
+    uint d                          [[thread_index_in_threadgroup]]
+) {
+    if (h >= num_heads || d >= head_dim) return;
+    uint kv_group = max(1u, num_heads / max(1u, num_kv_heads));
+    uint kv_h = h / kv_group;
+    uint kv_dim = num_kv_heads * head_dim;
+    device const float* qh = q + (size_t)h * head_dim;
+
+    // Single-pass online normalizer softmax (Milakov & Gimelshein, 2018).
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    float acc = 0.0f;
+    for (uint p = 0u; p < seq_len; ++p) {
+        device const float* kh = k_cache + (size_t)p * kv_dim + (size_t)kv_h * head_dim;
+        device const float* vh = v_cache + (size_t)p * kv_dim + (size_t)kv_h * head_dim;
+        float dot = 0.0f;
+        for (uint i = 0u; i < head_dim; ++i) dot = fma(qh[i], kh[i], dot);
+        float s = dot * scale;
+        float new_max = max(running_max, s);
+        float alpha = (running_sum > 0.0f) ? exp(running_max - new_max) : 0.0f;
+        float w = exp(s - new_max);
+        acc = fma(w, vh[d], acc * alpha);
+        running_sum = fma(running_sum, alpha, w);
+        running_max = new_max;
+    }
+    out_y[(size_t)h * head_dim + d] = (running_sum > 0.0f) ? (acc / running_sum) : 0.0f;
+}
+
+kernel void argmax_stage1_f32(
+    device const float* logits      [[buffer(0)]],
+    device float* partial_vals      [[buffer(1)]],
+    device uint* partial_idxs       [[buffer(2)]],
+    constant uint& vocab_size       [[buffer(3)]],
+    uint tg                         [[threadgroup_position_in_grid]],
+    uint num_tgs                    [[threadgroups_per_grid]],
+    uint tid                        [[thread_index_in_threadgroup]]
+) {
+    threadgroup float s_val[256];
+    threadgroup uint s_idx[256];
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    uint stride_grid = num_tgs * 256u;
+    for (uint i = tg * 256u + tid; i < vocab_size; i += stride_grid) {
+        float v = logits[i];
+        if (!isnan(v) && !isinf(v) && v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride && s_val[tid + stride] > s_val[tid]) {
+            s_val[tid] = s_val[tid + stride];
+            s_idx[tid] = s_idx[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        partial_vals[tg] = s_val[0];
+        partial_idxs[tg] = s_idx[0];
+    }
+}
+
+kernel void argmax_stage2_f32(
+    device const float* partial_vals [[buffer(0)]],
+    device const uint* partial_idxs  [[buffer(1)]],
+    device uint* out_token_id        [[buffer(2)]],
+    constant uint& count             [[buffer(3)]],
+    uint tid                         [[thread_index_in_threadgroup]]
+) {
+    threadgroup float s_val[256];
+    threadgroup uint s_idx[256];
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    for (uint i = tid; i < count; i += 256u) {
+        float v = partial_vals[i];
+        if (!isnan(v) && !isinf(v) && v > best_v) {
+            best_v = v;
+            best_i = partial_idxs[i];
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride && s_val[tid + stride] > s_val[tid]) {
+            s_val[tid] = s_val[tid + stride];
+            s_idx[tid] = s_idx[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) out_token_id[0] = s_idx[0];
+}

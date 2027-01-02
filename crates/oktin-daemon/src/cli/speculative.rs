@@ -5,6 +5,7 @@ use std::process::Command;
 pub struct Speculation {
     pub mode: Option<Mode>,
     pub ngram: bool,
+    pub auto: bool,
     pub draft: Option<String>,
     pub lookahead: Option<usize>,
     pub adaptive: bool,
@@ -41,23 +42,29 @@ impl Speculation {
                 _ => {}
             }
         }
-        let (ngram, draft) = match mode {
-            None => (ngram, path),
-            Some(Mode::Off) => (false, None),
-            Some(Mode::Ngram) => (true, None),
+        let (ngram, auto, draft) = match mode {
+            None => (ngram, false, path),
+            Some(Mode::Off) => (false, false, None),
+            Some(Mode::Auto) => {
+                adaptive = true;
+                (false, true, None)
+            }
+            Some(Mode::Ngram) => (true, false, None),
             Some(Mode::Draft) => (
+                false,
                 false,
                 Some(path.ok_or("--speculative draft requires --draft-model <path>")?),
             ),
             Some(Mode::Mtp | Mode::Dflash2) => {
                 return Err(
-                    "the daemon supports --speculative off, ngram or draft. Use a compatible worker for mtp or dflash2",
+                    "the daemon supports --speculative off, auto, ngram or draft. Use a compatible worker for mtp or dflash2",
                 );
             }
         };
         Ok(Self {
             mode,
             ngram,
+            auto,
             draft,
             lookahead,
             adaptive,

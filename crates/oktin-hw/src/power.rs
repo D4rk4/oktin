@@ -1,7 +1,7 @@
 //! Cross-platform power, energy (RAPL / NVML), and thermal telemetry helpers.
 //! Pure standard library — zero extra crate dependencies.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::fs;
 use std::process::Command;
 
@@ -44,7 +44,7 @@ pub fn read_cpu_rapl_energy_uj() -> Option<u64> {
 
 /// Reads the hottest readable thermal zone from `/sys/class/thermal/thermal_zone*/temp`.
 pub fn read_cpu_temp_c() -> Option<f64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let entries = fs::read_dir("/sys/class/thermal").ok()?;
         let mut max_c: Option<f64> = None;
@@ -64,7 +64,7 @@ pub fn read_cpu_temp_c() -> Option<f64> {
         }
         max_c
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         None
     }

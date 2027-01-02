@@ -6,7 +6,7 @@
 use crate::HardwareProfile;
 use crate::backend::{MetalPreflight, RocmPreflight, VulkanPreflight, is_unified_memory_host};
 use crate::governor::{CoreTopology, GovernorMode, detect_core_topology};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::fs;
 use std::path::Path;
 
@@ -118,6 +118,7 @@ pub fn parse_io_uring_disabled(contents: Option<&str>) -> bool {
 }
 
 /// Detects whether Linux `io_uring` is enabled for unprivileged processes.
+/// Always returns `false` on Android because app seccomp filters block `io_uring_setup`.
 pub fn detect_io_uring_usable() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -132,7 +133,7 @@ pub fn detect_io_uring_usable() -> bool {
 
 /// Reads the container cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`) limit in bytes.
 pub fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         for path in [
             "/sys/fs/cgroup/memory.max",
@@ -285,7 +286,7 @@ pub fn detect_page_size() -> usize {
 }
 
 pub fn detect_storage_class_linux() -> (StorageClass, usize) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(entries) = fs::read_dir("/sys/block") {
             for entry in entries.flatten() {
@@ -310,6 +311,9 @@ pub fn detect_storage_class_linux() -> (StorageClass, usize) {
                         .and_then(|s| s.trim().parse::<u8>().ok())
                         .unwrap_or(1);
                     if rot == 0 {
+                        if cfg!(target_os = "android") {
+                            return (StorageClass::Ufs, sector);
+                        }
                         return (StorageClass::SataSsd, sector);
                     }
                 }
@@ -370,7 +374,7 @@ pub(crate) fn parse_windows_physical_disk_csv(csv: &str) -> (StorageClass, usize
 }
 
 pub fn detect_storage_class() -> (StorageClass, usize) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         detect_storage_class_linux()
     }
@@ -403,7 +407,12 @@ pub fn detect_storage_class() -> (StorageClass, usize) {
             (StorageClass::SataSsd, 4096)
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "windows",
+        target_os = "macos"
+    )))]
     {
         (StorageClass::Unknown, 4096)
     }

@@ -684,6 +684,30 @@ unsafe extern "C" {
         head_dim: i32,
         seed: u64,
     ) -> i32;
+    #[cfg(feature = "cuda-turbo-block32")]
+    pub fn oktin_gqa_attention_kv_turbo_block32(
+        d_q_rot: *const f32,
+        d_k_blocks: *const c_void,
+        d_v_blocks: *const c_void,
+        d_out: *mut f32,
+        seq_len: i32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        scale: f32,
+    ) -> i32;
+    pub fn oktin_launch_deltanet_recurrent_step_f32(
+        d_state: *mut f32,
+        d_q: *const f32,
+        d_k: *const f32,
+        d_v: *const f32,
+        d_a_raw: *const f32,
+        d_b_raw: *const f32,
+        d_a_log: *const f32,
+        d_dt_bias: *const f32,
+        num_heads: i32,
+        head_dim: i32,
+        d_out: *mut f32,
+    ) -> i32;
     pub fn oktin_geglu_tanh_mul(
         d_gate: *const f32,
         d_up: *const f32,

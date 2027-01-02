@@ -638,12 +638,36 @@ mod ffi {
             head_dim: i32,
             d_out: *mut f32,
         ) -> i32;
+
+        #[cfg(feature = "trellis-mul1")]
+        pub fn oktin_mul1_gemv_dp4a(
+            d_states: *const u32,
+            d_scales: *const f32,
+            d_q_act: *const i8,
+            act_scale: f32,
+            d_out: *mut f32,
+            out_dim: i32,
+            in_dim: i32,
+            apply_deferred_bias: i32,
+        ) -> i32;
     }
 }
 
 pub struct CudaDevice {
     pub info: CudaDeviceInfo,
     pub budget: VramBudget,
+}
+
+/// Parameters for [`CudaDevice::mul1_gemv_dp4a`].
+#[cfg(all(feature = "cuda", feature = "trellis-mul1"))]
+pub struct Mul1GemvParams<'a> {
+    pub states: &'a [u32],
+    pub scales: &'a [f32],
+    pub q_act: &'a [i8],
+    pub act_scale: f32,
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub apply_deferred_bias: bool,
 }
 
 /// Parameters for [`CudaDevice::gqa_attention_kv`].
@@ -673,6 +697,70 @@ impl CudaDevice {
         #[cfg(feature = "cuda")]
         unsafe {
             let _ = ffi::oktin_cuda_reset_device();
+        }
+    }
+
+    /// Parameters for [`CudaDevice::mul1_gemv_dp4a`].
+    #[cfg(all(feature = "cuda", feature = "trellis-mul1"))]
+    pub fn mul1_gemv_dp4a(&self, params: Mul1GemvParams<'_>) -> Result<Vec<f32>, CudaError> {
+        use crate::resident::DeviceBuf;
+        use std::ffi::c_void;
+        let Mul1GemvParams {
+            states,
+            scales,
+            q_act,
+            act_scale,
+            out_dim,
+            in_dim,
+            apply_deferred_bias,
+        } = params;
+        if out_dim == 0 || in_dim == 0 || !out_dim.is_multiple_of(16) || !in_dim.is_multiple_of(16)
+        {
+            return Err(CudaError::KernelError(-1));
+        }
+        let n_tiles = (out_dim / 16) * (in_dim / 16);
+        if states.len() != n_tiles * 64 || scales.len() != n_tiles || q_act.len() != in_dim {
+            return Err(CudaError::KernelError(-1));
+        }
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            let d_states = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                states.as_ptr() as *const u8,
+                std::mem::size_of_val(states),
+            ))?;
+            let d_scales = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                scales.as_ptr() as *const u8,
+                std::mem::size_of_val(scales),
+            ))?;
+            let d_q_act = DeviceBuf::upload_bytes(std::slice::from_raw_parts(
+                q_act.as_ptr() as *const u8,
+                std::mem::size_of_val(q_act),
+            ))?;
+            let d_out = DeviceBuf::alloc(out_dim * std::mem::size_of::<f32>())?;
+            chk(ffi::oktin_mul1_gemv_dp4a(
+                d_states.as_ptr() as *const u32,
+                d_scales.as_f32_ptr(),
+                d_q_act.as_ptr() as *const i8,
+                act_scale,
+                d_out.as_f32_ptr(),
+                out_dim as i32,
+                in_dim as i32,
+                i32::from(apply_deferred_bias),
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+            let mut out = vec![0.0f32; out_dim];
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                out.as_mut_ptr() as *mut c_void,
+                d_out.as_ptr(),
+                out_dim * std::mem::size_of::<f32>(),
+            ))?;
+            Ok(out)
         }
     }
 
@@ -1688,5 +1776,96 @@ mod tests {
             dn_state_max_diff < 1e-4,
             "deltanet state max_abs_diff {dn_state_max_diff:.3e} >= 1e-4"
         );
+    }
+
+    #[cfg(all(test, feature = "cuda", feature = "trellis-mul1"))]
+    #[test]
+    fn test_cuda_mul1_gemv_dp4a_live_parity() {
+        use oktin_quant::trellis_mul1::{
+            MUL1_DEFERRED_BIAS, mul1_decode_quad_i8, mul1_encode_tile_16x16,
+        };
+
+        let dev = CudaDevice::new(256).expect("CUDA GPU required for live mul1 parity test");
+        let out_dim = 32usize;
+        let in_dim = 48usize;
+        let n_tiles_r = out_dim / 16;
+        let n_tiles_k = in_dim / 16;
+        let n_tiles = n_tiles_r * n_tiles_k;
+
+        let mut states = vec![0u32; n_tiles * 64];
+        let mut scales = vec![0.0f32; n_tiles];
+        for tr in 0..n_tiles_r {
+            for tk in 0..n_tiles_k {
+                let tile_idx = tr * n_tiles_k + tk;
+                let mut w = [0.0f32; 256];
+                for (i, slot) in w.iter_mut().enumerate() {
+                    *slot = (((tile_idx * 256 + i) as f32) * 0.17 + 0.3).sin() * 0.85;
+                }
+                let (st, sc) = mul1_encode_tile_16x16(&w, 16);
+                states[tile_idx * 64..(tile_idx + 1) * 64].copy_from_slice(&st);
+                scales[tile_idx] = sc;
+            }
+        }
+        let q_act: Vec<i8> = (0..in_dim)
+            .map(|i| (((i as f32) * 0.29 - 0.7).cos() * 115.0).round() as i8)
+            .collect();
+        let act_scale = 0.0125f32;
+
+        for apply_bias in [false, true] {
+            let gpu_out = dev
+                .mul1_gemv_dp4a(Mul1GemvParams {
+                    states: &states,
+                    scales: &scales,
+                    q_act: &q_act,
+                    act_scale,
+                    out_dim,
+                    in_dim,
+                    apply_deferred_bias: apply_bias,
+                })
+                .expect("mul1_gemv_dp4a failed on GPU");
+
+            let mut cpu_out = vec![0.0f32; out_dim];
+            for (row, out_slot) in cpu_out.iter_mut().enumerate() {
+                let tr = row / 16;
+                let sub_row = row & 15;
+                let mut acc = 0.0f32;
+                for tk in 0..n_tiles_k {
+                    let tile_idx = tr * n_tiles_k + tk;
+                    let row_st = &states[tile_idx * 64 + sub_row * 4..][..4];
+                    let act_slice = &q_act[tk * 16..][..16];
+                    let mut tile_acc = 0i32;
+                    let mut act_sum = 0i32;
+                    for (g, &st) in row_st.iter().enumerate() {
+                        let (_, q) = mul1_decode_quad_i8(st);
+                        for j in 0..4 {
+                            let a = act_slice[g * 4 + j] as i32;
+                            tile_acc += (q[j] as i32) * a;
+                            act_sum += a;
+                        }
+                    }
+                    let mut v = tile_acc as f32;
+                    if apply_bias {
+                        v -= MUL1_DEFERRED_BIAS * (act_sum as f32);
+                    }
+                    acc += v * (scales[tile_idx] / 127.0) * act_scale;
+                }
+                *out_slot = acc;
+            }
+
+            // Ensure rows inside the same tile are NOT collapsed to identical values.
+            assert!(
+                (cpu_out[0] - cpu_out[1]).abs() > 1e-4,
+                "test fixture rows unexpectedly identical"
+            );
+            let max_abs = gpu_out
+                .iter()
+                .zip(cpu_out.iter())
+                .map(|(g, c)| (g - c).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs < 1e-4,
+                "mul1_gemv_dp4a parity failed (apply_bias={apply_bias}): max_abs={max_abs:.3e}"
+            );
+        }
     }
 }

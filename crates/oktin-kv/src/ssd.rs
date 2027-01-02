@@ -24,19 +24,61 @@ use std::time::SystemTime;
 const STORE_DIR: &str = "oktin-ssd-v1";
 const LOCK_FILE: &str = ".lock";
 const MAGIC: &[u8; 8] = b"OKKVSSD1";
-const VERSION: u32 = 1;
+const VERSION: u16 = 1;
+const FLAG_EXS1: u16 = 1 << 0;
+const FLAG_AEAD: u16 = 1 << 1;
+const KNOWN_FLAGS: u16 = FLAG_EXS1 | FLAG_AEAD;
 const HEADER_PREFIX_LEN: usize = 108;
 const HEADER_LEN: usize = HEADER_PREFIX_LEN + 32;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "ssd-aead")]
+static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
 type SnapshotEntry = (SystemTime, PathBuf, u64);
 
-/// A persistent prefix cache sharing its directory quota with all namespaces.
+#[cfg(feature = "ssd-aead")]
+pub mod aead {
+    pub use crate::ssd_aead::*;
+}
+
+/// Handle for an in-flight asynchronous layer-wise SSD prefetch (`P-063`).
+pub struct SsdPrefetchHandle {
+    rx: std::sync::mpsc::Receiver<Option<(usize, Vec<u8>)>>,
+}
+
+impl SsdPrefetchHandle {
+    /// Blocks until the prefetched snapshot is ready.
+    pub fn wait(self) -> Option<(usize, Vec<u8>)> {
+        self.rx.recv().ok().flatten()
+    }
+
+    /// Non-blocking poll for the prefetched snapshot.
+    pub fn try_take(&self) -> Option<Option<(usize, Vec<u8>)>> {
+        self.rx.try_recv().ok()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn advise_dontneed(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `file.as_raw_fd()` is a live open descriptor owned by `file`.
+    // `POSIX_FADV_DONTNEED` is an advisory kernel hint that drops clean page-cache pages
+    // to prevent double-buffering with Oktin's `Warm` RAM tier (`CR-01`).
+    unsafe {
+        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_dontneed(_file: &File) {}
 pub struct SsdCache {
     warm: std::sync::Mutex<crate::warm::Warm>,
     dir: PathBuf,
     namespace: [u8; 32],
     block_size: usize,
     block_bytes: usize,
+    #[cfg(feature = "ssd-aead")]
+    aead_key: Option<crate::ssd_aead::PartitionKey>,
+    _active_lease: Option<SsdActiveLease>,
 }
 
 impl SsdCache {
@@ -64,12 +106,17 @@ impl SsdCache {
         let mut hasher = Sha256::new();
         hasher.update(b"oktin-ssd-namespace-v1\0");
         hasher.update(namespace);
+        let _ = reap_stale_pending_files(&store_dir);
+        let active_lease = SsdActiveLease::acquire(&store_dir).ok();
         let cache = Self {
             warm: Default::default(),
             dir: store_dir,
             namespace: hasher.finalize().into(),
             block_size,
             block_bytes,
+            #[cfg(feature = "ssd-aead")]
+            aead_key: None,
+            _active_lease: active_lease,
         };
         cache.initialize(quota_bytes)?;
         Ok(cache)
@@ -96,11 +143,37 @@ impl SsdCache {
         freed
     }
 
+    /// Installs a per-partition RFC 8439 ChaCha20-Poly1305 key (`--features ssd-aead`).
+    #[cfg(feature = "ssd-aead")]
+    pub fn set_aead_key(&mut self, key: crate::ssd_aead::PartitionKey) {
+        self.aead_key = Some(key);
+    }
+
+    /// Cryptographically shreds the active partition key in `O(1)` and clears `Warm` RAM.
+    #[cfg(feature = "ssd-aead")]
+    pub fn shred_aead_key(&mut self) {
+        if let Some(ref mut key) = self.aead_key {
+            key.shred();
+        }
+        self.trim_ram();
+    }
+
     fn initialize(&self, quota: u64) -> io::Result<()> {
         let mut lock = self.lock()?;
         self.clean_temps()?;
         self.evict_to(quota)?;
         write_quota(&mut lock, quota)
+    }
+
+    /// Spawns a background prefetch for `tokens` so layer `l+1` disk I/O overlaps with layer `l`
+    /// compute (`P-063`). Returns a handle whose `wait()` yields the longest valid prefix.
+    pub fn prefetch_async(self: &std::sync::Arc<Self>, tokens: Vec<u32>) -> SsdPrefetchHandle {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let cache = std::sync::Arc::clone(self);
+        std::thread::spawn(move || {
+            let _ = tx.send(cache.load(&tokens));
+        });
+        SsdPrefetchHandle { rx }
     }
 
     /// Loads the longest valid saved block-aligned prefix of `tokens`.
@@ -167,14 +240,65 @@ impl SsdCache {
         self.append(tokens, 0, payload)
     }
 
+    /// Saves a snapshot with explicit rotation metadata (`CR-09`).
+    /// Propagates `is_rotated` into [`prepare_ssd_payload`] so orthogonally rotated
+    /// `TurboQuant` payloads bypass `EXS1` exponent-byte-split RLE, while non-rotated
+    /// compressible payloads are written as `EXS1` on disk and decompressed on load.
+    pub fn save_with_rotation(
+        &self,
+        tokens: &[u32],
+        payload: &[u8],
+        is_rotated: bool,
+    ) -> io::Result<()> {
+        let (prepared, compressed) = prepare_ssd_payload(payload, is_rotated);
+        let flags = if compressed { FLAG_EXS1 } else { 0 };
+        self.append_with_disk_bytes(tokens, 0, payload, &prepared, flags)
+    }
+
     /// Store the newly computed blocks after an existing aligned prefix.
     /// A missing or evicted ancestor invalidates only the dependent suffix.
     pub fn append(&self, tokens: &[u32], start: usize, payload: &[u8]) -> io::Result<()> {
+        self.append_with_disk_bytes(tokens, start, payload, payload, 0)
+    }
+
+    fn append_with_disk_bytes(
+        &self,
+        tokens: &[u32],
+        start: usize,
+        raw_payload: &[u8],
+        disk_payload: &[u8],
+        base_flags: u16,
+    ) -> io::Result<()> {
         if start >= tokens.len() || !start.is_multiple_of(self.block_size) {
             return Err(invalid_input("invalid incremental prefix boundary"));
         }
-        let total = self.snapshot_size(&tokens[start..], payload.len())?;
+        let _ = self.snapshot_size(&tokens[start..], raw_payload.len())?;
         let key = self.prefix_key(tokens);
+        #[cfg(feature = "ssd-aead")]
+        let (final_bytes, flags) = if let Some(ref aead_key) = self.aead_key {
+            let nonce = next_aead_nonce(&key);
+            let aad = self.header_with_flags(
+                &key,
+                tokens.len(),
+                disk_payload.len() + crate::ssd_aead::NONCE_LEN + crate::ssd_aead::TAG_LEN,
+                base_flags | FLAG_AEAD,
+            );
+            let env = crate::ssd_aead::encrypt_envelope(aead_key, &nonce, &aad, disk_payload)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "ssd-aead key shredded")
+                })?;
+            (env, base_flags | FLAG_AEAD)
+        } else {
+            (disk_payload.to_vec(), base_flags)
+        };
+        #[cfg(not(feature = "ssd-aead"))]
+        let (final_bytes, flags) = (disk_payload.to_vec(), base_flags);
+
+        let disk_len =
+            u64::try_from(final_bytes.len()).map_err(|_| invalid_input("payload too large"))?;
+        let total = (HEADER_LEN as u64)
+            .checked_add(disk_len)
+            .ok_or_else(|| invalid_input("snapshot size overflow"))?;
         let mut lock = self.lock()?;
         let quota = read_quota(&mut lock)?;
         if total > quota {
@@ -182,8 +306,8 @@ impl SsdCache {
         }
         self.clean_temps()?;
         self.evict_to(quota - total)?;
-        self.persist_snapshot(&key, tokens.len(), payload)?;
-        self.warm().remember(key, payload);
+        self.persist_snapshot(&key, tokens.len(), &final_bytes, flags)?;
+        self.warm().remember(key, raw_payload);
         Ok(())
     }
 
@@ -206,10 +330,16 @@ impl SsdCache {
             .ok_or_else(|| invalid_input("snapshot size overflow"))
     }
 
-    fn persist_snapshot(&self, key: &[u8; 32], count: usize, payload: &[u8]) -> io::Result<()> {
+    fn persist_snapshot(
+        &self,
+        key: &[u8; 32],
+        count: usize,
+        payload: &[u8],
+        flags: u16,
+    ) -> io::Result<()> {
         let (temp_path, mut file) = self.temp_file()?;
         let result = (|| {
-            let header = self.header(key, count, payload.len());
+            let header = self.header_with_flags(key, count, payload.len(), flags);
             let mut checksum = Sha256::new();
             checksum.update(header);
             checksum.update(payload);
@@ -217,6 +347,7 @@ impl SsdCache {
             file.write_all(&checksum.finalize())?;
             file.write_all(payload)?;
             file.sync_all()?;
+            advise_dontneed(&file);
             drop(file);
             fs::rename(&temp_path, self.snapshot_path(key))?;
             sync_directory(&self.dir)
@@ -257,10 +388,17 @@ impl SsdCache {
         hasher
     }
 
-    fn header(&self, key: &[u8; 32], count: usize, payload_len: usize) -> [u8; HEADER_PREFIX_LEN] {
+    fn header_with_flags(
+        &self,
+        key: &[u8; 32],
+        count: usize,
+        payload_len: usize,
+        flags: u16,
+    ) -> [u8; HEADER_PREFIX_LEN] {
         let mut header = [0; HEADER_PREFIX_LEN];
         header[0..8].copy_from_slice(MAGIC);
-        header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        header[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        header[10..12].copy_from_slice(&flags.to_le_bytes());
         header[12..44].copy_from_slice(&self.namespace);
         header[44..76].copy_from_slice(key);
         header[76..84].copy_from_slice(&(self.block_size as u64).to_le_bytes());
@@ -272,16 +410,19 @@ impl SsdCache {
 
     fn read_snapshot(&self, key: &[u8; 32], count: usize, quota: u64) -> Option<Vec<u8>> {
         let total = fs::symlink_metadata(self.snapshot_path(key)).ok()?.len();
-        let payload_len = usize::try_from(total.checked_sub(HEADER_LEN as u64)?).ok()?;
-        if total > quota
-            || payload_len == 0
-            || !payload_len.is_multiple_of(self.block_bytes)
-            || payload_len / self.block_bytes > count / self.block_size
-        {
+        let disk_len = usize::try_from(total.checked_sub(HEADER_LEN as u64)?).ok()?;
+        if total > quota || disk_len == 0 {
             return None;
         }
         let mut file = self.open_snapshot(key, total)?;
-        self.read_payload(&mut file, key, count, payload_len)
+        let raw = self.read_payload(&mut file, key, count, disk_len)?;
+        if raw.is_empty()
+            || !raw.len().is_multiple_of(self.block_bytes)
+            || raw.len() / self.block_bytes > count / self.block_size
+        {
+            return None;
+        }
+        Some(raw)
     }
 
     fn open_snapshot(&self, key: &[u8; 32], total: u64) -> Option<File> {
@@ -308,16 +449,20 @@ impl SsdCache {
         file: &mut File,
         key: &[u8; 32],
         count: usize,
-        payload_len: usize,
+        disk_len: usize,
     ) -> Option<Vec<u8>> {
         let mut header = [0; HEADER_LEN];
         file.read_exact(&mut header).ok()?;
-        if header[..HEADER_PREFIX_LEN] != self.header(key, count, payload_len) {
+        let flags = u16::from_le_bytes(header[10..12].try_into().ok()?);
+        if flags & !KNOWN_FLAGS != 0 {
+            return None;
+        }
+        if header[..HEADER_PREFIX_LEN] != self.header_with_flags(key, count, disk_len, flags) {
             return None;
         }
         let mut payload = Vec::new();
-        payload.try_reserve_exact(payload_len).ok()?;
-        payload.resize(payload_len, 0);
+        payload.try_reserve_exact(disk_len).ok()?;
+        payload.resize(disk_len, 0);
         file.read_exact(&mut payload).ok()?;
         let mut checksum = Sha256::new();
         checksum.update(&header[..HEADER_PREFIX_LEN]);
@@ -325,10 +470,29 @@ impl SsdCache {
         if checksum.finalize().as_slice() != &header[HEADER_PREFIX_LEN..] {
             return None;
         }
+        let inner = if flags & FLAG_AEAD != 0 {
+            #[cfg(feature = "ssd-aead")]
+            {
+                let aead_key = self.aead_key.as_ref()?;
+                crate::ssd_aead::decrypt_envelope(aead_key, &header[..HEADER_PREFIX_LEN], &payload)?
+            }
+            #[cfg(not(feature = "ssd-aead"))]
+            {
+                return None;
+            }
+        } else {
+            payload
+        };
+        let raw = if flags & FLAG_EXS1 != 0 {
+            decompress_exponent_split(&inner)?
+        } else {
+            inner
+        };
         // Timestamp updates can fail on read-only filesystems or restrictive ACLs.
         // Cache correctness never depends on the quality of the eviction order.
         let _ = file.set_modified(SystemTime::now());
-        Some(payload)
+        advise_dontneed(file);
+        Some(raw)
     }
 
     fn snapshot_path(&self, key: &[u8; 32]) -> PathBuf {
@@ -411,6 +575,25 @@ impl SsdCache {
         }
         Ok((entries, total))
     }
+}
+
+#[cfg(feature = "ssd-aead")]
+fn next_aead_nonce(key: &[u8; 32]) -> [u8; crate::ssd_aead::NONCE_LEN] {
+    let seq = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut h = Sha256::new();
+    h.update(b"oktin-ssd-aead-nonce-v1\0");
+    h.update(key);
+    h.update(std::process::id().to_le_bytes());
+    h.update(seq.to_le_bytes());
+    h.update(nanos.to_le_bytes());
+    let digest = h.finalize();
+    let mut nonce = [0u8; crate::ssd_aead::NONCE_LEN];
+    nonce.copy_from_slice(&digest[..crate::ssd_aead::NONCE_LEN]);
+    nonce
 }
 
 fn validate_options(
@@ -545,4 +728,321 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn sync_directory(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+/// Compatibility signature mixed into `OKKVSSD1` v2 namespace keys (TDP-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheCompatSignature {
+    pub model_fingerprint: u64,
+    pub quant_recipe_version: u16,
+    pub kv_mode: u8,
+    pub rope_cfg_hash: u64,
+    pub block_size: u32,
+}
+
+impl CacheCompatSignature {
+    pub fn to_namespace_salt(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"oktin:kvssd:sig:v2");
+        h.update(self.model_fingerprint.to_le_bytes());
+        h.update(self.quant_recipe_version.to_le_bytes());
+        h.update([self.kv_mode]);
+        h.update(self.rope_cfg_hash.to_le_bytes());
+        h.update(self.block_size.to_le_bytes());
+        h.finalize().into()
+    }
+}
+
+/// Crash-releasing OS advisory lease (`.active-<pid>`) backed by `flock` on Unix.
+pub struct SsdActiveLease {
+    _file: File,
+    path: PathBuf,
+}
+
+impl SsdActiveLease {
+    pub fn acquire(dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!(".active-{}", std::process::id()));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self { _file: file, path })
+    }
+}
+
+impl Drop for SsdActiveLease {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Removes orphaned `.pending-*` temporary files left behind by crashed processes.
+pub fn reap_stale_pending_files(dir: &Path) -> io::Result<usize> {
+    let mut reaped = 0usize;
+    if !dir.exists() {
+        return Ok(0);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(".pending-") && fs::remove_file(entry.path()).is_ok()
+        {
+            reaped += 1;
+        }
+    }
+    Ok(reaped)
+}
+
+const EXP_SPLIT_MAGIC: &[u8; 4] = b"EXS1";
+
+fn rle_encode(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < src.len() {
+        let b = src[i];
+        let mut run = 1u8;
+        while (run as usize) < 255 && i + (run as usize) < src.len() && src[i + run as usize] == b {
+            run += 1;
+        }
+        out.push(run);
+        out.push(b);
+        i += run as usize;
+    }
+    out
+}
+
+fn rle_decode(src: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(expected_len);
+    for pair in src.as_chunks::<2>().0 {
+        let run = pair[0] as usize;
+        if out.len().saturating_add(run) > expected_len {
+            return None;
+        }
+        out.resize(out.len() + run, pair[1]);
+    }
+    if src.len() % 2 != 0 || out.len() != expected_len {
+        return None;
+    }
+    Some(out)
+}
+
+/// Pure-Rust exponent-byte-split compression for 16-bit BF16/F16 KV payloads.
+/// Returns `None` if raw storage is already cheaper (ratio `>= 0.92`).
+pub fn compress_exponent_split(raw: &[u8]) -> Option<Vec<u8>> {
+    compress_exponent_split_checked(raw, false)
+}
+
+/// Prepares an SSD KV payload respecting `CR-09`: attempts `EXS1` compression only when
+/// `is_rotated` is `false`. Returns `(bytes, was_compressed)`.
+pub fn prepare_ssd_payload(raw: &[u8], is_rotated: bool) -> (Vec<u8>, bool) {
+    if let Some(compressed) = compress_exponent_split_checked(raw, is_rotated) {
+        (compressed, true)
+    } else {
+        (raw.to_vec(), false)
+    }
+}
+
+/// Guarded `EXS1` exponent-byte-split compression (`CR-09`).
+/// Unconditionally returns `None` when `is_rotated` is `true` because orthogonally rotated
+/// `TurboQuant` payloads have near-uniform high-entropy exponent bytes that defeat RLE.
+pub fn compress_exponent_split_checked(raw: &[u8], is_rotated: bool) -> Option<Vec<u8>> {
+    if is_rotated || raw.len() < 64 || !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let pairs = raw.len() / 2;
+    let mut hi = Vec::with_capacity(pairs);
+    let mut lo = Vec::with_capacity(pairs);
+    for c in raw.as_chunks::<2>().0 {
+        lo.push(c[0]);
+        hi.push(c[1]);
+    }
+    let hi_rle = rle_encode(&hi);
+    let total = 4 + 4 + 4 + hi_rle.len() + lo.len();
+    if (total as f64) >= (raw.len() as f64) * 0.92 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(EXP_SPLIT_MAGIC);
+    out.extend_from_slice(&(pairs as u32).to_le_bytes());
+    out.extend_from_slice(&(hi_rle.len() as u32).to_le_bytes());
+    out.extend_from_slice(&hi_rle);
+    out.extend_from_slice(&lo);
+    Some(out)
+}
+
+/// Decompresses an `EXS1` exponent-byte-split payload, failing closed on corruption.
+pub fn decompress_exponent_split(blob: &[u8]) -> Option<Vec<u8>> {
+    if blob.len() < 12 || &blob[..4] != EXP_SPLIT_MAGIC {
+        return None;
+    }
+    let pairs = u32::from_le_bytes(blob[4..8].try_into().ok()?) as usize;
+    let hi_len = u32::from_le_bytes(blob[8..12].try_into().ok()?) as usize;
+    if blob.len() != 12usize.checked_add(hi_len)?.checked_add(pairs)? {
+        return None;
+    }
+    let hi = rle_decode(&blob[12..12 + hi_len], pairs)?;
+    let lo = &blob[12 + hi_len..];
+    let mut raw = Vec::with_capacity(pairs * 2);
+    for i in 0..pairs {
+        raw.push(lo[i]);
+        raw.push(hi[i]);
+    }
+    Some(raw)
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+
+    #[test]
+    fn compat_signature_and_exponent_split_roundtrip() {
+        let s1 = CacheCompatSignature {
+            model_fingerprint: 1,
+            quant_recipe_version: 2,
+            kv_mode: 0,
+            rope_cfg_hash: 42,
+            block_size: 16,
+        };
+        let mut s2 = s1;
+        s2.kv_mode = 1;
+        assert_ne!(s1.to_namespace_salt(), s2.to_namespace_salt());
+
+        // BF16-like tensor with constant high exponent byte compresses well.
+        let mut raw = Vec::with_capacity(2048);
+        for i in 0..1024u16 {
+            raw.push((i & 0xFF) as u8);
+            raw.push(0x3F);
+        }
+        let comp = compress_exponent_split(&raw).expect("should compress");
+        assert!(comp.len() < raw.len());
+        assert_eq!(decompress_exponent_split(&comp), Some(raw));
+        // CR-09: rotated TurboQuant buffers must never be fed into EXS1 RLE.
+        let rotated_skip = vec![0x3Fu8; 2048];
+        assert_eq!(compress_exponent_split_checked(&rotated_skip, true), None);
+        let (_, compressed_rot) = prepare_ssd_payload(&rotated_skip, true);
+        assert!(!compressed_rot);
+        let (_, compressed_raw) = prepare_ssd_payload(&rotated_skip, false);
+        assert!(compressed_raw);
+        let mut bad = comp;
+        bad[0] ^= 0x01;
+        assert_eq!(decompress_exponent_split(&bad), None);
+    }
+
+    #[test]
+    fn active_lease_and_pending_reaper_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_ssd_lease_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let lease = SsdActiveLease::acquire(&dir).unwrap();
+        fs::write(dir.join(".pending-123"), b"stale").unwrap();
+        assert_eq!(reap_stale_pending_files(&dir).unwrap(), 1);
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_prefetch_overlaps_and_loads_saved_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_ssd_prefetch_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache =
+            std::sync::Arc::new(SsdCache::open(&dir, b"scope-prefetch-test", 4, 16, 4096).unwrap());
+        let tokens = vec![10u32, 20, 30, 40];
+        let payload = vec![0xABu8; 16];
+        cache.save(&tokens, &payload).unwrap();
+        let handle = cache.prefetch_async(tokens);
+        assert_eq!(handle.wait(), Some((4, payload)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_with_rotation_writes_exs1_on_disk_and_bypasses_rotated() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_ssd_exs1_wire_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut raw = Vec::with_capacity(2048);
+        for i in 0..1024u16 {
+            raw.push((i & 0xFF) as u8);
+            raw.push(0x3F);
+        }
+        let cache = SsdCache::open(&dir, b"scope-exs1-wire", 4, 2048, 65536).unwrap();
+        let tokens_unrot = vec![1u32, 2, 3, 4];
+        let tokens_rot = vec![5u32, 6, 7, 8];
+        cache
+            .save_with_rotation(&tokens_unrot, &raw, false)
+            .unwrap();
+        cache.save_with_rotation(&tokens_rot, &raw, true).unwrap();
+
+        let key_unrot = cache.prefix_key(&tokens_unrot);
+        let key_rot = cache.prefix_key(&tokens_rot);
+        let size_unrot = fs::metadata(cache.snapshot_path(&key_unrot)).unwrap().len();
+        let size_rot = fs::metadata(cache.snapshot_path(&key_rot)).unwrap().len();
+        assert!(
+            size_unrot < size_rot,
+            "expected EXS1 compressed snapshot ({size_unrot}) < raw rotated ({size_rot})"
+        );
+        assert_eq!(size_rot, HEADER_LEN as u64 + raw.len() as u64);
+
+        // Fresh load bypasses warm RAM and decompresses EXS1 back to exact bytes.
+        cache.trim_ram();
+        assert_eq!(cache.load(&tokens_unrot), Some((4, raw.clone())));
+        assert_eq!(cache.load(&tokens_rot), Some((4, raw)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ssd-aead")]
+    #[test]
+    fn ssd_cache_aead_encrypts_on_disk_and_crypto_shreds() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_ssd_aead_wire_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cache = SsdCache::open(&dir, b"scope-aead-wire", 4, 2048, 65536).unwrap();
+        cache.set_aead_key(crate::ssd_aead::PartitionKey::from_bytes([0x5Au8; 32]));
+        let tokens = vec![9u32, 8, 7, 6];
+        let mut raw = Vec::with_capacity(2048);
+        for i in 0..1024u16 {
+            raw.push((i & 0xFF) as u8);
+            raw.push(0x3F);
+        }
+        cache.save_with_rotation(&tokens, &raw, false).unwrap();
+
+        let key = cache.prefix_key(&tokens);
+        let on_disk = fs::read(cache.snapshot_path(&key)).unwrap();
+        assert!(!on_disk.windows(raw.len()).any(|w| w == raw.as_slice()));
+
+        cache.trim_ram();
+        assert_eq!(cache.load(&tokens), Some((4, raw)));
+
+        // O(1) crypto-shred renders the on-disk snapshot permanently unreadable.
+        cache.shred_aead_key();
+        assert_eq!(cache.load(&tokens), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

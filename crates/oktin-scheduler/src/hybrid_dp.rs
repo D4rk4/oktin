@@ -164,6 +164,72 @@ pub fn unified_memory_cpu_thread_cap(is_unified: bool, logical_cores: usize) -> 
     }
 }
 
+/// Measured bandwidth snapshot supplied by `MicroArchCaps` for `Fiddler` MoE placement (`P-053`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FiddlerBandwidth {
+    pub pcie_h2d_gbs: f32,
+    pub pcie_d2h_gbs: f32,
+    pub cpu_gbs: f32,
+    pub is_unified_memory: bool,
+}
+
+/// Analytical `Fiddler` (`P-053`) placement decision for a cold MoE expert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertPlacement {
+    Gpu,
+    CpuConcurrent,
+    /// Unified-memory hosts stay serialized to avoid CPU/GPU DRAM contention.
+    GpuSerialized,
+}
+
+/// Decides whether a cold MoE expert should execute on GPU (after H2D copy) or concurrently on CPU:
+/// `Run on GPU <=> S_expert / B_pcie_h2d + T_gpu < S_act / B_pcie_d2h + S_act / B_pcie_h2d + T_cpu`.
+pub fn fiddler_place_expert(
+    expert_bytes: u64,
+    activation_bytes: u64,
+    gpu_compute_ms: f32,
+    cpu_compute_ms: f32,
+    bw: FiddlerBandwidth,
+) -> ExpertPlacement {
+    if bw.is_unified_memory {
+        return ExpertPlacement::GpuSerialized;
+    }
+    let h2d_bytes_per_ms = bw.pcie_h2d_gbs.max(0.1) * 1.0e6;
+    let d2h_bytes_per_ms = bw.pcie_d2h_gbs.max(0.1) * 1.0e6;
+    let gpu_total_ms = (expert_bytes as f32) / h2d_bytes_per_ms + gpu_compute_ms.max(0.0);
+    let act_roundtrip_ms =
+        (activation_bytes as f32) / d2h_bytes_per_ms + (activation_bytes as f32) / h2d_bytes_per_ms;
+    let cpu_total_ms = act_roundtrip_ms + cpu_compute_ms.max(0.0);
+    if gpu_total_ms < cpu_total_ms {
+        ExpertPlacement::Gpu
+    } else {
+        ExpertPlacement::CpuConcurrent
+    }
+}
+
+/// Async pre-gated lookahead hint (`P-049`) targeting a discrete CUDA copy stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreGatedPrefetch {
+    pub next_layer: usize,
+    pub experts: Vec<usize>,
+}
+
+/// Builds an async prefetch hint for `next_layer`, suppressed on UMA hosts or flat routing entropy (`CR-02`).
+pub fn fiddler_prefetch_hint(
+    next_layer: usize,
+    top_k_experts: &[usize],
+    bw: FiddlerBandwidth,
+    entropy_flat: bool,
+) -> Option<PreGatedPrefetch> {
+    if bw.is_unified_memory || entropy_flat || top_k_experts.is_empty() {
+        return None;
+    }
+    Some(PreGatedPrefetch {
+        next_layer,
+        experts: top_k_experts.to_vec(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +283,37 @@ mod tests {
         assert!(slices.contains(&LayerPlacement::Gpu { device_index: 1 }));
         assert_eq!(unified_memory_cpu_thread_cap(true, 8), 2);
         assert_eq!(unified_memory_cpu_thread_cap(false, 8), 8);
+    }
+
+    #[test]
+    fn test_fiddler_placement_and_prefetch_guard() {
+        let discrete = FiddlerBandwidth {
+            pcie_h2d_gbs: 16.0,
+            pcie_d2h_gbs: 16.0,
+            cpu_gbs: 60.0,
+            is_unified_memory: false,
+        };
+        // Large 32 MiB cold expert with tiny 16 KiB activation prefers concurrent CPU.
+        assert_eq!(
+            fiddler_place_expert(32 * 1024 * 1024, 16 * 1024, 0.2, 1.0, discrete),
+            ExpertPlacement::CpuConcurrent
+        );
+        // Tiny expert with fast PCIe prefers GPU.
+        assert_eq!(
+            fiddler_place_expert(64 * 1024, 16 * 1024, 0.05, 1.0, discrete),
+            ExpertPlacement::Gpu
+        );
+        // UMA hosts stay serialized regardless of sizes.
+        let uma = FiddlerBandwidth {
+            is_unified_memory: true,
+            ..discrete
+        };
+        assert_eq!(
+            fiddler_place_expert(32 * 1024 * 1024, 16 * 1024, 0.2, 1.0, uma),
+            ExpertPlacement::GpuSerialized
+        );
+        assert!(fiddler_prefetch_hint(3, &[1, 4], discrete, false).is_some());
+        assert!(fiddler_prefetch_hint(3, &[1, 4], discrete, true).is_none());
+        assert!(fiddler_prefetch_hint(3, &[1, 4], uma, false).is_none());
     }
 }

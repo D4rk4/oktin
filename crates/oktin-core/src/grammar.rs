@@ -113,33 +113,108 @@ impl JsonConstraint {
     /// to avoid cloning the constraint stack for every token in the vocabulary.
     /// Returns the number of tokens left unmasked.
     pub fn mask_logits(&self, logits: &mut [f32], token_pieces: &[&str]) -> usize {
-        let mut scratch = self.clone();
-        let mut first_byte_ok = [false; 256];
-        for b in 0u8..=255u8 {
-            scratch.clone_from(self);
-            first_byte_ok[b as usize] = scratch.step_byte(b);
-        }
-
+        let (first_byte_ok, mut scratch) = self.first_byte_table();
         let mut allowed = 0usize;
         let limit = logits.len().min(token_pieces.len());
         for (i, &piece) in token_pieces.iter().take(limit).enumerate() {
-            let bytes = piece.as_bytes();
-            if bytes.is_empty() || !first_byte_ok[bytes[0] as usize] {
-                logits[i] = f32::NEG_INFINITY;
-                continue;
-            }
-            if bytes.len() == 1 {
-                allowed += 1;
-                continue;
-            }
-            scratch.clone_from(self);
-            if bytes.iter().all(|&b| scratch.step_byte(b)) {
+            if self.is_piece_allowed(piece, &first_byte_ok, &mut scratch) {
                 allowed += 1;
             } else {
                 logits[i] = f32::NEG_INFINITY;
             }
         }
         allowed
+    }
+
+    /// Builds a precomputed `ceil(|V|/64)`-word token validity bitmask (`~19 KiB` for 152k vocab,
+    /// `P-085`). Bit `i` is `1` iff `token_pieces[i]` is valid from the current grammar state.
+    pub fn build_bitmask(&self, token_pieces: &[&str]) -> Vec<u64> {
+        let (first_byte_ok, mut scratch) = self.first_byte_table();
+        let words = token_pieces.len().div_ceil(64);
+        let mut mask = vec![0u64; words];
+        for (i, &piece) in token_pieces.iter().enumerate() {
+            if self.is_piece_allowed(piece, &first_byte_ok, &mut scratch) {
+                mask[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        mask
+    }
+
+    /// Applies a precomputed [`Self::build_bitmask`] to `logits`, masking disallowed tokens to
+    /// `f32::NEG_INFINITY`. Returns the number of allowed tokens left unmasked.
+    pub fn apply_bitmask(logits: &mut [f32], bitmask: &[u64]) -> usize {
+        let mut allowed = 0usize;
+        for (word_idx, chunk) in logits.chunks_mut(64).enumerate() {
+            let bits = bitmask.get(word_idx).copied().unwrap_or(0);
+            for (bit_idx, slot) in chunk.iter_mut().enumerate() {
+                if (bits & (1u64 << bit_idx)) != 0 {
+                    allowed += 1;
+                } else {
+                    *slot = f32::NEG_INFINITY;
+                }
+            }
+        }
+        allowed
+    }
+
+    /// Saves a rollback checkpoint for speculative grammar verification (`CR-11`).
+    #[inline]
+    pub fn checkpoint(&self) -> Self {
+        self.clone()
+    }
+
+    /// Restores a previously saved checkpoint after speculative token rejection (`CR-11`).
+    #[inline]
+    pub fn rollback(&mut self, snapshot: Self) {
+        *self = snapshot;
+    }
+
+    /// Speculatively accepts a single token piece, rolling back atomically on failure.
+    #[inline]
+    pub fn try_accept(&mut self, piece: &str) -> bool {
+        self.advance_str(piece)
+    }
+
+    /// Speculatively accepts the longest valid prefix of `token_pieces`, leaving the grammar
+    /// state right before the first invalid token (`CR-11`).
+    pub fn try_accept_tokens(&mut self, token_pieces: &[&str]) -> usize {
+        let mut accepted = 0usize;
+        for &piece in token_pieces {
+            if self.try_accept(piece) {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        accepted
+    }
+
+    fn first_byte_table(&self) -> ([bool; 256], Self) {
+        let mut scratch = self.clone();
+        let mut first_byte_ok = [false; 256];
+        for b in 0u8..=255u8 {
+            scratch.clone_from(self);
+            first_byte_ok[b as usize] = scratch.step_byte(b);
+        }
+        (first_byte_ok, scratch)
+    }
+
+    #[inline]
+    fn is_piece_allowed(
+        &self,
+        piece: &str,
+        first_byte_ok: &[bool; 256],
+        scratch: &mut Self,
+    ) -> bool {
+        let bytes = piece.as_bytes();
+        if bytes.is_empty() || !first_byte_ok[bytes[0] as usize] {
+            return false;
+        }
+        if bytes.len() == 1 {
+            return true;
+        }
+        scratch.clone_from(self);
+        bytes.iter().all(|&b| scratch.step_byte(b))
     }
 
     fn finish_value(&mut self) {
@@ -709,5 +784,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_bitmask_matches_mask_logits_and_speculative_rollback() {
+        let mut g = JsonConstraint::object();
+        assert!(g.try_accept(r#"{"ok":"#));
+        let pieces = ["true", "false", "null", "hello", "123", "}"];
+        let bitmask = g.build_bitmask(&pieces);
+        assert_eq!(bitmask.len(), 1);
+
+        let mut logits_a = [1.0f32; 6];
+        let mut logits_b = [1.0f32; 6];
+        let kept_a = g.mask_logits(&mut logits_a, &pieces);
+        let kept_b = JsonConstraint::apply_bitmask(&mut logits_b, &bitmask);
+        assert_eq!(kept_a, kept_b);
+        for i in 0..pieces.len() {
+            assert_eq!(logits_a[i].is_finite(), logits_b[i].is_finite());
+        }
+
+        // Speculative accept + rollback (CR-11).
+        let snap = g.checkpoint();
+        let accepted = g.try_accept_tokens(&["true", "}", "INVALID"]);
+        assert_eq!(accepted, 2);
+        assert!(g.is_complete());
+        g.rollback(snap);
+        assert!(!g.is_complete());
+        assert!(g.try_accept("false}"));
+        assert!(g.is_complete());
     }
 }

@@ -69,6 +69,8 @@ struct CpuKvPage {
     k: Vec<u16>,
     v: Vec<u16>,
     initialized: Vec<bool>,
+    #[cfg(feature = "sparse-attn")]
+    quest_bounds: Option<oktin_kv::paged::QuestPageBounds>,
 }
 
 impl CpuKvPage {
@@ -92,11 +94,26 @@ impl CpuKvPage {
             k: allocate()?,
             v: allocate()?,
             initialized,
+            #[cfg(feature = "sparse-attn")]
+            quest_bounds: None,
         })
     }
 
     fn bytes(&self) -> usize {
         (self.k.capacity() + self.v.capacity()) * std::mem::size_of::<u16>()
+    }
+
+    #[cfg(feature = "sparse-attn")]
+    fn seal_quest_bounds(&mut self, kv_dim: usize, is_rotated: bool) {
+        if self.initialized.iter().all(|&v| v) {
+            self.quest_bounds = oktin_kv::paged::QuestPageBounds::from_bf16_page(
+                &self.k,
+                self.initialized.len(),
+                kv_dim,
+                is_rotated,
+            )
+            .ok();
+        }
     }
 }
 
@@ -160,6 +177,8 @@ struct PagedAttention<'a> {
     q: &'a [f32],
     scale: f32,
     softcap_value: f32,
+    #[cfg(feature = "sparse-attn")]
+    quest_budget: Option<usize>,
 }
 
 impl PagedAttention<'_> {
@@ -202,8 +221,39 @@ impl PagedAttention<'_> {
         let qh = &self.q[row * self.cfg.q_dim + head * hd..row * self.cfg.q_dim + (head + 1) * hd];
         let table = &self.batch.block_tables[self.batch.seq_indices[row]];
         let pos = self.batch.positions[row];
+        let last_page = pos / self.batch.block_size;
+        let active_pages = &table[..=last_page];
         let mut state = OnlineAttention::new();
-        for (logical_page, &page_id) in table[..=pos / self.batch.block_size].iter().enumerate() {
+        #[cfg(feature = "sparse-attn")]
+        if let Some(budget) = self.quest_budget
+            && active_pages.len() > budget
+        {
+            let bounds: Vec<Option<&oktin_kv::paged::QuestPageBounds>> = active_pages
+                .iter()
+                .enumerate()
+                .map(|(logical_page, &page_id)| {
+                    if logical_page == last_page {
+                        None
+                    } else {
+                        self.pages
+                            .get(page_id)
+                            .and_then(Option::as_deref)
+                            .and_then(|p| p.quest_bounds.as_ref())
+                    }
+                })
+                .collect();
+            for logical_page in
+                oktin_kv::paged::select_quest_pages(&bounds, qh, kv_head, hd, budget, 1)
+            {
+                let page_id = active_pages[logical_page];
+                let count =
+                    (pos + 1 - logical_page * self.batch.block_size).min(self.batch.block_size);
+                self.page(page_id, count, kv_head, qh, out, &mut state)?;
+            }
+            state.finish(out);
+            return Ok(());
+        }
+        for (logical_page, &page_id) in active_pages.iter().enumerate() {
             let count = (pos + 1 - logical_page * self.batch.block_size).min(self.batch.block_size);
             self.page(page_id, count, kv_head, qh, out, &mut state)?;
         }
@@ -216,6 +266,10 @@ impl PagedAttention<'_> {
 pub(super) struct CpuPagedLayer {
     pages: Vec<Option<Box<CpuKvPage>>>,
     live_bytes: usize,
+    #[cfg(feature = "sparse-attn")]
+    quest_budget: Option<usize>,
+    #[cfg(feature = "sparse-attn")]
+    is_rotated: bool,
 }
 
 impl CpuPagedLayer {
@@ -291,6 +345,8 @@ impl CpuPagedLayer {
         k: &[f32],
         v: &[f32],
     ) -> Result<(), String> {
+        #[cfg(feature = "sparse-attn")]
+        let is_rotated = self.is_rotated;
         for row in 0..batch.tokens.len() {
             let slot = batch.slot(row);
             let page_id = slot / batch.block_size;
@@ -303,6 +359,10 @@ impl CpuPagedLayer {
                 page.v[dst + i] = f32_to_bf16_bits(v[src + i]);
             }
             page.initialized[offset] = true;
+            #[cfg(feature = "sparse-attn")]
+            if offset + 1 == batch.block_size {
+                page.seal_quest_bounds(kv_dim, is_rotated);
+            }
         }
         Ok(())
     }
@@ -327,6 +387,8 @@ impl CpuPagedLayer {
             q,
             scale,
             softcap_value,
+            #[cfg(feature = "sparse-attn")]
+            quest_budget: self.quest_budget,
         };
         run_in_cpu_pool(|| {
             attn.par_chunks_mut(cfg.head_dim)
@@ -411,6 +473,8 @@ impl CpuPagedCache {
                     *value = u16::from_le_bytes([raw[0], raw[1]]);
                 }
                 page.initialized.fill(true);
+                #[cfg(feature = "sparse-attn")]
+                page.seal_quest_bounds(kv_dim, self.layers[layer_idx].is_rotated);
                 pages.push((id, layer_idx, Box::new(page)));
             }
         }
@@ -441,5 +505,147 @@ impl CpuPagedCache {
 
     pub(super) fn bytes(&self) -> usize {
         self.layers.iter().map(|layer| layer.live_bytes).sum()
+    }
+}
+
+#[cfg(all(test, feature = "sparse-attn"))]
+mod tests {
+    use super::*;
+
+    fn test_cfg(head_dim: usize) -> CpuModelConfig {
+        CpuModelConfig {
+            hidden: head_dim,
+            q_dim: head_dim,
+            kv_dim: head_dim,
+            inter_dim: head_dim,
+            vocab: 16,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim,
+            rotary_dim: head_dim,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_seq: 64,
+            rmsnorm_unit_offset: false,
+            scale_embeddings: false,
+            use_gelu_tanh: false,
+            query_pre_attn_scalar: None,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            is_moe: false,
+            is_causal: true,
+            is_encoder_post_ln: false,
+            rope_scaling: RopeScaling::None,
+        }
+    }
+
+    #[test]
+    fn cpu_paged_quest_sealing_cr12_and_pruning() {
+        let cfg = test_cfg(2);
+        let batch = PagedBatch {
+            block_size: 2,
+            tokens: vec![1, 2, 3, 4, 5],
+            positions: vec![0, 1, 2, 3, 4],
+            seq_indices: vec![0, 0, 0, 0, 0],
+            logits_rows: vec![4],
+            block_tables: vec![vec![0, 1, 2]],
+        };
+        let k = vec![
+            -5.0, -5.0, -5.0, -5.0, // page 0 (sink)
+            10.0, 10.0, 10.0, 10.0, // page 1 (sealed high-score)
+            0.0, 0.0, // page 2 (active partial)
+        ];
+        let v = vec![
+            1.0, 0.0, 1.0, 0.0, // page 0
+            0.0, 1.0, 0.0, 1.0, // page 1
+            0.5, 0.5, // page 2
+        ];
+
+        // CR-12: rotated layer must never populate quest_bounds.
+        let mut rotated = CpuPagedLayer {
+            is_rotated: true,
+            ..Default::default()
+        };
+        rotated.append(&batch, cfg.kv_dim, &k, &v).unwrap();
+        assert!(rotated.pages[0].as_deref().unwrap().quest_bounds.is_none());
+        assert!(rotated.pages[1].as_deref().unwrap().quest_bounds.is_none());
+
+        // Unrotated layer seals full pages (0 and 1) and leaves partial page (2) unsealed.
+        let mut dense = CpuPagedLayer::default();
+        dense.append(&batch, cfg.kv_dim, &k, &v).unwrap();
+        assert!(dense.pages[0].as_deref().unwrap().quest_bounds.is_some());
+        assert!(dense.pages[1].as_deref().unwrap().quest_bounds.is_some());
+        assert!(dense.pages[2].as_deref().unwrap().quest_bounds.is_none());
+
+        // Full-budget Quest matches dense attention identically.
+        let decode_batch = PagedBatch {
+            block_size: 2,
+            tokens: vec![6],
+            positions: vec![5],
+            seq_indices: vec![0],
+            logits_rows: vec![0],
+            block_tables: vec![vec![0, 1, 2]],
+        };
+        let q = vec![1.0, 1.0];
+        let k_new = vec![0.0, 0.0];
+        let v_new = vec![0.5, 0.5];
+        let mut out_dense = vec![0.0; 2];
+        dense
+            .append_and_attend(
+                &decode_batch,
+                &cfg,
+                &k_new,
+                &v_new,
+                &q,
+                &mut out_dense,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+
+        let mut sparse = CpuPagedLayer {
+            quest_budget: Some(3),
+            ..Default::default()
+        };
+        sparse.append(&batch, cfg.kv_dim, &k, &v).unwrap();
+        let mut out_sparse = vec![0.0; 2];
+        sparse
+            .append_and_attend(
+                &decode_batch,
+                &cfg,
+                &k_new,
+                &v_new,
+                &q,
+                &mut out_sparse,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+        assert_eq!(out_dense, out_sparse);
+
+        // Restricted budget (2 = sink page 0 + active page 2) still produces finite output.
+        let mut pruned = CpuPagedLayer {
+            quest_budget: Some(2),
+            ..Default::default()
+        };
+        pruned.append(&batch, cfg.kv_dim, &k, &v).unwrap();
+        let mut out_pruned = vec![0.0; 2];
+        pruned
+            .append_and_attend(
+                &decode_batch,
+                &cfg,
+                &k_new,
+                &v_new,
+                &q,
+                &mut out_pruned,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+        assert!(out_pruned.iter().all(|x| x.is_finite()));
+        assert!(
+            out_pruned[0] > out_pruned[1],
+            "sink page 0 should dominate over pruned page 1"
+        );
     }
 }

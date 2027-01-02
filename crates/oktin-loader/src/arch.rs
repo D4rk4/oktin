@@ -373,6 +373,41 @@ impl ModelArch {
             Self::Unknown => "unknown",
         }
     }
+
+    /// Returns MTP (`P-056`) / EAGLE-3 (`P-086`) hidden-state tap layers for compatible
+    /// decoder architectures when `num_layers >= 3`.
+    #[cfg(feature = "spec-experimental")]
+    pub fn draft_feature_tap_spec(self, num_layers: usize) -> Option<DraftFeatureTapSpec> {
+        if num_layers < 3 {
+            return None;
+        }
+        let (low_layer, mid_layer, high_layer) = (0, num_layers / 2, num_layers - 1);
+        match self {
+            Self::DeepSeek => Some(DraftFeatureTapSpec {
+                low_layer,
+                mid_layer,
+                high_layer,
+                num_mtp_heads: 1,
+            }),
+            Self::Qwen2 | Self::Qwen3 | Self::Llama | Self::Mistral => Some(DraftFeatureTapSpec {
+                low_layer,
+                mid_layer,
+                high_layer,
+                num_mtp_heads: 0,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Loader descriptor for MTP (`P-056`) and EAGLE-3 (`P-086`) low/mid/high feature taps.
+#[cfg(feature = "spec-experimental")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftFeatureTapSpec {
+    pub low_layer: usize,
+    pub mid_layer: usize,
+    pub high_layer: usize,
+    pub num_mtp_heads: usize,
 }
 
 #[cfg(test)]
@@ -447,5 +482,26 @@ mod tests {
             assert_eq!(desc.chat_role_end, expected_end);
             assert_eq!(desc.tensor_prefix, "model.layers.");
         }
+    }
+
+    #[cfg(feature = "spec-experimental")]
+    #[test]
+    fn test_draft_feature_tap_spec() {
+        let ds = ModelArch::DeepSeek
+            .draft_feature_tap_spec(61)
+            .expect("deepseek mtp tap");
+        assert_eq!(ds.low_layer, 0);
+        assert_eq!(ds.mid_layer, 30);
+        assert_eq!(ds.high_layer, 60);
+        assert_eq!(ds.num_mtp_heads, 1);
+
+        let q3 = ModelArch::Qwen3
+            .draft_feature_tap_spec(28)
+            .expect("qwen3 eagle-3 tap");
+        assert_eq!(q3.num_mtp_heads, 0);
+        assert_eq!(q3.high_layer, 27);
+
+        assert!(ModelArch::Bert.draft_feature_tap_spec(12).is_none());
+        assert!(ModelArch::Qwen3.draft_feature_tap_spec(2).is_none());
     }
 }

@@ -24,7 +24,7 @@ use oktin_tokenizer::BpeTokenizer;
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -408,13 +408,12 @@ pub struct DaemonState {
     pub cuda: CudaRuntimeState,
     pub json_mode: AtomicBool,
     pub speculative_ngram: AtomicBool,
+    pub speculative_auto: AtomicBool,
     pub speculative_adaptive: AtomicBool,
     pub speculative_k: AtomicUsize,
     pending_session_configs: Mutex<HashMap<(u64, String), String>>,
     pub governor_mode: Mutex<oktin_hw::governor::GovernorMode>,
-    pub live_prefill_chunk: AtomicUsize,
-    pub live_yield_ms: AtomicU64,
-    pub live_trim_level: AtomicU8,
+    pub live_hints: Arc<oktin_protocol::LiveGovernorHints>,
     active_requests: Mutex<HashMap<String, (u64, Arc<AtomicBool>)>>,
     pub batch_scheduler: BatchScheduler,
     pub continuous_scheduler: Mutex<oktin_scheduler::continuous::ContinuousScheduler>,
@@ -483,13 +482,19 @@ impl DaemonState {
             cuda: CudaRuntimeState::new(),
             json_mode: AtomicBool::new(false),
             speculative_ngram: AtomicBool::new(false),
+            speculative_auto: AtomicBool::new(false),
             speculative_adaptive: AtomicBool::new(false),
             speculative_k: AtomicUsize::new(4),
             pending_session_configs: Mutex::new(HashMap::new()),
             governor_mode: Mutex::new(initial_mode),
-            live_prefill_chunk: AtomicUsize::new(initial_plan.prefill_chunk),
-            live_yield_ms: AtomicU64::new(initial_plan.yield_ms),
-            live_trim_level: AtomicU8::new(initial_plan.trim_level.as_u8()),
+            live_hints: Arc::new(oktin_protocol::LiveGovernorHints::new(
+                initial_plan.prefill_chunk,
+                initial_plan.yield_us,
+                initial_plan.trim_level,
+                initial_plan.memory_trim_level,
+                oktin_core::cpu_engine::cpu_pool::active_workers(),
+                initial_plan.auto_spec_allowed,
+            )),
             active_requests: Mutex::new(HashMap::new()),
             batch_scheduler: BatchScheduler::new(1, 32),
             continuous_scheduler: Mutex::new(
@@ -620,22 +625,42 @@ impl DaemonState {
         }
         oktin_hw::governor::apply_os_qos(mode);
         let plan = oktin_hw::governor::sample_live_plan(mode, self.profile.memory.total_mb);
-        self.live_prefill_chunk
-            .store(plan.prefill_chunk, Ordering::Relaxed);
-        self.live_yield_ms.store(plan.yield_ms, Ordering::Relaxed);
-        self.live_trim_level
-            .store(plan.trim_level.as_u8(), Ordering::Relaxed);
+        let max_workers = oktin_core::cpu_engine::cpu_pool::max_pool_threads();
+        let target_workers = ((max_workers as f32 * plan.active_worker_ratio).round() as usize)
+            .clamp(1, max_workers);
+        oktin_core::cpu_engine::cpu_pool::set_active_workers(target_workers);
+        let _ = oktin_hw::governor::apply_io_qos(plan.io_soft);
+        self.live_hints.update(
+            plan.prefill_chunk,
+            plan.yield_us,
+            plan.trim_level,
+            plan.memory_trim_level,
+            target_workers,
+            plan.auto_spec_allowed,
+        );
     }
 
     /// Spawns a lightweight background Elastic Resource Governor monitor thread (<0.1% CPU)
-    /// that samples Linux PSI, MemAvailable, and thermal sensors every 500 ms, updates live
-    /// prefill/yield hints, and auto-trims KV/scratch memory when pressure reaches High/Critical.
+    /// that samples Linux PSI (CPU/Mem/IO), MemAvailable, swap delta, AC/battery, CPU+GPU
+    /// thermal sensors, and live VRAM every 500 ms, updates lock-free `LiveGovernorHints`,
+    /// dynamically scales CPU pool workers & IO QoS, and auto-trims under pressure.
+    #[inline(never)]
     pub fn start_governor_monitor(self: &Arc<Self>) {
         let state = Arc::clone(self);
         thread::spawn(move || {
             let mut last_auto_trim = Instant::now() - Duration::from_secs(60);
             let mut last_qos: Option<(oktin_hw::governor::GovernorMode, bool)> = None;
+            let mut last_io_soft: Option<bool> = None;
             let mut last_trim_level = oktin_hw::governor::TrimLevel::L0Normal;
+            let mut prev_swap = oktin_hw::governor::read_swap_activity();
+            let mut thermal_predictor = oktin_hw::governor::ThermalPredictor::for_mode_power(
+                state
+                    .governor_mode
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(oktin_hw::governor::GovernorMode::Auto),
+                oktin_hw::governor::read_ac_online() == Some(false),
+            );
             loop {
                 thread::sleep(Duration::from_millis(500));
                 let mode = state
@@ -643,26 +668,86 @@ impl DaemonState {
                     .lock()
                     .map(|g| *g)
                     .unwrap_or(oktin_hw::governor::GovernorMode::Auto);
-                let plan =
-                    oktin_hw::governor::sample_live_plan(mode, state.profile.memory.total_mb);
-                state
-                    .live_prefill_chunk
-                    .store(plan.prefill_chunk, Ordering::Relaxed);
-                state.live_yield_ms.store(plan.yield_ms, Ordering::Relaxed);
-                state
-                    .live_trim_level
-                    .store(plan.trim_level.as_u8(), Ordering::Relaxed);
+                let avail = oktin_hw::available_ram_mb();
+                let psi_mem = oktin_hw::governor::read_psi_memory();
+                let psi_cpu = oktin_hw::governor::read_psi_cpu();
+                let psi_io = oktin_hw::governor::read_psi_io();
+                let on_battery = oktin_hw::governor::read_ac_online() == Some(false);
+                let cpu_t = oktin_hw::governor::read_thermal_max_c();
+                let gpu_t = oktin_hw::governor::read_gpu_temp_sysfs_c();
+                let thermal = match (cpu_t, gpu_t) {
+                    (Some(c), Some(g)) => Some(c.max(g)),
+                    (Some(c), None) => Some(c),
+                    (None, Some(g)) => Some(g),
+                    (None, None) => None,
+                };
+                let cur_swap = oktin_hw::governor::read_swap_activity();
+                let swap_delta = match (prev_swap, cur_swap) {
+                    (Some((pi0, po0)), Some((pi1, po1))) => {
+                        pi1.saturating_sub(pi0) + po1.saturating_sub(po0)
+                    }
+                    _ => 0,
+                };
+                prev_swap = cur_swap;
+                #[cfg(feature = "cuda")]
+                let free_vram_mb = if let Ok(cg) = state.cuda.engine.try_lock()
+                    && cg.is_some()
+                {
+                    oktin_cuda::resident::cuda_mem_info_device(0)
+                        .ok()
+                        .map(|(free_b, _)| (free_b / (1024 * 1024)) as u64)
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "cuda"))]
+                let free_vram_mb: Option<u64> = None;
 
-                // Re-apply OS QoS on mode or desktop-pressure transitions so EcoQoS never
-                // stays stuck after startup load clears or mode switches to Dedicated.
-                let qos_key = (mode, plan.desktop_pressured);
+                let plan = oktin_hw::governor::compute_governor_plan_full(
+                    mode,
+                    state.profile.memory.total_mb,
+                    avail,
+                    psi_mem,
+                    psi_cpu,
+                    psi_io,
+                    thermal,
+                    on_battery,
+                    free_vram_mb,
+                    swap_delta,
+                );
+                if let Some(temp_c) = plan.thermal_c {
+                    thermal_predictor.throttle_temp_c =
+                        oktin_hw::governor::ThermalPredictor::for_mode_power(mode, on_battery)
+                            .throttle_temp_c;
+                    thermal_predictor.update(temp_c, 0.5);
+                }
+                let effective_chunk = thermal_predictor.scale_prefill_chunk(plan.prefill_chunk);
+                let max_workers = oktin_core::cpu_engine::cpu_pool::max_pool_threads();
+                let target_workers = ((max_workers as f32 * plan.active_worker_ratio).round()
+                    as usize)
+                    .clamp(1, max_workers);
+                oktin_core::cpu_engine::cpu_pool::set_active_workers(target_workers);
+                state.live_hints.update(
+                    effective_chunk,
+                    plan.yield_us,
+                    plan.trim_level,
+                    plan.memory_trim_level,
+                    target_workers,
+                    plan.auto_spec_allowed,
+                );
+
+                // Re-apply OS QoS and IO QoS only on state transitions.
+                let qos_key = (mode, plan.desktop_pressured || on_battery);
                 if last_qos != Some(qos_key)
                     && oktin_hw::governor::try_apply_os_qos_with_pressure(
                         mode,
-                        plan.desktop_pressured,
+                        plan.desktop_pressured || on_battery,
                     )
                 {
                     last_qos = Some(qos_key);
+                }
+                if last_io_soft != Some(plan.io_soft) {
+                    let _ = oktin_hw::governor::apply_io_qos(plan.io_soft);
+                    last_io_soft = Some(plan.io_soft);
                 }
 
                 if plan.trim_level != last_trim_level
@@ -1105,10 +1190,13 @@ pub fn read_sidecar_bounded(path: &Path, max_bytes: usize) -> Option<String> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         // O_NOFOLLOW | O_NONBLOCK prevents following symlink races or blocking on FIFOs.
-        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "aarch64", target_arch = "arm")
+        ))]
         opts.custom_flags(0x0000_8000 | 0x0000_0800);
         #[cfg(all(
-            target_os = "linux",
+            any(target_os = "linux", target_os = "android"),
             not(any(target_arch = "aarch64", target_arch = "arm"))
         ))]
         opts.custom_flags(0x0002_0000 | 0x0000_0800);
@@ -1353,7 +1441,7 @@ impl StreamEmitter {
             return true;
         }
         if let Some(jc) = &mut self.json_constraint {
-            if !jc.advance_str(piece) {
+            if !jc.try_accept(piece) {
                 return false;
             }
             format_delta_into(&mut self.delta_buf, req_id, piece);

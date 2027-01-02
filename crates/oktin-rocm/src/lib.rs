@@ -31,6 +31,47 @@ impl fmt::Display for RocmError {
 
 impl std::error::Error for RocmError {}
 
+/// Minimum HIP runtime version (`7.14.0`) required for race-free VMM (`amdgpu_bo_va_op`).
+pub const HIP_VMM_MIN_VERSION: i32 = 71_400_000;
+
+/// Recommended Windows HIP PAL environment setting for stable resource caching.
+pub const WINDOWS_HIP_PAL_CACHE_HINT: &str = "GPU_RESOURCE_CACHE_SIZE=256";
+
+/// Returns `true` when `hip_runtime_version` is `>= 7.14.0` and safe for HIP VMM.
+#[inline]
+pub const fn is_hip_vmm_safe(hip_runtime_version: i32) -> bool {
+    hip_runtime_version >= HIP_VMM_MIN_VERSION
+}
+
+/// Returns `true` for AMD RDNA3/3.5/4 targets (`gfx1100`, `gfx1151`, `gfx1201`, etc.).
+pub fn is_rdna3_or_4_arch(gfx_arch: &str) -> bool {
+    let base = gfx_arch.split(':').next().unwrap_or(gfx_arch).trim();
+    base.starts_with("gfx11") || base.starts_with("gfx12")
+}
+
+/// Queries the active HIP runtime version (`major*10_000_000 + minor*100_000 + patch`).
+pub fn hip_runtime_version() -> Result<i32, RocmError> {
+    #[cfg(feature = "rocm")]
+    {
+        let mut ver = 0i32;
+        // SAFETY: valid out pointer to stack i32.
+        let rc = unsafe { ffi::oktin_hip_runtime_version(&mut ver) };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        Ok(ver)
+    }
+    #[cfg(not(feature = "rocm"))]
+    {
+        Err(RocmError::NotCompiledWithRocm)
+    }
+}
+
+/// Returns `true` only when compiled with `rocm` and the runtime supports safe HIP VMM (`>= 7.14`).
+pub fn supports_vmm() -> bool {
+    hip_runtime_version().is_ok_and(is_hip_vmm_safe)
+}
+
 pub fn is_compiled() -> bool {
     cfg!(feature = "rocm")
 }
@@ -40,6 +81,7 @@ mod ffi {
     use std::ffi::c_void;
     unsafe extern "C" {
         pub fn oktin_hip_device_count() -> i32;
+        pub fn oktin_hip_runtime_version(out_version: *mut i32) -> i32;
         pub fn oktin_hip_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
         pub fn oktin_hip_device_info(
             name_buf: *mut i8,
@@ -1483,5 +1525,37 @@ mod tests {
 
         let err = add_opt_bias(&mut x, Some(&[1.0, 2.0]), "k_bias").unwrap_err();
         assert!(err.to_string().contains("k_bias dim mismatch"));
+    }
+
+    #[test]
+    fn test_plan010_rocm_vmm_gate_and_rdna34_guards() {
+        assert!(!is_hip_vmm_safe(0));
+        assert!(!is_hip_vmm_safe(71_300_000));
+        assert!(!is_hip_vmm_safe(HIP_VMM_MIN_VERSION - 1));
+        assert!(is_hip_vmm_safe(HIP_VMM_MIN_VERSION));
+        assert!(is_hip_vmm_safe(72_000_000));
+        if !is_compiled() {
+            assert!(!supports_vmm());
+        }
+
+        assert!(is_rdna3_or_4_arch("gfx1100"));
+        assert!(is_rdna3_or_4_arch("gfx1151:sramecc-:xnack-"));
+        assert!(is_rdna3_or_4_arch("gfx1201"));
+        assert!(!is_rdna3_or_4_arch("gfx942"));
+        assert_eq!(WINDOWS_HIP_PAL_CACHE_HINT, "GPU_RESOURCE_CACHE_SIZE=256");
+
+        let src = include_str!("../../../backends/rocm/q4_gemv.hip");
+        for sym in [
+            "oktin_hip_runtime_version",
+            "oktin_hip_vmm_supported",
+            "oktin_hip_unpack_q4_branchfree",
+            "oktin_hip_gqa_wave32_shuffle_dot",
+            "OKTIN_HIP_VMM_MIN_VERSION",
+        ] {
+            assert!(
+                src.contains(sym),
+                "missing PLAN-010 symbol '{sym}' in backends/rocm/q4_gemv.hip"
+            );
+        }
     }
 }

@@ -1,0 +1,12 @@
+[package]
+name = "oktin-kernels-cpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hot CPU SIMD inner-loop kernels (Q4/BF16/F32/Attention/RMSNorm) compiled at opt-level=3 for Oktin"
+
+[dependencies]
+
+[lints]
+workspace = true

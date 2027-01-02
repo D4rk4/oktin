@@ -3,6 +3,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeculativeMode {
     Off,
+    Auto,
     Ngram,
     Draft,
     Mtp,
@@ -15,6 +16,7 @@ impl SpeculativeMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Auto => "auto",
             Self::Ngram => "ngram",
             Self::Draft => "draft",
             Self::Mtp => "mtp",
@@ -53,6 +55,7 @@ impl SpeculativeMode {
         };
         let modes = [
             Self::Off,
+            Self::Auto,
             Self::Ngram,
             Self::Draft,
             Self::Mtp,
@@ -379,12 +382,16 @@ mod tests {
             vec!["--speculative"],
             vec!["--speculative="],
             vec!["--speculative", "--q4"],
-            vec!["--speculative", "auto"],
+            vec!["--speculative", "bogus"],
             vec!["--speculative=off", "--speculative", "ngram"],
         ] {
             let args = args.into_iter().map(String::from).collect::<Vec<_>>();
             assert!(Mode::resolve(&args, Some("off"), &[]).is_err());
         }
         assert!(Mode::resolve(&[], Some("unknown"), &[]).is_err());
+        assert_eq!(
+            Mode::resolve(&["--speculative".into(), "auto".into()], None, &[]),
+            Ok(Some(Mode::Auto))
+        );
     }
 }

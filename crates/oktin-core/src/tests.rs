@@ -440,3 +440,128 @@ fn loader_stream_limits_reuse_to_the_same_scope() {
         assert_eq!(run(None), 2);
     });
 }
+
+#[test]
+fn bf16_kslice_kernels_match_scalar_reference() {
+    let make_bf16_matrix = |rows: usize, cols: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows * cols * 2);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..(rows * cols) {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let f = (((seed >> 40) as u32) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0;
+            let bits = crate::cpu_engine::f32_to_bf16_bits(f);
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        out
+    };
+    let make_vec = |len: usize, seed_init: u64| -> Vec<f32> {
+        let mut seed = seed_init;
+        (0..len)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((seed >> 40) as u32) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0
+            })
+            .collect()
+    };
+
+    for &in_dim in &[64usize, 256, 300, 512] {
+        let out_dim = 12usize;
+        let data = make_bf16_matrix(out_dim, in_dim);
+        let xs: Vec<Vec<f32>> = (0..7)
+            .map(|t| make_vec(in_dim, 0x1234_5678u64 + t as u64 * 97))
+            .collect();
+
+        for r0 in (0..out_dim).step_by(4) {
+            let mut ref_mat = [[0.0f32; 7]; 4];
+            for r in 0..4 {
+                let stride = in_dim * 2;
+                let row = &data[(r0 + r) * stride..(r0 + r + 1) * stride];
+                for t in 0..7 {
+                    let mut sum = 0.0f32;
+                    for i in 0..in_dim {
+                        sum += bf16_to_f32(u16::from_le_bytes([row[i * 2], row[i * 2 + 1]]))
+                            * xs[t][i];
+                    }
+                    ref_mat[r][t] = sum;
+                }
+            }
+
+            let mut acc_4x4 = [[0.0f32; 4]; 4];
+            let mut acc_4x3 = [[0.0f32; 3]; 4];
+            let mut acc_1 = [0.0f32; 4];
+            let mut k0 = 0usize;
+            while k0 < in_dim {
+                let k1 = (k0 + 256).min(in_dim);
+                dot_bf16_4x4_kslice(
+                    &data,
+                    r0,
+                    in_dim,
+                    k0,
+                    k1,
+                    [&xs[0], &xs[1], &xs[2], &xs[3]],
+                    &mut acc_4x4,
+                );
+                dot_bf16_4x3_kslice(
+                    &data,
+                    r0,
+                    in_dim,
+                    k0,
+                    k1,
+                    [&xs[4], &xs[5], &xs[6]],
+                    &mut acc_4x3,
+                );
+                dot_bf16_4rows_kslice(&data, r0, in_dim, k0, k1, &xs[2], &mut acc_1);
+                k0 = k1;
+            }
+
+            for r in 0..4 {
+                for t in 0..4 {
+                    assert!(acc_4x4[r][t].is_finite());
+                    let diff = (acc_4x4[r][t] - ref_mat[r][t]).abs();
+                    assert!(
+                        diff <= 1e-4,
+                        "4x4 mismatch in_dim={in_dim} r0={r0} r={r} t={t}: got={} ref={} diff={diff}",
+                        acc_4x4[r][t],
+                        ref_mat[r][t]
+                    );
+                }
+                for t in 0..3 {
+                    assert!(acc_4x3[r][t].is_finite());
+                    let diff = (acc_4x3[r][t] - ref_mat[r][4 + t]).abs();
+                    assert!(
+                        diff <= 1e-4,
+                        "4x3 mismatch in_dim={in_dim} r0={r0} r={r} t={t}: got={} ref={} diff={diff}",
+                        acc_4x3[r][t],
+                        ref_mat[r][4 + t]
+                    );
+                }
+                assert!(acc_1[r].is_finite());
+                let diff = (acc_1[r] - ref_mat[r][2]).abs();
+                assert!(
+                    diff <= 1e-4,
+                    "4rows mismatch in_dim={in_dim} r0={r0} r={r}: got={} ref={} diff={diff}",
+                    acc_1[r],
+                    ref_mat[r][2]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn apply_rope_blocked_matches_apply_rope() {
+    for &head_dim in &[64usize, 128, 256] {
+        let mut a: Vec<f32> = (0..head_dim).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let mut b = a.clone();
+        apply_rope(&mut a, 37, head_dim, 10_000.0);
+        apply_rope_blocked(&mut b, 37, head_dim, 10_000.0);
+        let max_abs = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_abs <= 1e-6, "head_dim={head_dim} max_abs={max_abs}");
+    }
+}

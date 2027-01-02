@@ -11,16 +11,24 @@ name = "oktin"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["cpu-base"]
+cpu-base = []
 kv-ssd = []
+ssd-aead = ["oktin-kv/ssd-aead"]
 cuda = ["oktin-cuda/cuda"]
 nvrtc = ["oktin-cuda/nvrtc"]
+cuda-sm75-marlin = ["cuda", "oktin-cuda/cuda-sm75-marlin"]
+cuda-sm120 = ["cuda", "oktin-cuda/cuda-sm120"]
 rocm = ["oktin-rocm/rocm"]
 metal = ["oktin-metal/metal"]
 vulkan = ["oktin-vulkan/vulkan"]
 quant-e8p = ["oktin-core/quant-e8p"]
+trellis-mul1 = ["oktin-core/trellis-mul1", "oktin-quant/trellis-mul1"]
+bitnet-158 = ["oktin-core/bitnet-158"]
+spec-experimental = ["oktin-core/spec-experimental"]
 vision = ["oktin-core/vision"]
 audio = ["oktin-core/audio"]
+sparse-attn = ["oktin-kv/sparse-attn", "oktin-backend/sparse-attn", "oktin-core/sparse-attn"]
 
 [dependencies]
 oktin-backend = { path = "../oktin-backend" }

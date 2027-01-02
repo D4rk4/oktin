@@ -19,6 +19,7 @@ pub struct CpuResidentEngine {
     pub sampling: SamplingConfig,
     prefill_chunk: usize,
     yield_ms: u64,
+    live_hints: Option<std::sync::Arc<oktin_protocol::LiveGovernorHints>>,
     rng_state: u64,
     /// Sparse MoE expert residency cache wired into `forward_tokens` & `set_trim_level`.
     pub moe_cache: crate::moe_cache::MoeExpertCache,
@@ -154,6 +155,8 @@ impl CpuResidentEngine {
     }
 
     /// Loads every tensor into RAM with an optional per-layer progress callback `(done, total)`.
+    #[cold]
+    #[inline(never)]
     pub fn load_with_policy_budget_progress(
         loader: &dyn ModelFormatLoader,
         max_seq: usize,
@@ -167,6 +170,7 @@ impl CpuResidentEngine {
         let cfg = CpuModelConfig::from_loader(loader, max_seq)?;
         let entries = loader.tensor_entries();
         let n_layers = loader.metadata().layer_count as usize;
+        #[cfg(feature = "bitnet-158")]
         let is_native_ternary = loader
             .metadata()
             .architectures
@@ -178,6 +182,8 @@ impl CpuResidentEngine {
                 .quantization_method
                 .as_deref()
                 .is_some_and(crate::bitnet_158::is_native_ternary_arch);
+        #[cfg(not(feature = "bitnet-158"))]
+        let is_native_ternary = false;
         let total_model_bytes: usize = entries
             .iter()
             .map(|e| loader.weights_slice(&e.name).map(|b| b.len()).unwrap_or(0))
@@ -232,7 +238,7 @@ impl CpuResidentEngine {
             let tier = policy.resolve_tensor(name, n_layers);
             let t_q = std::time::Instant::now();
             let mut w = HostWeight::from_bf16_with_tier(&bf16, out_dim, in_dim, tier)?;
-            w.repack_q4_4row_tiles();
+            w.repack_q4_auto_tiles();
             timings.borrow_mut().quantize += t_q.elapsed();
             let _ = loader.advise_tensor(name, AdviceHint::DontNeed);
             Ok(w)
@@ -356,7 +362,12 @@ impl CpuResidentEngine {
                 layer.set_zdr_strict(true);
             }
         }
-        let rope = Rope::new_partial(cfg.head_dim, cfg.rotary_dim, cfg.rope_theta);
+        let rope = Rope::new_with_scaling(
+            cfg.head_dim,
+            cfg.rotary_dim,
+            cfg.rope_theta,
+            cfg.rope_scaling,
+        );
         oktin_protocol::oktin_log!(
             oktin_protocol::LogLevel::Info,
             "oktin-core",
@@ -387,6 +398,7 @@ impl CpuResidentEngine {
             sampling: SamplingConfig::default(),
             prefill_chunk: PREFILL_CHUNK,
             yield_ms: 0,
+            live_hints: None,
             rng_state: 42,
             moe_cache,
             trim_level: oktin_hw::governor::TrimLevel::L0Normal,
@@ -405,6 +417,28 @@ impl CpuResidentEngine {
             layer.set_turbo_kv(enabled, idx);
         }
         self.use_turbo_kv = enabled;
+    }
+
+    /// Selects the `TurboQuantMode` (`turbo`, `turbo4`, `turbo4qjl`) across every `CpuLayer`.
+    pub fn set_turbo_mode(&mut self, mode: crate::kv_turbo::TurboQuantMode) {
+        self.cached_tokens.clear();
+        for (idx, layer) in self.layers.iter_mut().enumerate() {
+            layer.set_turbo_mode(mode, idx);
+        }
+        self.use_turbo_kv = true;
+    }
+
+    /// Enables block-aligned GDN checkpoints only when caller permits prefix caching
+    /// (`ZdrMode::Standard --allow-prefix-cache`).
+    pub fn set_gdn_prefix_cache(&mut self, allow: bool) {
+        for layer in &mut self.layers {
+            if let Some(ref mut gdn) = layer.linear_attn {
+                gdn.allow_prefix_cache = allow;
+                if !allow {
+                    gdn.gdn_radix.invalidate_all();
+                }
+            }
+        }
     }
 
     /// Propagates live OS memory-pressure [`oktin_hw::governor::TrimLevel`] to the MoE cache.
@@ -521,6 +555,8 @@ impl CpuResidentEngine {
     }
 
     /// Plans a contiguous flash/SSD layer read with explicit `EPERM`/`EINVAL` fallback support.
+    #[cold]
+    #[inline(never)]
     pub fn plan_cold_layer_stream(
         storage: oktin_hw::profile::StorageClass,
         page_size: usize,
@@ -558,7 +594,27 @@ impl CpuResidentEngine {
         )
     }
 
+    /// Creates a `4 KiB`-aligned double-buffered cold-layer streamer (zero per-bundle heap allocs).
+    #[cold]
+    #[inline(never)]
+    pub fn open_cold_layer_streamer(
+        path: &std::path::Path,
+        storage: oktin_hw::profile::StorageClass,
+        page_size: usize,
+        sector_size: usize,
+    ) -> std::io::Result<(std::fs::File, crate::flash_stream::DoubleBufferedReader)> {
+        let (file, direct_io) = crate::flash_stream::open_direct_or_fallback(path, storage)?;
+        let reader = crate::flash_stream::DoubleBufferedReader::new(
+            storage,
+            page_size,
+            sector_size,
+            direct_io,
+        )?;
+        Ok((file, reader))
+    }
+
     /// Executes a native BitNet b1.58 ternary matvec strictly gated by checkpoint metadata.
+    #[cfg(feature = "bitnet-158")]
     pub fn run_ternary_matvec_checked(
         arch_name: &str,
         packed: &[u8],
@@ -577,6 +633,30 @@ impl CpuResidentEngine {
             prefill_chunk.clamp(8, 256)
         };
         self.yield_ms = yield_ms.min(10);
+    }
+
+    pub fn set_live_governor_hints(
+        &mut self,
+        hints: std::sync::Arc<oktin_protocol::LiveGovernorHints>,
+    ) {
+        self.live_hints = Some(hints);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pace_governor_yield(&self) {
+        let yield_us = self
+            .live_hints
+            .as_deref()
+            .map_or(self.yield_ms.saturating_mul(1000), |h| h.yield_us());
+        if yield_us == 0 {
+            return;
+        }
+        if yield_us <= 200 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(yield_us));
+        }
     }
 
     pub fn weights_bytes(&self) -> usize {
@@ -1150,12 +1230,8 @@ impl CpuResidentEngine {
             self.cached_tokens.extend_from_slice(&prompt[pos..end]);
             prev_tok = self.forward_tokens(&prompt[pos..end], pos, is_last);
             pos = end;
-            if !is_last && self.yield_ms > 0 {
-                if self.yield_ms == 1 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(self.yield_ms));
-                }
+            if !is_last {
+                self.pace_governor_yield();
             }
         }
 
@@ -1174,11 +1250,14 @@ impl CpuResidentEngine {
             .adaptive
             .then(|| oktin_protocol::AdaptiveSpeculation::new(k));
         let mut ema = oktin_protocol::NgramEma::default();
+        let mut estimator = crate::speculative::OnlineAcceptanceEstimator::new();
+        let mut sam = crate::speculative::SuffixAutomaton::new();
         let mut draft_tokens = Vec::with_capacity(k);
         let mut verify_input = Vec::with_capacity(k + 1);
         let mut hist = Vec::with_capacity(self.cached_tokens.len() + max_new_tokens);
         hist.extend_from_slice(&self.cached_tokens);
         hist.push(prev_tok);
+        sam.extend_slice(&hist);
 
         while emitted < max_new_tokens {
             let cur_len = self.cached_tokens.len();
@@ -1186,11 +1265,20 @@ impl CpuResidentEngine {
                 break;
             }
             let room = (max_new_tokens - emitted).min(max_seq - cur_len - 1);
-            let round_k = policy.as_mut().map_or(k, |p| p.next_k()).min(room);
+            let policy_k = policy.as_mut().map_or(k, |p| p.next_k());
+            let budget_k = if estimator.step_count() >= 2 {
+                estimator.recommend_depth(1, 0, policy_k)
+            } else {
+                policy_k
+            };
+            let round_k = budget_k.min(room);
             let started = policy.as_ref().map(|_| std::time::Instant::now());
             draft_tokens.clear();
             if round_k > 0 && ema.should_draft() {
-                oktin_protocol::propose_ngram_draft(&hist, 5, 2, round_k, &mut draft_tokens);
+                draft_tokens = sam.propose_draft(&hist, round_k);
+                if draft_tokens.is_empty() {
+                    oktin_protocol::propose_ngram_draft(&hist, 5, 2, round_k, &mut draft_tokens);
+                }
             }
             if draft_tokens.is_empty() {
                 self.cached_tokens.push(prev_tok);
@@ -1211,6 +1299,7 @@ impl CpuResidentEngine {
                     break;
                 }
                 hist.push(next_tok);
+                sam.extend(next_tok);
                 prev_tok = next_tok;
                 continue;
             }
@@ -1239,6 +1328,7 @@ impl CpuResidentEngine {
                     break;
                 }
                 hist.push(t_tok);
+                sam.extend(t_tok);
                 if t_tok == d_tok {
                     accepted += 1;
                     stats.accepted += 1;
@@ -1262,6 +1352,7 @@ impl CpuResidentEngine {
                         stop = true;
                     }
                     hist.push(bonus);
+                    sam.extend(bonus);
                     prev_tok = bonus;
                 }
             }
@@ -1274,6 +1365,7 @@ impl CpuResidentEngine {
                 l.truncate(committed_end, kvd);
             }
             ema.record(accepted, draft_tokens.len());
+            estimator.update(accepted, draft_tokens.len());
             if !stop && let (Some(policy), Some(elapsed)) = (&mut policy, elapsed) {
                 policy.record(round_k, draft_tokens.len(), accepted, elapsed);
             }
@@ -1281,6 +1373,8 @@ impl CpuResidentEngine {
                 break;
             }
         }
+        estimator.reset();
+        sam.clear();
         oktin_protocol::zeroize_u32(&mut hist);
         oktin_protocol::zeroize_u32(&mut draft_tokens);
         oktin_protocol::zeroize_u32(&mut verify_input);
@@ -1761,6 +1855,8 @@ impl oktin_backend::KvTransfer for CpuResidentEngine {
         self.validate_snapshot_shape(block_size)
     }
 
+    #[cold]
+    #[inline(never)]
     fn export_kv(&mut self, block_size: usize, blocks: &[usize]) -> Result<Vec<u8>, String> {
         let len = self.validate_snapshot_blocks(block_size, blocks)?;
         let mut out = Vec::new();
@@ -1774,6 +1870,8 @@ impl oktin_backend::KvTransfer for CpuResidentEngine {
         Ok(out)
     }
 
+    #[cold]
+    #[inline(never)]
     fn import_kv(
         &mut self,
         block_size: usize,
@@ -2144,28 +2242,31 @@ mod tests {
         assert_eq!(plan.bundle_offset % 4096, 0);
 
         // BitNet b1.58: refuse dense model cleanly, accept native ternary
-        let packed = crate::bitnet_158::pack_ternary_2bit(&[1, -1, 0, 1]);
-        assert!(
-            CpuResidentEngine::run_ternary_matvec_checked(
-                "Qwen2ForCausalLM",
+        #[cfg(feature = "bitnet-158")]
+        {
+            let packed = crate::bitnet_158::pack_ternary_2bit(&[1, -1, 0, 1]);
+            assert!(
+                CpuResidentEngine::run_ternary_matvec_checked(
+                    "Qwen2ForCausalLM",
+                    &packed,
+                    &[1.0, 2.0, 3.0, 4.0],
+                    1,
+                    4,
+                    1.0,
+                )
+                .is_err()
+            );
+            let y = CpuResidentEngine::run_ternary_matvec_checked(
+                "BitNetForCausalLM",
                 &packed,
                 &[1.0, 2.0, 3.0, 4.0],
                 1,
                 4,
                 1.0,
             )
-            .is_err()
-        );
-        let y = CpuResidentEngine::run_ternary_matvec_checked(
-            "BitNetForCausalLM",
-            &packed,
-            &[1.0, 2.0, 3.0, 4.0],
-            1,
-            4,
-            1.0,
-        )
-        .expect("native ternary");
-        assert!((y[0] - 3.0).abs() < 1e-6);
+            .expect("native ternary");
+            assert!((y[0] - 3.0).abs() < 1e-6);
+        }
     }
 
     fn make_test_engine() -> CpuResidentEngine {
@@ -2349,6 +2450,7 @@ mod tests {
             is_moe: false,
             is_causal: true,
             is_encoder_post_ln: false,
+            rope_scaling: RopeScaling::None,
         };
         let make_w = |rows: usize, cols: usize, seed: usize| -> HostWeight {
             let bytes: Vec<u8> = (0..rows * cols)
@@ -2386,6 +2488,7 @@ mod tests {
                 linear_attn: None,
                 kv: HeadMajorKv::default(),
                 turbo_seed: 0,
+                turbo_mode: crate::kv_turbo::TurboQuantMode::I8,
                 turbo_n_kv: 0,
                 turbo_padded_hd: 0,
                 zdr_strict: false,
@@ -2393,6 +2496,8 @@ mod tests {
                 k_turbo_scale: Vec::new(),
                 v_turbo: Vec::new(),
                 v_turbo_scale: Vec::new(),
+                k_turbo_blocks: Vec::new(),
+                v_turbo_blocks: Vec::new(),
             };
             CpuResidentEngine {
                 rope: Rope::new(hd, cfg.rope_theta),
@@ -2416,6 +2521,7 @@ mod tests {
                 logits_scratch: Vec::new(),
                 prefill_chunk: 8,
                 yield_ms: 0,
+                live_hints: None,
                 moe_cache: crate::moe_cache::MoeExpertCache::new(false, 8),
                 trim_level: oktin_hw::governor::TrimLevel::L0Normal,
                 use_turbo_kv: false,
@@ -3107,6 +3213,7 @@ mod tests {
         assert_eq!(engine.moe_cache.resident_count(), 1);
     }
 
+    #[cfg(feature = "bitnet-158")]
     #[test]
     fn mock_bitnet_158_loads_and_runs_ternary_forward() {
         use oktin_loader::{LoaderError, ModelFormat, ModelMetadata, TensorDtype, TensorEntry};

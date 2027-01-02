@@ -197,6 +197,11 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/nvfp4_activation.cuh");
     println!("cargo:rerun-if-changed=kernels/nvfp4_prefill.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen4_gdn_prefill.cuh");
+    println!("cargo:rerun-if-changed=kernels/config_arch.cuh");
+    println!("cargo:rerun-if-changed=kernels/config_sm75.cuh");
+    println!("cargo:rerun-if-changed=kernels/config_sm80.cuh");
+    println!("cargo:rerun-if-changed=kernels/config_sm89.cuh");
+    println!("cargo:rerun-if-changed=kernels/config_sm120.cuh");
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_EMBED_PTX");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -339,6 +344,18 @@ fn main() {
         }
         if has_sm61_code {
             cmd.arg("-DOKTIN_HAS_SM61_CODE");
+        }
+        if env::var("CARGO_FEATURE_CUDA_SM75_MARLIN").is_ok() {
+            cmd.arg("-DOKTIN_ENABLE_SM75_MARLIN");
+        }
+        if env::var("CARGO_FEATURE_CUDA_SM120").is_ok() {
+            cmd.arg("-DOKTIN_ENABLE_SM120");
+        }
+        if env::var("CARGO_FEATURE_CUDA_TURBO_BLOCK32").is_ok() {
+            cmd.arg("-DOKTIN_ENABLE_TURBO_BLOCK32");
+        }
+        if env::var("CARGO_FEATURE_TRELLIS_MUL1").is_ok() {
+            cmd.arg("-DOKTIN_TRELLIS_MUL1");
         }
         let embed_ptx = env::var("OKTIN_CUDA_EMBED_PTX")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

@@ -135,6 +135,7 @@ version = "0.1.4"
 dependencies = [
  "oktin-backend",
  "oktin-hw",
+ "oktin-kernels-cpu",
  "oktin-kv",
  "oktin-loader",
  "oktin-protocol",
@@ -210,6 +211,10 @@ dependencies = [
 
 [[package]]
 name = "oktin-ipc"
+version = "0.1.4"
+
+[[package]]
+name = "oktin-kernels-cpu"
 version = "0.1.4"
 
 [[package]]

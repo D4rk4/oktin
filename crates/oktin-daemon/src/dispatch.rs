@@ -282,6 +282,18 @@ pub(crate) fn dispatch_request(
                 );
                 return;
             };
+            if state.live_hints.memory_trim_level() == oktin_protocol::TrimLevel::L4RejectNew {
+                state.unregister_request(&req.id);
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(
+                        &req.id,
+                        "memory_pressure",
+                        "Host RAM/VRAM critically low; request rejected to prevent OOM",
+                    ),
+                );
+                return;
+            }
             let started = Instant::now();
             // Resolve alias/profile overrides without holding the mutex during inference.
             let profile_key = req.model.as_deref().unwrap_or(&state.model_name);
@@ -422,6 +434,15 @@ pub(crate) fn dispatch_request(
                 .map(|(_, v)| matches!(v.trim(), "1" | "true"))
                 .next_back()
                 .unwrap_or(false);
+            let effective_session_key = per_req_spec
+                .as_deref()
+                .unwrap_or_default()
+                .split(';')
+                .filter_map(|pair| pair.split_once('='))
+                .filter(|(k, _)| k.trim() == "session_scope")
+                .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
+                .rfind(|&v| v != 0)
+                .unwrap_or(session_key);
             let role_end = state.arch_desc.chat_role_end;
             let eos_id = state
                 .tokenizer
@@ -459,7 +480,7 @@ pub(crate) fn dispatch_request(
                     .unwrap_or(false)
                     .then(oktin_core::grammar::JsonConstraint::object);
                 let scope = (state.zdr.mode == ZdrMode::Standard && state.zdr.allow_prefix_cache)
-                    .then_some(session_key);
+                    .then_some(effective_session_key);
                 match service.submit_scoped(
                     token_ids,
                     effective_cfg,
@@ -484,7 +505,7 @@ pub(crate) fn dispatch_request(
                 return;
             }
 
-            let effective_max_tokens = effective_cfg.max_tokens.clamp(1, 2048);
+            let effective_max_tokens = effective_cfg.max_tokens.clamp(1, 16384);
             let mut continuous_guard =
                 state.admit_continuous_seq(token_ids.len(), effective_max_tokens);
             // Acquire a scheduler slot (blocks on Condvar until admitted; RAII release on exit/cancel/panic).
@@ -529,11 +550,17 @@ pub(crate) fn dispatch_request(
                     if let Ok(mut cg) = state.cuda.engine.lock()
                         && let Some(ref mut ce) = *cg
                     {
-                        let prefix_plan = state
-                            .resident_prefix
-                            .lock()
-                            .map(|mut rp| rp.prepare(&state.zdr, session_key, token_ids))
-                            .unwrap_or_default();
+                        let prefix_plan = if ResidentPrefixBridge::is_enabled(&state.zdr) {
+                            state
+                                .resident_prefix
+                                .lock()
+                                .map(|mut rp| {
+                                    rp.prepare(&state.zdr, effective_session_key, token_ids)
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            ResidentPrefixPlan::default()
+                        };
                         if prefix_plan.prefix_reuse_len == 0 {
                             ce.clear_kv();
                         } else {
@@ -556,13 +583,14 @@ pub(crate) fn dispatch_request(
                             );
                         }
                         ce.set_governor_hints(
-                            state.live_prefill_chunk.load(Ordering::Relaxed),
-                            state.live_yield_ms.load(Ordering::Relaxed),
+                            state.live_hints.prefill_chunk(),
+                            state.live_hints.yield_us().div_ceil(1000),
                         );
+                        ce.set_live_governor_hints(Arc::clone(&state.live_hints));
                         let mut ttft_ms: u64 = 0;
                         let mut first = true;
                         let mut cancelled = false;
-                        let max_new = ce.sampling.max_tokens.clamp(1, 2048);
+                        let max_new = ce.sampling.max_tokens.clamp(1, 16384);
                         let mut draft_guard = if ce.sampling.temperature <= 0.0 {
                             state.cuda.draft_engine.lock().ok()
                         } else {
@@ -620,7 +648,9 @@ pub(crate) fn dispatch_request(
                                 }
                                 (c, p, o)
                             })
-                            } else if state.speculative_ngram.load(Ordering::Relaxed)
+                            } else if (state.speculative_ngram.load(Ordering::Relaxed)
+                                || (state.speculative_auto.load(Ordering::Relaxed)
+                                    && state.live_hints.auto_spec_allowed()))
                                 && ce.sampling.temperature <= 0.0
                                 && ce.cpu_layer_count() == 0
                             {
@@ -719,7 +749,7 @@ pub(crate) fn dispatch_request(
                                     if let Ok(mut rp) = state.resident_prefix.lock() {
                                         rp.commit(
                                             &state.zdr,
-                                            session_key,
+                                            effective_session_key,
                                             prefix_plan.epoch,
                                             token_ids,
                                         );
@@ -911,11 +941,15 @@ pub(crate) fn dispatch_request(
                 if let Ok(mut cq) = state.cpu_q4_engine.lock()
                     && let Some(ref mut ce) = *cq
                 {
-                    let prefix_plan = state
-                        .resident_prefix
-                        .lock()
-                        .map(|mut rp| rp.prepare(&state.zdr, session_key, token_ids))
-                        .unwrap_or_default();
+                    let prefix_plan = if ResidentPrefixBridge::is_enabled(&state.zdr) {
+                        state
+                            .resident_prefix
+                            .lock()
+                            .map(|mut rp| rp.prepare(&state.zdr, effective_session_key, token_ids))
+                            .unwrap_or_default()
+                    } else {
+                        ResidentPrefixPlan::default()
+                    };
                     if prefix_plan.prefix_reuse_len == 0 {
                         ce.clear_kv();
                     } else {
@@ -928,13 +962,14 @@ pub(crate) fn dispatch_request(
                         prefix_plan.tombstoned_blocks,
                     );
                     ce.set_governor_hints(
-                        state.live_prefill_chunk.load(Ordering::Relaxed),
-                        state.live_yield_ms.load(Ordering::Relaxed),
+                        state.live_hints.prefill_chunk(),
+                        state.live_hints.yield_us().div_ceil(1000),
                     );
+                    ce.set_live_governor_hints(Arc::clone(&state.live_hints));
                     let mut ttft_ms: u64 = 0;
                     let mut first = true;
                     let mut cancelled = false;
-                    let max_new = ce.sampling.max_tokens.clamp(1, 2048);
+                    let max_new = ce.sampling.max_tokens.clamp(1, 16384);
                     #[cfg(feature = "vision")]
                     let vis_prefix: Option<(Vec<f32>, Vec<u32>)> = if let Some(start) =
                         prompt.find("[image:data:image/")
@@ -1019,7 +1054,9 @@ pub(crate) fn dispatch_request(
                                 oktin_protocol::zeroize_u32(&mut clean_toks);
                             }
                             res
-                        } else if state.speculative_ngram.load(Ordering::Relaxed)
+                        } else if (state.speculative_ngram.load(Ordering::Relaxed)
+                            || (state.speculative_auto.load(Ordering::Relaxed)
+                                && state.live_hints.auto_spec_allowed()))
                             && ce.sampling.temperature <= 0.0
                         {
                             let draft_k = state.speculative_k.load(Ordering::SeqCst);
@@ -1054,7 +1091,9 @@ pub(crate) fn dispatch_request(
                             ce.generate_stream(token_ids, max_new, eos_id, &mut on_cpu_tok)
                         }
                         #[cfg(not(feature = "vision"))]
-                        if state.speculative_ngram.load(Ordering::Relaxed)
+                        if (state.speculative_ngram.load(Ordering::Relaxed)
+                            || (state.speculative_auto.load(Ordering::Relaxed)
+                                && state.live_hints.auto_spec_allowed()))
                             && ce.sampling.temperature <= 0.0
                         {
                             let draft_k = state.speculative_k.load(Ordering::SeqCst);
@@ -1109,7 +1148,12 @@ pub(crate) fn dispatch_request(
                         } else if ResidentPrefixBridge::is_enabled(&state.zdr)
                             && let Ok(mut rp) = state.resident_prefix.lock()
                         {
-                            rp.commit(&state.zdr, session_key, prefix_plan.epoch, token_ids);
+                            rp.commit(
+                                &state.zdr,
+                                effective_session_key,
+                                prefix_plan.epoch,
+                                token_ids,
+                            );
                         }
                         let _ = emitter.flush(writer, &req.id);
                         let total_s = started.elapsed().as_secs_f32();

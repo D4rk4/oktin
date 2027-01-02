@@ -142,6 +142,11 @@ pub trait ComputeBackend: Send + Sync {
     /// Returns current backend memory & layer placement statistics.
     fn stats(&self) -> BackendStats;
 
+    /// Declarative capability traits for unified daemon dispatch (TDP-005).
+    fn traits(&self) -> BackendTraits {
+        BackendTraits::default()
+    }
+
     /// Returns which canonical ops are supported (default: all 18 via native or safe fallback rung).
     fn supported_ops(&self) -> &'static [CanonicalOp] {
         &CanonicalOp::ALL
@@ -239,6 +244,87 @@ pub trait HybridCpuOverflow: Send + Sync {
     fn truncate_kv(&mut self, new_len: usize, kv_dim: usize);
 }
 
+/// Declarative hardware/backend capability traits for unified daemon dispatch (TDP-005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendTraits {
+    pub supports_paged_kv: bool,
+    pub supports_resident_decode: bool,
+    pub supports_graphs: bool,
+    pub preferred_kv_layout: &'static str,
+}
+
+impl Default for BackendTraits {
+    fn default() -> Self {
+        Self {
+            supports_paged_kv: false,
+            supports_resident_decode: false,
+            supports_graphs: false,
+            preferred_kv_layout: "head_major",
+        }
+    }
+}
+
+/// Compile-free declarative fusion pattern descriptor (`PLAN-012`, `CR-06`, zero LLVM/MLIR/Python).
+#[cfg(feature = "sparse-attn")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusedPattern {
+    ResidualAddRmsNorm,
+    QkNormRopeKvInsert {
+        neox_half: bool,
+        folded_k_scale: bool,
+    },
+    SwiGluDualLinear,
+    LinearEpilogueQuant {
+        bits: u8,
+    },
+}
+
+/// Resolved backend dispatch plan produced at load/plan time without runtime JIT compilation.
+#[cfg(feature = "sparse-attn")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FusedKernelPlan {
+    pub pattern: FusedPattern,
+    pub canonical_ops: &'static [CanonicalOp],
+    pub uses_paged_kv: bool,
+    pub single_launch: bool,
+}
+
+/// Maps a declarative [`FusedPattern`] onto pre-verified [`CanonicalOp`] sequences using
+/// the backend's [`BackendTraits`] (`TDP-005`).
+#[cfg(feature = "sparse-attn")]
+pub fn resolve_fused_pattern(traits: &BackendTraits, pattern: FusedPattern) -> FusedKernelPlan {
+    match pattern {
+        FusedPattern::ResidualAddRmsNorm => FusedKernelPlan {
+            pattern,
+            canonical_ops: &[CanonicalOp::ResidualAddRmsNorm],
+            uses_paged_kv: false,
+            single_launch: traits.supports_resident_decode,
+        },
+        FusedPattern::QkNormRopeKvInsert { .. } => FusedKernelPlan {
+            pattern,
+            canonical_ops: &[
+                CanonicalOp::RmsNorm,
+                CanonicalOp::RopeApply,
+                CanonicalOp::KvAppend,
+            ],
+            uses_paged_kv: traits.supports_paged_kv,
+            single_launch: traits.supports_resident_decode && traits.supports_paged_kv,
+        },
+        FusedPattern::SwiGluDualLinear => FusedKernelPlan {
+            pattern,
+            canonical_ops: &[CanonicalOp::SwiGluFused],
+            uses_paged_kv: false,
+            single_launch: traits.supports_resident_decode,
+        },
+        FusedPattern::LinearEpilogueQuant { .. } => FusedKernelPlan {
+            pattern,
+            canonical_ops: &[CanonicalOp::GemvQuant, CanonicalOp::QuantizeActQ8],
+            uses_paged_kv: false,
+            single_launch: traits.supports_resident_decode,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +389,60 @@ mod tests {
             backend
                 .batched_gemm_f32(2, 3, 4, &a[..4], &b, &mut out)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn test_backend_traits_defaults() {
+        let t = BackendTraits::default();
+        assert!(!t.supports_paged_kv);
+        assert!(!t.supports_resident_decode);
+        assert!(!t.supports_graphs);
+        assert_eq!(t.preferred_kv_layout, "head_major");
+    }
+
+    #[cfg(feature = "sparse-attn")]
+    #[test]
+    fn test_fused_pattern_resolution_compile_free() {
+        let cpu = BackendTraits::default();
+        let p_cpu = resolve_fused_pattern(
+            &cpu,
+            FusedPattern::QkNormRopeKvInsert {
+                neox_half: true,
+                folded_k_scale: false,
+            },
+        );
+        assert_eq!(
+            p_cpu.canonical_ops,
+            &[
+                CanonicalOp::RmsNorm,
+                CanonicalOp::RopeApply,
+                CanonicalOp::KvAppend
+            ]
+        );
+        assert!(!p_cpu.uses_paged_kv);
+        assert!(!p_cpu.single_launch);
+
+        let gpu = BackendTraits {
+            supports_paged_kv: true,
+            supports_resident_decode: true,
+            supports_graphs: true,
+            preferred_kv_layout: "block_major",
+        };
+        let p_gpu = resolve_fused_pattern(
+            &gpu,
+            FusedPattern::QkNormRopeKvInsert {
+                neox_half: false,
+                folded_k_scale: true,
+            },
+        );
+        assert!(p_gpu.uses_paged_kv);
+        assert!(p_gpu.single_launch);
+        assert!(resolve_fused_pattern(&gpu, FusedPattern::ResidualAddRmsNorm).single_launch);
+        assert!(resolve_fused_pattern(&gpu, FusedPattern::SwiGluDualLinear).single_launch);
+        assert!(
+            resolve_fused_pattern(&gpu, FusedPattern::LinearEpilogueQuant { bits: 8 })
+                .single_launch
         );
     }
 }

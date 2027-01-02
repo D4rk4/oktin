@@ -10,10 +10,210 @@ use std::path::{Path, PathBuf};
 pub const Q4_CACHE_MAGIC: [u8; 8] = *b"OKTQ4C01";
 pub const Q4_CACHE_VERSION_V1: u32 = 1;
 pub const Q4_CACHE_VERSION: u32 = 2;
+pub const Q4_CACHE_VERSION_V3: u32 = 3;
 pub const Q4_CACHE_HEADER_SIZE_V1: usize = 32;
 pub const Q4_CACHE_HEADER_SIZE: usize = 48;
+pub const Q4_CACHE_HEADER_SIZE_V3: usize = 64;
+pub const FP_SAMPLE_COUNT: usize = 7;
+pub const FP_SAMPLE_BYTES: usize = 65_536; // 64 KiB
 
-/// Quantization and evaluation provenance persisted inside `.oktin` v2 cache headers.
+/// Weight packing layout recorded inside `.oktin` v3 headers (TDP-003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PackingLayout {
+    RowMajor = 0,
+    Tiled4Row = 1,
+    Tiled16Row = 2,
+    Mul1Trellis16x16 = 3,
+}
+
+impl PackingLayout {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::RowMajor),
+            1 => Some(Self::Tiled4Row),
+            2 => Some(Self::Tiled16Row),
+            3 => Some(Self::Mul1Trellis16x16),
+            _ => None,
+        }
+    }
+
+    pub fn tile_rows(self) -> usize {
+        match self {
+            Self::RowMajor => 1,
+            Self::Tiled4Row => 4,
+            Self::Tiled16Row | Self::Mul1Trellis16x16 => 16,
+        }
+    }
+
+    pub fn matches_out_dim(self, out_dim: usize) -> bool {
+        out_dim.is_multiple_of(self.tile_rows())
+    }
+}
+
+/// Borrowed tuple returned by [`Q4CacheMmap::get_typed`]: `(layout, out_dim, in_dim, payload, scales)`.
+pub type TypedCacheEntry<'a> = (PackingLayout, usize, usize, &'a [u8], &'a [u8]);
+
+/// Expected packed `(q4_bytes, bf16_scales_bytes)` for a `Q4_G64` matrix with checked arithmetic.
+pub fn expected_q4_g64_bytes(out_dim: usize, in_dim: usize) -> Option<(usize, usize)> {
+    let groups = in_dim.div_ceil(64);
+    let q4_bytes = out_dim.checked_mul(groups)?.checked_mul(32)?;
+    let scales_bytes = out_dim.checked_mul(groups)?.checked_mul(2)?;
+    Some((q4_bytes, scales_bytes))
+}
+
+/// Expected packed `(states_bytes, scales_f32_bytes)` for a `Mul1Trellis16x16` matrix.
+/// Each `16×16` tile (256 weights) stores 64 `u32` states (`256 B`) and 1 `f32` scale (`4 B`).
+pub fn expected_mul1_trellis_bytes(out_dim: usize, in_dim: usize) -> Option<(usize, usize)> {
+    if !out_dim.is_multiple_of(16) || !in_dim.is_multiple_of(16) {
+        return None;
+    }
+    let tiles = (out_dim / 16).checked_mul(in_dim / 16)?;
+    let states_bytes = tiles.checked_mul(256)?;
+    let scales_bytes = tiles.checked_mul(4)?;
+    Some((states_bytes, scales_bytes))
+}
+
+/// Infers the exact packing layout of a single v3 tensor entry without runtime repacking.
+/// Supports mixed-precision `.oktin` v3 files combining `Q4_G64` and `Mul1Trellis16x16`.
+pub fn resolve_layer_packing(
+    header_layout: PackingLayout,
+    out_dim: usize,
+    in_dim: usize,
+    payload_len: usize,
+    scales_len: usize,
+) -> Option<PackingLayout> {
+    if expected_mul1_trellis_bytes(out_dim, in_dim) == Some((payload_len, scales_len)) {
+        return Some(PackingLayout::Mul1Trellis16x16);
+    }
+    if expected_q4_g64_bytes(out_dim, in_dim) == Some((payload_len, scales_len)) {
+        return Some(if header_layout == PackingLayout::Mul1Trellis16x16 {
+            PackingLayout::RowMajor
+        } else {
+            header_layout
+        });
+    }
+    None
+}
+
+/// Computes a fast deterministic 64-bit FNV-1a digest over `config.json`, shard headers,
+/// file sizes, and up to `7 × 64 KiB` evenly distributed slices per shard (`< 1 MiB`/file).
+pub fn compute_sampled_source_fingerprint(
+    config_bytes: &[u8],
+    shards: &[(&Path, u64)],
+) -> io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |state: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *state ^= b as u64;
+            *state = state.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(&mut h, config_bytes);
+    let mut scratch = vec![0u8; FP_SAMPLE_BYTES];
+    for &(path, file_size) in shards {
+        feed(&mut h, &file_size.to_le_bytes());
+        let mut f = File::open(path)?;
+        let total = file_size as usize;
+        let full_window = FP_SAMPLE_COUNT * FP_SAMPLE_BYTES;
+        if total <= full_window {
+            let mut rem = total;
+            while rem > 0 {
+                let want = rem.min(scratch.len());
+                let n = f.read(&mut scratch[..want])?;
+                if n == 0 {
+                    break;
+                }
+                feed(&mut h, &scratch[..n]);
+                rem -= n;
+            }
+        } else {
+            let stride = (total - FP_SAMPLE_BYTES) / (FP_SAMPLE_COUNT - 1);
+            for s in 0..FP_SAMPLE_COUNT {
+                let off = (s * stride) as u64;
+                f.seek(SeekFrom::Start(off))?;
+                let n = f.read(&mut scratch[..FP_SAMPLE_BYTES])?;
+                feed(&mut h, &scratch[..n]);
+            }
+        }
+    }
+    Ok(h)
+}
+
+/// Structured validation report for `oktin cache verify --json` (`UQFF_REPORT_JSON` pattern).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CacheVerifyReport {
+    pub version: u32,
+    pub entry_count: usize,
+    pub valid: bool,
+    pub kl_mean: f32,
+    pub ppl_delta: f32,
+    pub errors: Vec<String>,
+}
+
+impl CacheVerifyReport {
+    pub fn to_json(&self) -> String {
+        let errs = self
+            .errors
+            .iter()
+            .map(|e| format!("\"{}\"", e.replace('"', "'")))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"magic\":\"OKTQ4C01\",\"version\":{},\"entry_count\":{},\"valid\":{},\"kl_mean\":{:.6},\"ppl_delta\":{:.6},\"errors\":[{}]}}",
+            self.version, self.entry_count, self.valid, self.kl_mean, self.ppl_delta, errs
+        )
+    }
+}
+
+/// Strictly validates `.oktin` cache headers (v1/v2/v3), checksum, and per-entry byte lengths.
+pub fn verify_q4_cache_bytes(buf: &[u8], expected_fingerprint: u64) -> CacheVerifyReport {
+    match parse_q4_cache_bytes_with_options(buf, expected_fingerprint, true) {
+        Ok((version, meta, entries)) => {
+            let mut errors = Vec::new();
+            for (name, span) in &entries {
+                if resolve_layer_packing(
+                    meta.packing_layout,
+                    span.out_dim,
+                    span.in_dim,
+                    span.q4_len,
+                    span.scales_len,
+                )
+                .is_none()
+                {
+                    match expected_q4_g64_bytes(span.out_dim, span.in_dim) {
+                        Some((exp_q4, exp_sc)) => {
+                            errors.push(format!(
+                                "shape mismatch for {name}: got ({}, {}) expected ({exp_q4}, {exp_sc})",
+                                span.q4_len, span.scales_len
+                            ));
+                        }
+                        None => errors.push(format!("dimension overflow for {name}")),
+                    }
+                }
+            }
+            CacheVerifyReport {
+                version,
+                entry_count: entries.len(),
+                valid: errors.is_empty(),
+                kl_mean: meta.kl_mean,
+                ppl_delta: meta.ppl_delta,
+                errors,
+            }
+        }
+        Err(e) => CacheVerifyReport {
+            version: 0,
+            entry_count: 0,
+            valid: false,
+            kl_mean: 0.0,
+            ppl_delta: 0.0,
+            errors: vec![e.to_string()],
+        },
+    }
+}
+
+/// Quantization and evaluation provenance persisted inside `.oktin` v2/v3 cache headers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Q4CacheMetadata {
     pub hadamard_block: u16,
@@ -21,6 +221,7 @@ pub struct Q4CacheMetadata {
     pub quant_recipe_version: u16,
     pub kl_mean: f32,
     pub ppl_delta: f32,
+    pub packing_layout: PackingLayout,
 }
 
 impl Default for Q4CacheMetadata {
@@ -31,6 +232,7 @@ impl Default for Q4CacheMetadata {
             quant_recipe_version: 1,
             kl_mean: 0.0,
             ppl_delta: 0.0,
+            packing_layout: PackingLayout::RowMajor,
         }
     }
 }
@@ -95,11 +297,16 @@ pub fn parse_q4_cache_bytes_with_options(
     let version = read_u32_at(buf, 8)?;
     let (header_size, metadata) = match version {
         Q4_CACHE_VERSION_V1 => (Q4_CACHE_HEADER_SIZE_V1, Q4CacheMetadata::default()),
-        Q4_CACHE_VERSION => {
-            if buf.len() < Q4_CACHE_HEADER_SIZE {
+        Q4_CACHE_VERSION | Q4_CACHE_VERSION_V3 => {
+            let min_hdr = if version == Q4_CACHE_VERSION_V3 {
+                Q4_CACHE_HEADER_SIZE_V3
+            } else {
+                Q4_CACHE_HEADER_SIZE
+            };
+            if buf.len() < min_hdr {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Truncated v2 Q4 cache header",
+                    format!("Truncated v{version} Q4 cache header"),
                 ));
             }
             let hadamard_block = read_u16_at(buf, 32)?;
@@ -107,14 +314,25 @@ pub fn parse_q4_cache_bytes_with_options(
             let quant_recipe_version = read_u16_at(buf, 36)?;
             let kl_mean = f32::from_bits(read_u32_at(buf, 40)?);
             let ppl_delta = f32::from_bits(read_u32_at(buf, 44)?);
+            let packing_layout = if version == Q4_CACHE_VERSION_V3 {
+                PackingLayout::from_u8(buf[48]).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Invalid v3 packing layout byte: {}", buf[48]),
+                    )
+                })?
+            } else {
+                PackingLayout::RowMajor
+            };
             (
-                Q4_CACHE_HEADER_SIZE,
+                min_hdr,
                 Q4CacheMetadata {
                     hadamard_block,
                     inverse_folded,
                     quant_recipe_version,
                     kl_mean,
                     ppl_delta,
+                    packing_layout,
                 },
             )
         }
@@ -266,6 +484,26 @@ impl Q4CacheMmap {
         ))
     }
 
+    /// Returns the resolved packing layout for a specific tensor entry in mixed-precision
+    /// `.oktin` v3 caches (`Q4_G64` + `Mul1Trellis16x16`) without repacking.
+    pub fn layer_packing_layout(&self, name: &str) -> Option<PackingLayout> {
+        let s = self.entries.get(name)?;
+        resolve_layer_packing(
+            self.metadata.packing_layout,
+            s.out_dim,
+            s.in_dim,
+            s.q4_len,
+            s.scales_len,
+        )
+    }
+
+    /// Retrieves a tensor entry together with its resolved per-layer [`PackingLayout`].
+    pub fn get_typed(&self, name: &str) -> Option<TypedCacheEntry<'_>> {
+        let layout = self.layer_packing_layout(name)?;
+        let (out_dim, in_dim, payload, scales) = self.get(name)?;
+        Some((layout, out_dim, in_dim, payload, scales))
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -342,7 +580,12 @@ impl Q4CacheWriter {
         }
         let file = opts.open(&tmp_path)?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-        writer.write_all(&[0u8; Q4_CACHE_HEADER_SIZE])?;
+        let hdr_size = if metadata.packing_layout != PackingLayout::RowMajor {
+            Q4_CACHE_HEADER_SIZE_V3
+        } else {
+            Q4_CACHE_HEADER_SIZE
+        };
+        writer.write_all(&vec![0u8; hdr_size])?;
         Ok(Self {
             tmp_path,
             final_path: path.to_path_buf(),
@@ -391,9 +634,20 @@ impl Q4CacheWriter {
             .ok_or_else(|| io::Error::other("Q4CacheWriter already finished"))?
             .into_inner()
             .map_err(|e| e.into_error())?;
-        let mut header = [0u8; Q4_CACHE_HEADER_SIZE];
+        let use_v3 = self.metadata.packing_layout != PackingLayout::RowMajor;
+        let version = if use_v3 {
+            Q4_CACHE_VERSION_V3
+        } else {
+            Q4_CACHE_VERSION
+        };
+        let hdr_len = if use_v3 {
+            Q4_CACHE_HEADER_SIZE_V3
+        } else {
+            Q4_CACHE_HEADER_SIZE
+        };
+        let mut header = [0u8; Q4_CACHE_HEADER_SIZE_V3];
         header[0..8].copy_from_slice(&Q4_CACHE_MAGIC);
-        header[8..12].copy_from_slice(&Q4_CACHE_VERSION.to_le_bytes());
+        header[8..12].copy_from_slice(&version.to_le_bytes());
         header[12..16].copy_from_slice(&self.entry_count.to_le_bytes());
         header[16..24].copy_from_slice(&self.fingerprint.to_le_bytes());
         header[24..32].copy_from_slice(&self.payload_hash.to_le_bytes());
@@ -402,9 +656,12 @@ impl Q4CacheWriter {
         header[36..38].copy_from_slice(&self.metadata.quant_recipe_version.to_le_bytes());
         header[40..44].copy_from_slice(&self.metadata.kl_mean.to_le_bytes());
         header[44..48].copy_from_slice(&self.metadata.ppl_delta.to_le_bytes());
+        if use_v3 {
+            header[48] = self.metadata.packing_layout as u8;
+        }
         use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::Start(0))?;
-        file.write_all(&header)?;
+        file.write_all(&header[..hdr_len])?;
         file.sync_all()?;
         drop(file);
         fs::rename(&self.tmp_path, &self.final_path)?;
@@ -867,6 +1124,7 @@ mod tests {
             quant_recipe_version: 2,
             kl_mean: 0.0125,
             ppl_delta: 0.08,
+            ..Default::default()
         };
         save_q4_cache_with_metadata(&path, fp, &entries, meta).expect("save v2");
         let cache_v2 = Q4CacheMmap::open(&path, fp).expect("open v2");
@@ -937,6 +1195,7 @@ mod tests {
             quant_recipe_version: 2,
             kl_mean: 0.0125,
             ppl_delta: 0.05,
+            ..Default::default()
         };
         let q4_a = vec![0xA5u8; 256];
         let sc_a = vec![0x3Cu8; 16];
@@ -1314,6 +1573,140 @@ mod tests {
             err.to_string().contains("Duplicate"),
             "unexpected error: {err}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sampled_source_fingerprint_detects_same_size_mid_file_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_fp_sample_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shard.safetensors");
+        let size = FP_SAMPLE_COUNT * FP_SAMPLE_BYTES + 128;
+        let mut data = vec![0x41u8; size];
+        fs::write(&path, &data).unwrap();
+        let fp1 = compute_sampled_source_fingerprint(b"{}", &[(&path, size as u64)]).unwrap();
+
+        // Flip 1 byte in the exact middle sample window (same file size).
+        data[size / 2] ^= 0xFF;
+        fs::write(&path, &data).unwrap();
+        let fp2 = compute_sampled_source_fingerprint(b"{}", &[(&path, size as u64)]).unwrap();
+        assert_ne!(fp1, fp2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_q4_cache_bytes_reports_valid_and_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "oktin_verify_v3_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ok.oktin");
+        let meta = Q4CacheMetadata::default();
+        let mut writer = Q4CacheWriter::create(&path, 0xABCD, meta).unwrap();
+        writer
+            .write_entry(&Q4CacheEntry {
+                name: "w0",
+                out_dim: 2,
+                in_dim: 64,
+                q4_data: &[0u8; 64],
+                scales_bf16: &[0u8; 4],
+            })
+            .unwrap();
+        writer.finish().unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        let report = verify_q4_cache_bytes(&bytes, 0xABCD);
+        assert!(report.valid, "errors={:?}", report.errors);
+        assert_eq!(report.entry_count, 1);
+        assert!(report.to_json().contains("\"valid\":true"));
+        assert_eq!(
+            PackingLayout::from_u8(3),
+            Some(PackingLayout::Mul1Trellis16x16)
+        );
+        assert_eq!(PackingLayout::from_u8(2), Some(PackingLayout::Tiled16Row));
+        assert_eq!(PackingLayout::Tiled16Row.tile_rows(), 16);
+        assert!(PackingLayout::Tiled16Row.matches_out_dim(64));
+        assert!(!PackingLayout::Tiled16Row.matches_out_dim(17));
+
+        // Round-trip v3 header packing_layout persistence + invalid byte rejection.
+        let v3_path = dir.join("v3_t16.oktin");
+        let v3_meta = Q4CacheMetadata {
+            packing_layout: PackingLayout::Tiled16Row,
+            ..Default::default()
+        };
+        let mut w3 = Q4CacheWriter::create(&v3_path, 0x1234, v3_meta).unwrap();
+        w3.write_entry(&Q4CacheEntry {
+            name: "w16",
+            out_dim: 16,
+            in_dim: 64,
+            q4_data: &[0u8; 512],
+            scales_bf16: &[0u8; 32],
+        })
+        .unwrap();
+        w3.finish().unwrap();
+        let mut v3_bytes = fs::read(&v3_path).unwrap();
+        let (ver, parsed_meta, _) =
+            parse_q4_cache_bytes_with_options(&v3_bytes, 0x1234, true).unwrap();
+        assert_eq!(ver, Q4_CACHE_VERSION_V3);
+        assert_eq!(parsed_meta.packing_layout, PackingLayout::Tiled16Row);
+        v3_bytes[48] = 99;
+        assert!(parse_q4_cache_bytes_with_options(&v3_bytes, 0x1234, false).is_err());
+
+        // Mixed-precision v3 cache containing Q4_G64 (attention) + Mul1Trellis16x16 (FFN).
+        let mixed_path = dir.join("v3_mixed.oktin");
+        let mixed_meta = Q4CacheMetadata {
+            hadamard_block: 64,
+            inverse_folded: true,
+            packing_layout: PackingLayout::Mul1Trellis16x16,
+            ..Default::default()
+        };
+        let mut wm = Q4CacheWriter::create(&mixed_path, 0x5678, mixed_meta).unwrap();
+        wm.write_entry(&Q4CacheEntry {
+            name: "model.layers.0.self_attn.q_proj",
+            out_dim: 16,
+            in_dim: 64,
+            q4_data: &[0u8; 512],
+            scales_bf16: &[0u8; 32],
+        })
+        .unwrap();
+        wm.write_entry(&Q4CacheEntry {
+            name: "model.layers.0.mlp.down_proj",
+            out_dim: 16,
+            in_dim: 16,
+            q4_data: &[0u8; 256],
+            scales_bf16: &[0u8; 4],
+        })
+        .unwrap();
+        wm.finish().unwrap();
+
+        let mixed_bytes = fs::read(&mixed_path).unwrap();
+        let mixed_report = verify_q4_cache_bytes(&mixed_bytes, 0x5678);
+        assert!(mixed_report.valid, "errors={:?}", mixed_report.errors);
+        assert_eq!(mixed_report.version, Q4_CACHE_VERSION_V3);
+        let mapped = Q4CacheMmap::open_verified(&mixed_path, 0x5678).unwrap();
+        assert_eq!(
+            mapped.layer_packing_layout("model.layers.0.self_attn.q_proj"),
+            Some(PackingLayout::RowMajor)
+        );
+        assert_eq!(
+            mapped.layer_packing_layout("model.layers.0.mlp.down_proj"),
+            Some(PackingLayout::Mul1Trellis16x16)
+        );
+        let (kind, out_d, in_d, data, sc) =
+            mapped.get_typed("model.layers.0.mlp.down_proj").unwrap();
+        assert_eq!(kind, PackingLayout::Mul1Trellis16x16);
+        assert_eq!((out_d, in_d, data.len(), sc.len()), (16, 16, 256, 4));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -18,3 +18,5 @@ runs.jsonl
 __pycache__/
 *.pyc
 oktin_truth_receipt.json
+docs/research/
+.agents/

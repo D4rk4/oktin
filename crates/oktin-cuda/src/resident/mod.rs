@@ -56,10 +56,13 @@ mod speculative;
 
 #[cfg(feature = "cuda")]
 pub use buffers::*;
+#[cfg(all(feature = "cuda", feature = "cuda-turbo-block32"))]
+pub use kv_store::gqa_attention_kv_turbo_block32;
 #[cfg(feature = "cuda")]
 pub use kv_store::{
     MultiSeqKvPool, cuda_l2_pin_window, cuda_l2_reset_window, cuda_sm_version,
-    cuda_supports_tma_wgmma, q4_unpack_magic_bf16, turbo_fwht_rotate_f32,
+    cuda_supports_tma_wgmma, deltanet_recurrent_step_resident, q4_unpack_magic_bf16,
+    turbo_fwht_rotate_f32,
 };
 #[cfg(feature = "cuda")]
 pub use multi_gpu::{
@@ -90,7 +93,9 @@ impl Drop for StreamGuard {
 }
 
 /// Maximum Split-K partitions per query/KV head for FlashDecoding.
-pub const SPLITK_MAX: usize = 64;
+pub const SPLITK_MAX: usize = 128;
+/// Context length threshold above which Split-K may scale beyond 64 up to `SPLITK_MAX` (128).
+pub const SPLITK_LONG_CTX_THRESHOLD: usize = 14_336;
 /// Minimum sequence length at which the long-context Split-K CUDA graph bucket activates.
 pub const SPLITK_MIN_SEQ: usize = 512;
 
@@ -158,7 +163,12 @@ pub fn choose_split_k_raw_gqa(
         return 1;
     }
     let raw = target_blocks.div_ceil(base_heads);
-    raw.next_power_of_two().clamp(2, SPLITK_MAX)
+    let max_splits = if max_seq >= SPLITK_LONG_CTX_THRESHOLD {
+        SPLITK_MAX
+    } else {
+        64
+    };
+    raw.next_power_of_two().clamp(2, max_splits)
 }
 
 #[cfg(feature = "cuda")]
@@ -230,6 +240,7 @@ pub struct ResidentCudaEngine {
     capture_visual: bool,
     governor_prefill_chunk: usize,
     governor_yield_ms: u64,
+    live_hints: Option<std::sync::Arc<oktin_protocol::LiveGovernorHints>>,
     verify_logits: Option<(usize, DeviceBuf)>,
     pinned_hidden: *mut f32,
     pinned_tok_out: *mut u32,
@@ -515,6 +526,7 @@ impl ResidentCudaEngine {
             prefill_scratch: Some(PrefillScratch::alloc(&cfg, 64.min(cfg.max_seq.max(1)))?),
             governor_prefill_chunk: 0,
             governor_yield_ms: 0,
+            live_hints: None,
             verify_logits: None,
             pinned_hidden,
             pinned_tok_out,
@@ -3594,8 +3606,12 @@ mod splitk_policy_tests {
         assert_eq!(choose_split_k_raw(108, 40, 128, 20480, false), 1);
         // Tesla T4 (40 SMs), Qwen3-14B (40 heads): ceil(160/40)=4
         assert_eq!(choose_split_k_raw(40, 40, 128, 20480, true), 4);
-        // Small head count clamps to SPLITK_MAX (16)
-        assert_eq!(choose_split_k_raw(108, 8, 128, 4096, true), SPLITK_MAX);
+        // Small head count clamps to 64 below SPLITK_LONG_CTX_THRESHOLD, and SPLITK_MAX (128) at >= 14336
+        assert_eq!(choose_split_k_raw(108, 8, 128, 4096, true), 64);
+        assert_eq!(
+            choose_split_k_raw(108, 4, 128, SPLITK_LONG_CTX_THRESHOLD, true),
+            SPLITK_MAX
+        );
         // Already saturated (num_heads >= 4 * sm_count) -> 1
         assert_eq!(choose_split_k_raw(16, 64, 128, 4096, true), 1);
         // Guards: head_dim != 128, max_seq < SPLITK_MIN_SEQ, zero heads/SMs
@@ -3666,6 +3682,96 @@ mod visual_batch_tests {
     }
 }
 
+/// Head dimensions supported by the generalized Split-K policy (`PLAN-004`).
+pub const SPLITK_SUPPORTED_HEAD_DIMS: &[usize] = &[64, 96, 128, 256];
+
+/// Generalized GQA-aware Split-K partition selector for `head_dim in {64, 96, 128, 256}`.
+///
+/// The current `hd128` CUDA kernels enforce `head_dim == 128` via `choose_split_k_raw_gqa`;
+/// this helper computes the same SM-saturation policy for future/templated head dims.
+pub fn choose_split_k_for_head_dim(
+    sm_count: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    max_seq: usize,
+    kv_quant_supported: bool,
+) -> usize {
+    if !SPLITK_SUPPORTED_HEAD_DIMS.contains(&head_dim) {
+        return 1;
+    }
+    choose_split_k_raw_gqa(
+        sm_count,
+        num_heads,
+        num_kv_heads,
+        128,
+        max_seq,
+        kv_quant_supported,
+    )
+}
+
+/// Per-architecture prefill tile/pipeline profile mirroring `kernels/config_sm*.cuh`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchTileProfile {
+    pub has_cp_async: bool,
+    pub tile_m: usize,
+    pub tile_n: usize,
+    pub stages: usize,
+    pub l2_persist_bytes: usize,
+}
+
+/// Roofline tile selector preventing SM wave under-utilization (e.g. PR `#130` 96 < 108 SMs).
+///
+/// `cc` is the compute capability multiplied by 10 (e.g. `75`, `80`, `86`, `89`, `90`, `120`).
+pub fn select_prefill_tile_profile(
+    cc: u32,
+    m: usize,
+    n: usize,
+    sm_count: usize,
+) -> ArchTileProfile {
+    let mut profile = if cc >= 90 {
+        ArchTileProfile {
+            has_cp_async: true,
+            tile_m: 128,
+            tile_n: 128,
+            stages: 4,
+            l2_persist_bytes: 37_748_736,
+        }
+    } else if cc == 89 {
+        ArchTileProfile {
+            has_cp_async: true,
+            tile_m: 64,
+            tile_n: 128,
+            stages: 3,
+            l2_persist_bytes: 33_554_432,
+        }
+    } else if cc >= 80 {
+        ArchTileProfile {
+            has_cp_async: true,
+            tile_m: 64,
+            tile_n: 128,
+            stages: 3,
+            l2_persist_bytes: 25_165_824,
+        }
+    } else {
+        ArchTileProfile {
+            has_cp_async: false,
+            tile_m: 64,
+            tile_n: 64,
+            stages: 2,
+            l2_persist_bytes: 0,
+        }
+    };
+    // Wave-tail protection: if the default tile under-fills SMs, halve tile_n to increase CTA count.
+    if m > 0 && n > 0 && sm_count > 0 && profile.tile_n == 128 {
+        let blocks = m.div_ceil(profile.tile_m).saturating_mul(n.div_ceil(128));
+        if blocks < sm_count {
+            profile.tile_n = 64;
+        }
+    }
+    profile
+}
+
 #[test]
 fn graph_key_separates_grids_positions_and_shape() {
     let key = VisualGraphKey::new(0, 1152, 4, 39, 52, 101);
@@ -3674,4 +3780,32 @@ fn graph_key_separates_grids_positions_and_shape() {
     assert_ne!(key, VisualGraphKey::new(0, 1100, 4, 39, 52, 101));
     assert_ne!(key, VisualGraphKey::new(0, 1152, 4, 39, 52, 202));
     assert_ne!(key, VisualGraphKey::new(0, 1152, 5, 39, 52, 101));
+}
+
+#[test]
+fn test_plan004_splitk_generalized_and_roofline_selector() {
+    for hd in [64, 96, 128, 256] {
+        assert!(choose_split_k_for_head_dim(108, 40, 8, hd, 20480, true) >= 16);
+    }
+    assert_eq!(choose_split_k_for_head_dim(108, 40, 8, 80, 20480, true), 1);
+
+    let t4 = select_prefill_tile_profile(75, 512, 4096, 40);
+    assert!(!t4.has_cp_async);
+    assert_eq!((t4.tile_m, t4.tile_n, t4.stages), (64, 64, 2));
+
+    let a100_sat = select_prefill_tile_profile(80, 1024, 4096, 108);
+    assert_eq!(
+        (a100_sat.tile_m, a100_sat.tile_n, a100_sat.stages),
+        (64, 128, 3)
+    );
+
+    // Wave-tail protection: 64x128 gives 6*16=96 blocks < 108 SMs -> drops tile_n to 64.
+    let a100_tail = select_prefill_tile_profile(80, 384, 2048, 108);
+    assert_eq!(a100_tail.tile_n, 64);
+
+    let ada = select_prefill_tile_profile(89, 1024, 4096, 58);
+    assert_ne!(ada.l2_persist_bytes, a100_sat.l2_persist_bytes);
+
+    let hopper = select_prefill_tile_profile(90, 2048, 4096, 132);
+    assert_eq!((hopper.tile_m, hopper.tile_n, hopper.stages), (128, 128, 4));
 }

@@ -17,6 +17,9 @@ pub enum SequenceStatus {
     Cancelled,
 }
 
+/// Default fairness cap preventing cache-miss prompts from starving behind prefix-hit floods.
+pub const DEFAULT_MAX_WAIT_TICKS: u64 = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContinuousSeq {
     pub seq_id: u64,
@@ -26,6 +29,8 @@ pub struct ContinuousSeq {
     pub num_scheduled_tokens: usize,
     pub generated_tokens: usize,
     pub allocated_blocks: usize,
+    pub prefix_hit_len: usize,
+    pub wait_ticks: u64,
     pub status: SequenceStatus,
 }
 
@@ -124,6 +129,21 @@ impl ContinuousScheduler {
         prompt_tokens: usize,
         max_new_tokens: usize,
     ) -> Result<(), &'static str> {
+        self.add_sequence_with_prefix(seq_id, prompt_tokens, max_new_tokens, 0)
+    }
+
+    /// Enqueues a new sequence annotated with its radix prefix-hit length.
+    ///
+    /// When `ZdrMode::Standard && allow_prefix_cache`, waiting sequences are prioritized by
+    /// `prefix_hit_len` bounded by `DEFAULT_MAX_WAIT_TICKS`. Under `ZdrMode::Strict`, this hint
+    /// is completely ignored and strict FIFO order is preserved.
+    pub fn add_sequence_with_prefix(
+        &mut self,
+        seq_id: u64,
+        prompt_tokens: usize,
+        max_new_tokens: usize,
+        prefix_hit_len: usize,
+    ) -> Result<(), &'static str> {
         let is_duplicate = self.waiting.iter().any(|s| s.seq_id == seq_id)
             || self.running.iter().any(|s| s.seq_id == seq_id);
         if is_duplicate {
@@ -142,18 +162,52 @@ impl ContinuousScheduler {
             num_scheduled_tokens: 0,
             generated_tokens: 0,
             allocated_blocks: 0,
+            prefix_hit_len,
+            wait_ticks: 0,
             status: SequenceStatus::Waiting,
         });
         Ok(())
     }
 
-    /// Plans the next execution step.
-    ///
-    /// Prefill has priority over decode and supports chunked prefill when the first
-    /// waiting sequence exceeds `max_num_batched_tokens`. When no prefill is scheduled,
-    /// running sequences advance by 1 decode token each, using LIFO preemption if a
-    /// block boundary is crossed with zero free KV blocks.
+    /// Reorders waiting sequences by longest prefix hit with a strict starvation cap.
+    /// Unconditionally a no-op when `strict_zdr` is `true` or `allow_prefix_cache` is `false`.
+    pub fn reorder_waiting_by_prefix(
+        &mut self,
+        strict_zdr: bool,
+        allow_prefix_cache: bool,
+        max_wait_ticks: u64,
+    ) {
+        if strict_zdr || !allow_prefix_cache || self.waiting.len() <= 1 {
+            return;
+        }
+        for seq in &mut self.waiting {
+            seq.wait_ticks = seq.wait_ticks.saturating_add(1);
+        }
+        let slice = self.waiting.make_contiguous();
+        slice.sort_by(|a, b| {
+            let a_starved = a.wait_ticks >= max_wait_ticks;
+            let b_starved = b.wait_ticks >= max_wait_ticks;
+            match (a_starved, b_starved) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (true, true) => b.wait_ticks.cmp(&a.wait_ticks),
+                (false, false) => b.prefix_hit_len.cmp(&a.prefix_hit_len),
+            }
+        });
+    }
+
+    /// Plans the next execution step using strict ZDR defaults (FIFO, no cache-aware reorder).
     pub fn schedule_step(&mut self) -> Option<StepBatch> {
+        self.schedule_step_with_policy(true, false)
+    }
+
+    /// Plans the next execution step respecting explicit ZDR and prefix-cache flags.
+    pub fn schedule_step_with_policy(
+        &mut self,
+        strict_zdr: bool,
+        allow_prefix_cache: bool,
+    ) -> Option<StepBatch> {
+        self.reorder_waiting_by_prefix(strict_zdr, allow_prefix_cache, DEFAULT_MAX_WAIT_TICKS);
         if let Some(prefill) = self.schedule_prefill() {
             return Some(prefill);
         }
@@ -316,6 +370,38 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Plans a unified mixed prefill+decode step using `ContinuousSchedulerConfig::plan_packed`
+    /// over live `running` (decode) and `waiting` (prefill) sequences (`PLAN-004` / `P-083`).
+    /// Does not mutate queues or duplicate page accounting.
+    pub fn plan_packed_step(&self) -> Vec<(u64, usize, bool)> {
+        let mut entries: Vec<(u64, usize, usize, bool)> = Vec::new();
+        for seq in &self.running {
+            entries.push((
+                seq.seq_id,
+                seq.num_cached_tokens,
+                seq.num_cached_tokens,
+                false,
+            ));
+        }
+        for seq in &self.waiting {
+            entries.push((
+                seq.seq_id,
+                seq.num_cached_tokens,
+                seq.prefill_target_tokens(),
+                true,
+            ));
+        }
+        let pairs: Vec<(usize, usize)> = entries.iter().map(|&(_, c, p, _)| (c, p)).collect();
+        let rows = self.config.plan_packed(&pairs);
+        entries
+            .into_iter()
+            .zip(rows)
+            .filter_map(|((id, _, _, is_prefill), count)| {
+                (count > 0).then_some((id, count, is_prefill))
+            })
+            .collect()
+    }
+
     /// Commits a scheduled step, advances token counters, and reclaims KV blocks for
     /// sequences that reached EOS or `max_new_tokens`.
     pub fn postprocess_step(&mut self, batch: &StepBatch, eos_hit_seq_ids: &[u64]) -> Vec<u64> {
@@ -427,6 +513,91 @@ impl ContinuousSchedulerConfig {
         }
         rows
     }
+
+    /// Plans a mixed prefill+decode step and computes the budget-coupled optimal speculative
+    /// draft depth `k*` (`CR-03`) from live active sequences `b`, scheduled prefill chunk `c`,
+    /// `max_num_batched_tokens`, and acceptance EMA `gamma`.
+    /// Shrinks `k* -> 0` automatically during compute-bound prefill chunks or high concurrency.
+    pub fn plan_packed_with_spec_depth(
+        &self,
+        cached_and_prompt: &[(usize, usize)],
+        gamma: f32,
+        max_k: usize,
+    ) -> (Vec<usize>, usize) {
+        let rows = self.plan_packed(cached_and_prompt);
+        let budget = self.max_num_batched_tokens;
+        let mut active_seqs = 0usize;
+        let mut prefill_chunk = 0usize;
+        for (&(cached, prompt), &scheduled) in cached_and_prompt.iter().zip(rows.iter()) {
+            if scheduled == 0 {
+                continue;
+            }
+            if cached < prompt {
+                prefill_chunk = prefill_chunk.saturating_add(scheduled);
+            } else {
+                active_seqs = active_seqs.saturating_add(1);
+            }
+        }
+        let spec_k = if active_seqs == 0 || max_k == 0 || prefill_chunk >= budget {
+            0
+        } else {
+            let g = gamma.clamp(0.0, 1.0);
+            let mut best_k = 0usize;
+            let mut best_score = 1.0f32 / (1.0 + 0.02 * (active_seqs + prefill_chunk) as f32);
+            let mut expected = 1.0f32;
+            let mut g_pow = 1.0f32;
+            for k in 1..=max_k {
+                let batch = active_seqs
+                    .saturating_mul(k + 1)
+                    .saturating_add(prefill_chunk);
+                if batch > budget {
+                    break;
+                }
+                g_pow *= g;
+                expected += g_pow;
+                let score = expected / (0.12 * k as f32 + 1.0 + 0.02 * batch as f32);
+                if score > best_score {
+                    best_score = score;
+                    best_k = k;
+                }
+            }
+            best_k
+        };
+        (rows, spec_k)
+    }
+
+    /// Plans a mixed prefill+decode step scaled smoothly by a predictive thermal factor
+    /// in `[0.25, 1.0]` (matching `ThermalPredictor::prefill_budget_scale`).
+    pub fn plan_packed_with_thermal_scale(
+        &self,
+        cached_and_prompt: &[(usize, usize)],
+        thermal_scale: f32,
+    ) -> Vec<usize> {
+        let scale = thermal_scale.clamp(0.25, 1.0);
+        let min_budget = (self.max_num_batched_tokens / 4).max(1);
+        let scaled = ((self.max_num_batched_tokens as f32 * scale).round() as usize)
+            .clamp(min_budget, self.max_num_batched_tokens);
+        let mut cfg = *self;
+        cfg.max_num_batched_tokens = scaled;
+        cfg.plan_packed(cached_and_prompt)
+    }
+}
+
+#[test]
+fn packed_step_respects_thermal_budget_scale() {
+    let cfg = ContinuousSchedulerConfig {
+        max_num_seqs: 2,
+        max_num_batched_tokens: 16,
+        max_queue_depth: 2,
+        total_kv_blocks: 16,
+        block_size: 4,
+    };
+    assert_eq!(
+        cfg.plan_packed_with_thermal_scale(&[(0, 20)], 1.0),
+        vec![16]
+    );
+    assert_eq!(cfg.plan_packed_with_thermal_scale(&[(0, 20)], 0.5), vec![8]);
+    assert_eq!(cfg.plan_packed_with_thermal_scale(&[(0, 20)], 0.1), vec![4]);
 }
 
 #[test]
@@ -441,6 +612,74 @@ fn packed_step_keeps_decoding_while_admitting_chunked_prompts() {
     assert_eq!(cfg.plan_packed(&[(0, 8), (2, 2), (0, 4)]), vec![3, 1, 2]);
     assert_eq!(cfg.plan_packed(&[(0, 1), (3, 3), (0, 8)]), vec![1, 1, 4]);
     assert_eq!(cfg.plan_packed(&[(1, 1), (3, 3)]), vec![1, 1]);
+}
+
+#[test]
+fn packed_step_spec_depth_shrinks_under_prefill_load() {
+    let cfg = ContinuousSchedulerConfig {
+        max_num_seqs: 8,
+        max_num_batched_tokens: 16,
+        max_queue_depth: 4,
+        total_kv_blocks: 32,
+        block_size: 4,
+    };
+    // Pure single-stream decode with high acceptance enables drafting.
+    let (rows, k_single) = cfg.plan_packed_with_spec_depth(&[(8, 8)], 0.9, 6);
+    assert_eq!(rows, vec![1]);
+    assert!(
+        k_single >= 2,
+        "expected drafting on single stream, got {k_single}"
+    );
+
+    // Heavy chunked prefill consumes token budget -> k* must drop to 0 (CR-03).
+    let (_rows, k_prefill) = cfg.plan_packed_with_spec_depth(&[(8, 8), (0, 64)], 0.9, 6);
+    assert_eq!(k_prefill, 0);
+}
+
+/// Scope-isolated prefill deferral check (TDP-004 / `EXT-06`).
+/// Unconditionally returns `false` when `strict_zdr` is `true` to prevent timing side-channels.
+pub fn should_defer_for_inflight_prefix(
+    inflight: &[(u64, u64, u64)], // (scope_hash, block_hash, start_tick)
+    scope_hash: u64,
+    block_hash: u64,
+    strict_zdr: bool,
+    now_tick: u64,
+    max_defer_ticks: u64,
+) -> bool {
+    if strict_zdr || max_defer_ticks == 0 {
+        return false;
+    }
+    inflight.iter().any(|&(s, b, start)| {
+        s == scope_hash && b == block_hash && now_tick.saturating_sub(start) <= max_defer_ticks
+    })
+}
+
+/// RAII lease guarding a hybrid linear-attention scratch slot (TDP-004 / `EXT-24`).
+/// Deterministically invokes `release_fn(slot_id)` on drop (normal exit, cancel, or unwind).
+pub struct LinearStateLease<F: FnOnce(usize)> {
+    slot_id: usize,
+    release_fn: Option<F>,
+}
+
+impl<F: FnOnce(usize)> LinearStateLease<F> {
+    pub fn new(slot_id: usize, release_fn: F) -> Self {
+        Self {
+            slot_id,
+            release_fn: Some(release_fn),
+        }
+    }
+
+    pub fn slot_id(&self) -> usize {
+        self.slot_id
+    }
+}
+
+impl<F: FnOnce(usize)> Drop for LinearStateLease<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.release_fn.take() {
+            f(self.slot_id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -473,6 +712,8 @@ mod tests {
             num_scheduled_tokens: 14,
             generated_tokens: 5,
             allocated_blocks: 2,
+            prefix_hit_len: 0,
+            wait_ticks: 0,
             status: SequenceStatus::Waiting,
         };
         assert_eq!(seq.total_tokens(), 55);
@@ -770,5 +1011,77 @@ mod tests {
         assert_eq!(live.stats().running, 1);
         assert_eq!(live.stats().waiting, 0);
         assert_eq!(live.stats().free_kv_blocks, 0);
+    }
+
+    #[test]
+    fn prefix_deferral_and_linear_state_lease_respect_zdr() {
+        let inflight = [(7u64, 0xABCDu64, 10u64)];
+        // Strict ZDR MUST never defer (prevents timing side-channels).
+        assert!(!should_defer_for_inflight_prefix(
+            &inflight, 7, 0xABCD, true, 12, 4
+        ));
+        // Same scope within window defers.
+        assert!(should_defer_for_inflight_prefix(
+            &inflight, 7, 0xABCD, false, 12, 4
+        ));
+        // Different scope or expired window never defers.
+        assert!(!should_defer_for_inflight_prefix(
+            &inflight, 8, 0xABCD, false, 12, 4
+        ));
+        assert!(!should_defer_for_inflight_prefix(
+            &inflight, 7, 0xABCD, false, 15, 4
+        ));
+
+        let mut released = 0usize;
+        {
+            let lease = LinearStateLease::new(3, |slot| released = slot + 1);
+            assert_eq!(lease.slot_id(), 3);
+        }
+        assert_eq!(released, 4);
+    }
+
+    #[test]
+    fn plan_packed_step_unifies_running_decode_and_waiting_prefill() {
+        let mut sched = ContinuousScheduler::new(cfg(3, 6, 4, 16, 4));
+        sched.add_sequence(1, 2, 4).expect("add seq 1");
+        let p1 = sched.schedule_step().expect("prefill seq 1");
+        sched.postprocess_step(&p1, &[]);
+        // seq 1 is now running (decode), seq 2 & seq 3 are waiting (prefill).
+        sched.add_sequence(2, 8, 4).expect("add seq 2");
+        sched.add_sequence(3, 4, 4).expect("add seq 3");
+
+        let plan = sched.plan_packed_step();
+        assert_eq!(plan, vec![(1, 1, false), (2, 3, true), (3, 2, true)]);
+    }
+
+    #[test]
+    fn cache_aware_ordering_prefers_prefix_hits_and_caps_starvation() {
+        let mut sched = ContinuousScheduler::new(cfg(1, 8, 8, 16, 4));
+        sched.add_sequence_with_prefix(1, 4, 1, 0).expect("miss");
+        sched.add_sequence_with_prefix(2, 4, 1, 128).expect("hit");
+        sched.add_sequence_with_prefix(3, 4, 1, 64).expect("mid");
+
+        // Under strict ZDR, FIFO order is preserved unconditionally.
+        sched.reorder_waiting_by_prefix(true, true, DEFAULT_MAX_WAIT_TICKS);
+        let order_strict: Vec<u64> = sched.waiting.iter().map(|s| s.seq_id).collect();
+        assert_eq!(order_strict, vec![1, 2, 3]);
+
+        // Under standard mode with prefix caching, longest hit moves to the front.
+        sched.reorder_waiting_by_prefix(false, true, DEFAULT_MAX_WAIT_TICKS);
+        let order_std: Vec<u64> = sched.waiting.iter().map(|s| s.seq_id).collect();
+        assert_eq!(order_std, vec![2, 3, 1]);
+
+        // Add a fresh high-hit request after seq 1 has accumulated wait ticks.
+        sched
+            .waiting
+            .iter_mut()
+            .find(|s| s.seq_id == 1)
+            .unwrap()
+            .wait_ticks = DEFAULT_MAX_WAIT_TICKS - 1;
+        sched
+            .add_sequence_with_prefix(4, 4, 1, 256)
+            .expect("newer hit");
+        sched.reorder_waiting_by_prefix(false, true, DEFAULT_MAX_WAIT_TICKS);
+        assert_eq!(sched.waiting.front().unwrap().seq_id, 1);
     }
 }

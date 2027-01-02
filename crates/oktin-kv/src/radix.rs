@@ -42,6 +42,7 @@ struct RadixNode {
     generation: u64,
     ref_count: usize,
     last_access: u64,
+    hit_count: u8,
 }
 
 /// Prefix match returned by [`RadixPrefixTree::longest_match`] and
@@ -56,6 +57,9 @@ pub struct PrefixMatch {
     pub node_id: usize,
 }
 
+/// Block-aligned GDN recurrent-state checkpoint stride in tokens (`PLAN-005`).
+pub const GDN_CHECKPOINT_STRIDE: usize = 128;
+
 /// Pure-Rust session-partitioned radix tree mapping token-ID prefixes to KV slot handles.
 pub struct RadixPrefixTree {
     nodes: Vec<RadixNode>,
@@ -66,6 +70,8 @@ pub struct RadixPrefixTree {
     generation: u64,
     boot_nonce: u64,
     total_tokens: usize,
+    eviction_policy: EvictionPolicy,
+    gdn_checkpoints: Vec<(usize, Vec<u8>)>,
 }
 
 impl Default for RadixPrefixTree {
@@ -95,6 +101,7 @@ impl RadixPrefixTree {
                 generation: 0,
                 ref_count: 1, // session roots are always pinned
                 last_access: 0,
+                hit_count: 0,
             }],
             session_roots,
             default_session_coupled: false,
@@ -103,7 +110,14 @@ impl RadixPrefixTree {
             generation: 0,
             boot_nonce,
             total_tokens: 0,
+            eviction_policy: EvictionPolicy::Lru,
+            gdn_checkpoints: Vec::new(),
         }
+    }
+
+    /// Configures the eviction policy (`Lru`, `Slru`, or `StateCost`) used by `evict_to_budget*`.
+    pub fn set_eviction_policy(&mut self, policy: EvictionPolicy) {
+        self.eviction_policy = policy;
     }
 
     /// Returns the process-boot nonce bound to this radix tree.
@@ -165,6 +179,7 @@ impl RadixPrefixTree {
             generation: cur_gen,
             ref_count: 1,
             last_access: 0,
+            hit_count: 0,
         });
         map_insert(&mut self.session_roots, session_key, root);
         root
@@ -185,6 +200,7 @@ impl RadixPrefixTree {
     }
 
     fn recycle_leaf_node(&mut self, nid: usize) {
+        self.remove_gdn_checkpoint(nid);
         if let Some(first) = self.nodes[nid].tokens.first().copied()
             && let Some(pid) = self.nodes[nid].parent
             && map_get(&self.nodes[pid].children, &first) == Some(nid)
@@ -328,6 +344,7 @@ impl RadixPrefixTree {
                     generation: cur_gen,
                     ref_count: 0,
                     last_access: now,
+                    hit_count: 0,
                 });
                 map_insert(&mut self.nodes[cur].children, first, new_id);
                 return new_id;
@@ -356,6 +373,7 @@ impl RadixPrefixTree {
                     generation: cur_gen,
                     ref_count: self.nodes[child_id].ref_count,
                     last_access: now,
+                    hit_count: self.nodes[child_id].hit_count,
                 });
                 self.nodes[child_id].parent = Some(split_id);
                 map_insert(&mut self.nodes[cur].children, first, split_id);
@@ -529,7 +547,12 @@ impl RadixPrefixTree {
                         && n.children.is_empty()
                         && n.ref_count == 0
                 })
-                .min_by_key(|(_, n)| (!n.tombstoned, n.last_access))
+                .min_by_key(|(id, n)| {
+                    (
+                        !n.tombstoned,
+                        self.node_eviction_score(*id, self.eviction_policy, n.hit_count),
+                    )
+                })
                 .map(|(id, _)| id);
 
             let Some(vid) = victim else {
@@ -558,6 +581,120 @@ impl RadixPrefixTree {
             self.free_list.push(rid);
         }
         (evicted_tokens, evicted_slots)
+    }
+}
+
+/// Key element for multimodal-aware radix prefix matching (TDP-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CacheElement {
+    Token(u32),
+    MediaHash { hash: u64, token_len: u32 },
+}
+
+/// Eviction policy hint for radix prefix nodes (TDP-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictionPolicy {
+    Lru,
+    Slru { protected_threshold: u8 },
+    StateCost { recurrent_weight: u32 },
+}
+
+impl RadixPrefixTree {
+    /// Attaches an opaque GDN recurrent-state checkpoint (`snapshot_bytes`) to `node_id`.
+    /// Unconditionally returns `false` when `allow_prefix_cache` is `false` (`ZdrMode::Strict`).
+    pub fn insert_gdn_checkpoint(
+        &mut self,
+        node_id: usize,
+        snapshot: Vec<u8>,
+        allow_prefix_cache: bool,
+    ) -> bool {
+        if !allow_prefix_cache {
+            return false;
+        }
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        if node.tombstoned || node.parent.is_none() {
+            return false;
+        }
+        match self
+            .gdn_checkpoints
+            .binary_search_by_key(&node_id, |(k, _)| *k)
+        {
+            Ok(i) => {
+                oktin_protocol::zeroize_bytes(&mut self.gdn_checkpoints[i].1);
+                self.gdn_checkpoints[i].1 = snapshot;
+            }
+            Err(i) => self.gdn_checkpoints.insert(i, (node_id, snapshot)),
+        }
+        true
+    }
+
+    /// Retrieves the GDN recurrent-state checkpoint for `node_id`, if live and permitted.
+    /// Unconditionally returns `None` when `allow_prefix_cache` is `false` (`ZdrMode::Strict`).
+    pub fn get_gdn_checkpoint(&self, node_id: usize, allow_prefix_cache: bool) -> Option<&[u8]> {
+        if !allow_prefix_cache {
+            return None;
+        }
+        if self.nodes.get(node_id).is_none_or(|n| n.tombstoned) {
+            return None;
+        }
+        self.gdn_checkpoints
+            .binary_search_by_key(&node_id, |(k, _)| *k)
+            .ok()
+            .map(|i| self.gdn_checkpoints[i].1.as_slice())
+    }
+
+    /// Zeroizes and removes any GDN recurrent-state checkpoint attached to `node_id`.
+    pub fn remove_gdn_checkpoint(&mut self, node_id: usize) {
+        if let Ok(i) = self
+            .gdn_checkpoints
+            .binary_search_by_key(&node_id, |(k, _)| *k)
+        {
+            let (_, mut buf) = self.gdn_checkpoints.remove(i);
+            oktin_protocol::zeroize_bytes(&mut buf);
+        }
+    }
+
+    /// Zero-copy branch creation: increments `ref_count` along the root-to-`node_id` chain
+    /// so speculative or parallel sequences share paged KV blocks safely.
+    pub fn fork_sequence(&mut self, node_id: usize) -> Option<usize> {
+        let node = self.nodes.get(node_id)?;
+        if node.tombstoned {
+            return None;
+        }
+        let mut cur = Some(node_id);
+        while let Some(id) = cur {
+            let n = self.nodes.get_mut(id)?;
+            if n.parent.is_none() {
+                break;
+            }
+            n.ref_count = n.ref_count.saturating_add(1);
+            cur = n.parent;
+        }
+        Some(node_id)
+    }
+
+    /// Computes an eviction priority score (lower = evict sooner) under the given policy.
+    pub fn node_eviction_score(&self, node_id: usize, policy: EvictionPolicy, hits: u8) -> u64 {
+        let Some(node) = self.nodes.get(node_id) else {
+            return 0;
+        };
+        match policy {
+            EvictionPolicy::Lru => node.last_access,
+            EvictionPolicy::Slru {
+                protected_threshold,
+            } => {
+                if hits >= protected_threshold {
+                    node.last_access.saturating_add(1 << 48)
+                } else {
+                    node.last_access
+                }
+            }
+            EvictionPolicy::StateCost { recurrent_weight } => node
+                .last_access
+                .saturating_add((recurrent_weight as u64).saturating_mul(1024)),
+        }
     }
 }
 
@@ -656,5 +793,65 @@ mod tests {
         tree.unpin(b1);
         assert_eq!(tree.node_ref_count(b1), 0);
         assert_eq!(tree.cached_tokens(), 4);
+    }
+
+    #[test]
+    fn fork_sequence_and_eviction_policies_behave_as_specified() {
+        let mut tree = RadixPrefixTree::new();
+        let leaf = tree.insert_for_session(7, &[1, 2, 3, 4], 99);
+        assert_eq!(tree.fork_sequence(leaf), Some(leaf));
+        assert_eq!(tree.node_ref_count(leaf), 1);
+        let lru = tree.node_eviction_score(leaf, EvictionPolicy::Lru, 0);
+        let slru_cold = tree.node_eviction_score(
+            leaf,
+            EvictionPolicy::Slru {
+                protected_threshold: 2,
+            },
+            1,
+        );
+        let slru_hot = tree.node_eviction_score(
+            leaf,
+            EvictionPolicy::Slru {
+                protected_threshold: 2,
+            },
+            2,
+        );
+        let cost = tree.node_eviction_score(
+            leaf,
+            EvictionPolicy::StateCost {
+                recurrent_weight: 8,
+            },
+            0,
+        );
+        assert_eq!(lru, slru_cold);
+        assert!(slru_hot > slru_cold);
+        assert!(cost > lru);
+        let _ = CacheElement::MediaHash {
+            hash: 0xBEEF,
+            token_len: 16,
+        };
+        tree.unpin(leaf);
+        assert_eq!(tree.node_ref_count(leaf), 0);
+    }
+
+    #[test]
+    fn gdn_checkpoints_respect_zdr_and_reclaim_on_invalidation() {
+        let mut tree = RadixPrefixTree::new();
+        let node = tree.insert_for_session(42, &[10, 20, 30, 40], 7);
+        let snap = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        // Strict ZDR refuses both insert and lookup.
+        assert!(!tree.insert_gdn_checkpoint(node, snap.clone(), false));
+        assert_eq!(tree.get_gdn_checkpoint(node, false), None);
+
+        // Standard mode with prefix caching allowed stores and hits cleanly.
+        assert!(tree.insert_gdn_checkpoint(node, snap.clone(), true));
+        assert_eq!(tree.get_gdn_checkpoint(node, true), Some(snap.as_slice()));
+        assert_eq!(tree.get_gdn_checkpoint(node, false), None);
+
+        // Session invalidation removes and zeroizes the attached checkpoint.
+        tree.invalidate_session(42);
+        assert_eq!(tree.get_gdn_checkpoint(node, true), None);
+        assert!(tree.gdn_checkpoints.is_empty());
     }
 }

@@ -747,3 +747,95 @@ extern "C" int oktin_hip_rep_penalty(float* d_logits, const uint32_t* d_recent, 
     hipLaunchKernelGGL(kernel_rep_penalty_hip, dim3((unsigned)blocks), dim3(64), 0, g_active_hip_stream, d_logits, d_recent, window_len, vocab_size, penalty);
     return (int)hipGetLastError();
 }
+
+// ============================================================================
+// PLAN-010: RDNA3/3.5/4 (gfx1100/gfx1151/gfx1201) Hardening & HIP VMM Gate
+// Windows HIP PAL guidance: set GPU_RESOURCE_CACHE_SIZE=256.
+// ============================================================================
+
+#define OKTIN_HIP_VMM_MIN_VERSION 71400000 /* HIP 7.14.0 (amdgpu_bo_va_op race guard) */
+
+extern "C" int oktin_hip_runtime_version(int* out_version) {
+    if (!out_version) return -1;
+    return (int)hipRuntimeGetVersion(out_version);
+}
+
+extern "C" int oktin_hip_vmm_supported() {
+    int ver = 0;
+    if (hipRuntimeGetVersion(&ver) != hipSuccess) return 0;
+    return ver >= OKTIN_HIP_VMM_MIN_VERSION ? 1 : 0;
+}
+
+// Branch-free Q4 nibble unpack (ternary r_idx == r pattern avoids gfx1100 HIP 7.2 WMMA miscompile).
+static __device__ __forceinline__ float oktin_hip_unpack_q4_branchfree(uint8_t byte, int hi_nibble, float scale) {
+    int lo = (int)(byte & 0x0Fu) - 8;
+    int hi = (int)((byte >> 4u) & 0x0Fu) - 8;
+    int q = (hi_nibble == 0) ? lo : hi;
+    return (float)q * scale;
+}
+
+// Wave32 shuffle-based GQA dot product helper (ATOM pattern for gfx1100/gfx1151/gfx1201).
+static __device__ __forceinline__ float oktin_hip_gqa_wave32_shuffle_dot(
+    const float* __restrict__ qh,
+    const float* __restrict__ kh,
+    int head_dim,
+    int lane
+) {
+    float acc = 0.0f;
+    for (int i = lane; i < head_dim; i += 32) {
+        acc = fmaf(qh[i], kh[i], acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off, 32);
+    }
+    return acc;
+}
+
+__global__ void kernel_unpack_q4_branchfree_hip(
+    const uint8_t* __restrict__ packed,
+    const float* __restrict__ scales,
+    float* __restrict__ out_f32,
+    int out_dim,
+    int in_dim
+) {
+    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int total = out_dim * in_dim;
+    if (idx >= total) return;
+    int row = idx / in_dim;
+    int col = idx - row * in_dim;
+    int groups = in_dim >> 6;
+    int g = col >> 6;
+    uint8_t byte = packed[(size_t)row * (in_dim >> 1) + (col >> 1)];
+    out_f32[idx] = oktin_hip_unpack_q4_branchfree(byte, col & 1, scales[(size_t)row * groups + g]);
+}
+
+extern "C" int oktin_hip_unpack_q4_branchfree_launch(
+    const uint8_t* d_packed,
+    const float* d_scales,
+    float* d_out_f32,
+    int out_dim,
+    int in_dim
+) {
+    int total = out_dim * in_dim;
+    if (total <= 0) return -1;
+    int blocks = (total + 255) / 256;
+    hipLaunchKernelGGL(
+        kernel_unpack_q4_branchfree_hip,
+        dim3((unsigned)blocks),
+        dim3(256),
+        0, g_active_hip_stream,
+        d_packed, d_scales, d_out_f32, out_dim, in_dim
+    );
+    return (int)hipGetLastError();
+}
+
+__global__ void kernel_gqa_wave32_shuffle_dot_hip(
+    const float* __restrict__ qh,
+    const float* __restrict__ kh,
+    float* __restrict__ out_dot,
+    int head_dim
+) {
+    int lane = (int)threadIdx.x;
+    float d = oktin_hip_gqa_wave32_shuffle_dot(qh, kh, head_dim, lane);
+    if (lane == 0) out_dot[0] = d;
+}

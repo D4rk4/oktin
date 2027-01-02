@@ -2,9 +2,9 @@
 //! and adaptive (`auto`) execution across laptops, desktops, servers, and ARM64 SBCs.
 
 use std::fmt;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::fs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::path::Path;
 
 /// Live-switchable resource governance profile.
@@ -157,7 +157,7 @@ pub fn parse_psi_pressure(contents: &str) -> PsiSample {
 
 /// Reads Linux `/proc/pressure/memory` if available.
 pub fn read_psi_memory() -> PsiSample {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(text) = fs::read_to_string("/proc/pressure/memory") {
             return parse_psi_pressure(&text);
@@ -168,13 +168,151 @@ pub fn read_psi_memory() -> PsiSample {
 
 /// Reads Linux `/proc/pressure/cpu` if available.
 pub fn read_psi_cpu() -> PsiSample {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(text) = fs::read_to_string("/proc/pressure/cpu") {
             return parse_psi_pressure(&text);
         }
     }
     PsiSample::default()
+}
+
+/// Reads Linux `/proc/pressure/io` if available (zero-fork NVMe/disk contention sensor).
+#[inline(never)]
+pub fn read_psi_io() -> PsiSample {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = fs::read_to_string("/proc/pressure/io") {
+            return parse_psi_pressure(&text);
+        }
+    }
+    PsiSample::default()
+}
+
+/// Parses Linux `/proc/vmstat` returning `(pswpin, pswpout)` page counters.
+pub fn parse_vmstat_swap(contents: &str) -> Option<(u64, u64)> {
+    let mut pswpin = None;
+    let mut pswpout = None;
+    for line in contents.lines() {
+        let mut it = line.split_whitespace();
+        match it.next() {
+            Some("pswpin") => pswpin = it.next().and_then(|v| v.parse::<u64>().ok()),
+            Some("pswpout") => pswpout = it.next().and_then(|v| v.parse::<u64>().ok()),
+            _ => {}
+        }
+        if pswpin.is_some() && pswpout.is_some() {
+            break;
+        }
+    }
+    Some((pswpin?, pswpout?))
+}
+
+/// Reads Linux `/proc/vmstat` swap page counters (`(pswpin, pswpout)`).
+#[inline(never)]
+pub fn read_swap_activity() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string("/proc/vmstat").ok()?;
+        parse_vmstat_swap(&text)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Detects whether AC/mains power is online (`Some(true)` = AC, `Some(false)` = battery).
+#[inline(never)]
+pub fn read_ac_online() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+        let mut saw_supply = false;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let kind = fs::read_to_string(p.join("type")).unwrap_or_default();
+            let kind = kind.trim();
+            if matches!(kind, "Mains" | "USB")
+                && let Ok(online) = fs::read_to_string(p.join("online"))
+            {
+                saw_supply = true;
+                if online.trim() == "1" {
+                    return Some(true);
+                }
+            }
+        }
+        saw_supply.then_some(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Reads the hottest GPU temperature (°C) directly from Linux `hwmon` sysfs (zero-fork).
+#[inline(never)]
+pub fn read_gpu_temp_sysfs_c() -> Option<f32> {
+    #[cfg(target_os = "linux")]
+    {
+        let entries = fs::read_dir("/sys/class/hwmon").ok()?;
+        let mut hottest: Option<f32> = None;
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Ok(name) = fs::read_to_string(dir.join("name")) else {
+                continue;
+            };
+            let name = name.trim();
+            if !matches!(name, "amdgpu" | "i915" | "xe" | "nouveau" | "nvidia") {
+                continue;
+            }
+            if let Ok(files) = fs::read_dir(&dir) {
+                for f in files.flatten() {
+                    let fname = f.file_name();
+                    let s = fname.to_string_lossy();
+                    if s.starts_with("temp")
+                        && s.ends_with("_input")
+                        && let Ok(raw) = fs::read_to_string(f.path())
+                        && let Some(c) = parse_thermal_millic(&raw)
+                    {
+                        hottest = Some(hottest.map_or(c, |prev| prev.max(c)));
+                    }
+                }
+            }
+        }
+        hottest
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Applies Linux process I/O scheduling priority (`ioprio_set`, best-effort class).
+/// Uses priority `7` (soft/background) during contention or cold-load coexistence, and `4` otherwise.
+#[inline(never)]
+pub fn apply_io_qos(soft: bool) -> bool {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        const SYS_IOPRIO_SET: i64 = 251;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_IOPRIO_SET: i64 = 30;
+        const IOPRIO_WHO_PROCESS: i32 = 1;
+        const IOPRIO_CLASS_BE: i32 = 2;
+        const IOPRIO_CLASS_SHIFT: i32 = 13;
+        let data = if soft { 7 } else { 4 };
+        let ioprio = (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | data;
+        unsafe extern "C" {
+            fn syscall(num: i64, ...) -> i64;
+        }
+        // SAFETY: Standard Linux ioprio_set(IOPRIO_WHO_PROCESS, 0, ioprio) targeting calling process.
+        unsafe { syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, 0i32, ioprio) == 0 }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let _ = soft;
+        true
+    }
 }
 
 /// Parses a thermal zone temperature value (millidegrees C on Linux sysfs) to °C.
@@ -188,7 +326,7 @@ pub fn parse_thermal_millic(raw: &str) -> Option<f32> {
 
 /// Reads the hottest valid temperature (°C) across `/sys/class/thermal/thermal_zone*/temp`.
 pub fn read_thermal_max_c() -> Option<f32> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let base = Path::new("/sys/class/thermal");
         let entries = fs::read_dir(base).ok()?;
@@ -207,7 +345,7 @@ pub fn read_thermal_max_c() -> Option<f32> {
         }
         hottest
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     None
 }
 
@@ -221,7 +359,7 @@ pub struct CoreTopology {
 
 /// Detects big/LITTLE or P/E topology using Linux `cpu_capacity` sysfs entries when present.
 pub fn detect_core_topology(logical_cores: usize) -> CoreTopology {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let base = Path::new("/sys/devices/system/cpu");
         let mut caps: Vec<u64> = Vec::new();
@@ -365,7 +503,7 @@ fn is_host_idle_and_cool(psi_mem: PsiSample, psi_cpu: PsiSample, thermal_c: Opti
 }
 
 /// Target POSIX `nice` value for the given governor mode and contention state.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn target_nice(mode: GovernorMode, pressured: bool) -> i32 {
     match mode {
         GovernorMode::Shared => 5,
@@ -385,6 +523,16 @@ pub struct GovernorPlan {
     pub desktop_pressured: bool,
     pub prefill_chunk: usize,
     pub yield_ms: u64,
+    /// Sub-millisecond compositor pacing delay (microseconds) for smooth 60/120 Hz UI.
+    pub yield_us: u64,
+    /// Fraction of physical CPU pool workers to keep active (`0.25..=1.0`).
+    pub active_worker_ratio: f32,
+    /// True when I/O priority should soften to keep desktop/disk responsive.
+    pub io_soft: bool,
+    /// True when running on battery power (enables cooler thermal curve).
+    pub on_battery: bool,
+    /// True when zero-VRAM adaptive speculative boost is thermally and memory safe.
+    pub auto_spec_allowed: bool,
     pub recommended_kv_quant: &'static str,
     pub psi_mem_some: f32,
     pub thermal_c: Option<f32>,
@@ -417,25 +565,86 @@ pub fn compute_governor_plan_with_cpu(
     psi_cpu: PsiSample,
     thermal_c: Option<f32>,
 ) -> GovernorPlan {
-    let trim_level = evaluate_trim_level(mode, avail_ram_mb, psi_mem, thermal_c);
-    let memory_trim_level = evaluate_memory_trim_level(mode, avail_ram_mb, psi_mem);
-    let desktop_pressured = is_desktop_pressured(psi_mem, psi_cpu, thermal_c);
-    let (prefill_chunk, yield_ms) = match mode {
+    compute_governor_plan_full(
+        mode,
+        total_ram_mb,
+        avail_ram_mb,
+        psi_mem,
+        psi_cpu,
+        PsiSample::default(),
+        thermal_c,
+        false,
+        None,
+        0,
+    )
+}
+
+/// Full Elastic Governor v2 planner incorporating IO PSI, AC/battery thermal curve,
+/// live GPU free VRAM, and swap-thrashing delta detection.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_governor_plan_full(
+    mode: GovernorMode,
+    total_ram_mb: u64,
+    avail_ram_mb: u64,
+    psi_mem: PsiSample,
+    psi_cpu: PsiSample,
+    psi_io: PsiSample,
+    thermal_c: Option<f32>,
+    on_battery: bool,
+    free_vram_mb: Option<u64>,
+    swap_delta_pages: u64,
+) -> GovernorPlan {
+    let mut trim_level = evaluate_trim_level(mode, avail_ram_mb, psi_mem, thermal_c);
+    let mut memory_trim_level = evaluate_memory_trim_level(mode, avail_ram_mb, psi_mem);
+
+    // Battery-aware cooler thermal threshold (-10 C on Auto).
+    let battery_crit_temp = if mode == GovernorMode::Dedicated {
+        DEDICATED_CRITICAL_THERMAL_C
+    } else if on_battery {
+        82.0
+    } else {
+        90.0
+    };
+    let hard_oom_hazard = avail_ram_mb < 256
+        || free_vram_mb.is_some_and(|v| v < 128)
+        || swap_delta_pages >= 2048
+        || psi_mem.full_avg10 >= 25.0
+        || (mode != GovernorMode::Dedicated && thermal_c.is_some_and(|t| t >= battery_crit_temp));
+    if hard_oom_hazard {
+        trim_level = TrimLevel::L4RejectNew;
+        if avail_ram_mb < 256
+            || free_vram_mb.is_some_and(|v| v < 128)
+            || swap_delta_pages >= 2048
+            || psi_mem.full_avg10 >= 25.0
+        {
+            memory_trim_level = TrimLevel::L4RejectNew;
+        }
+    } else if free_vram_mb.is_some_and(|v| v < 256) && memory_trim_level < TrimLevel::L2EvictColdKv
+    {
+        memory_trim_level = TrimLevel::L2EvictColdKv;
+        if trim_level < TrimLevel::L2EvictColdKv {
+            trim_level = TrimLevel::L2EvictColdKv;
+        }
+    }
+
+    let io_pressured = psi_io.some_avg10 >= 15.0;
+    let desktop_pressured = is_desktop_pressured(psi_mem, psi_cpu, thermal_c) || io_pressured;
+    let hot_battery = on_battery && thermal_c.is_some_and(|t| t >= 75.0);
+
+    let (prefill_chunk, yield_ms, yield_us, active_worker_ratio) = match mode {
         GovernorMode::Dedicated => {
             if thermal_c.is_some_and(|t| t >= DEDICATED_CRITICAL_THERMAL_C) {
-                // Keep chunk >= 32 so GPU stays on the SMEM INT8 DP4A path (4x less DRAM energy/token)
-                // while sleeping 4ms between chunks for real thermal relief.
-                (32, 4)
+                (32, 4, 4_000, 0.75)
             } else {
-                // Full silicon throughput: unrestricted chunk (0) and zero voluntary yield.
-                (0, 0)
+                (0, 0, 0, 1.0)
             }
         }
         GovernorMode::Shared => match trim_level {
-            TrimLevel::L0Normal => (32, 1),
-            TrimLevel::L1ShrinkScratch => (16, 2),
+            TrimLevel::L0Normal => (32, 1, 500, if on_battery { 0.50 } else { 0.65 }),
+            TrimLevel::L1ShrinkScratch => (16, 2, 1_500, 0.50),
             TrimLevel::L2EvictColdKv | TrimLevel::L3DowngradeOrUnload | TrimLevel::L4RejectNew => {
-                (8, 4)
+                (8, 4, 4_000, 0.35)
             }
         },
         GovernorMode::Auto => {
@@ -444,30 +653,64 @@ pub fn compute_governor_plan_with_cpu(
                 TrimLevel::L3DowngradeOrUnload | TrimLevel::L4RejectNew
             ) || psi_cpu.some_avg10 >= 40.0
                 || psi_mem.some_avg10 >= 15.0
-                || thermal_c.is_some_and(|t| t >= 88.0);
+                || thermal_c.is_some_and(|t| t >= if on_battery { 78.0 } else { 88.0 });
             let high = matches!(memory_trim_level, TrimLevel::L2EvictColdKv)
                 || psi_cpu.some_avg10 >= 25.0
                 || psi_mem.some_avg10 >= 10.0
-                || thermal_c.is_some_and(|t| t >= 80.0);
-            let moderate = is_desktop_pressured(psi_mem, psi_cpu, thermal_c)
-                || matches!(memory_trim_level, TrimLevel::L1ShrinkScratch);
+                || hot_battery
+                || thermal_c.is_some_and(|t| t >= if on_battery { 72.0 } else { 80.0 });
+            let moderate =
+                desktop_pressured || matches!(memory_trim_level, TrimLevel::L1ShrinkScratch);
+
+            let contended = psi_cpu.some_avg10 >= AUTO_PRESSURE_CPU_SOME_AVG10
+                || psi_mem.some_avg10 >= AUTO_PRESSURE_MEM_SOME_AVG10
+                || io_pressured;
+            let worker_ratio = if contended {
+                if critical {
+                    0.50
+                } else if high || on_battery {
+                    0.65
+                } else {
+                    0.75
+                }
+            } else if on_battery {
+                if critical {
+                    0.50
+                } else if thermal_c.is_some_and(|t| t >= 80.0) {
+                    0.60
+                } else {
+                    0.70
+                }
+            } else if thermal_c.is_some_and(|t| t >= 94.0) {
+                0.75
+            } else {
+                // Single-user AC workload without desktop contention: keep full worker count
+                // even during normal 82-90 C laptop CPU boost (chunk/yield handle thermal curve).
+                1.0
+            };
 
             if critical {
-                // Keep chunk >= 32 to avoid the 4x slower/hotter DRAM-bound fallback below SMEM DP4A crossover.
-                (32, 4)
+                (32, 4, 4_000, worker_ratio)
             } else if high {
-                (64, 2)
+                (64, 2, 1_500, worker_ratio)
             } else if moderate {
-                (64, 1)
-            } else if is_host_idle_and_cool(psi_mem, psi_cpu, thermal_c) {
-                // Idle/cool: unlock full speed (0 = unrestricted 128).
-                (0, 0)
+                (64, 1, 350, worker_ratio)
+            } else if is_host_idle_and_cool(psi_mem, psi_cpu, thermal_c) && !on_battery {
+                // Idle/cool/AC: unlock 100% physical cores, full chunk, zero yield.
+                (0, 0, 0, 1.0)
+            } else if on_battery {
+                (64, 0, 250, worker_ratio)
             } else {
                 // Transition hysteresis band between idle and pressured.
-                (64, 1)
+                (64, 1, 250, worker_ratio)
             }
         }
     };
+
+    let io_soft = matches!(mode, GovernorMode::Shared) || desktop_pressured || on_battery;
+    let auto_spec_allowed = trim_level <= TrimLevel::L1ShrinkScratch
+        && !thermal_c.is_some_and(|t| t >= if on_battery { 75.0 } else { 85.0 });
+
     // Adaptive low-RAM rule derived from available memory headroom (pure, no fixed total-RAM ceiling).
     let recommended_kv_quant = if (avail_ram_mb > 0 && avail_ram_mb <= 4096)
         || (total_ram_mb > 0 && avail_ram_mb > 0 && avail_ram_mb.saturating_mul(4) < total_ram_mb)
@@ -483,6 +726,11 @@ pub fn compute_governor_plan_with_cpu(
         desktop_pressured,
         prefill_chunk,
         yield_ms,
+        yield_us,
+        active_worker_ratio,
+        io_soft,
+        on_battery,
+        auto_spec_allowed,
         recommended_kv_quant,
         psi_mem_some: psi_mem.some_avg10,
         thermal_c,
@@ -507,10 +755,10 @@ pub fn apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) {
 
 /// Applies OS-native scheduling priority / QoS and returns `true` when the OS accepted the change.
 pub fn try_apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) -> bool {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let soften = matches!(mode, GovernorMode::Shared) || (mode == GovernorMode::Auto && pressured);
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         unsafe extern "C" {
             fn setpriority(which: i32, who: u32, prio: i32) -> i32;
@@ -587,10 +835,113 @@ pub fn try_apply_os_qos_with_pressure(mode: GovernorMode, pressured: bool) -> bo
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     {
         let _ = soften;
         true
+    }
+}
+
+/// Predictive 2-parameter RC thermal forecaster (`E-04`, `CR-10`).
+///
+/// Tracks an EWMA temperature and heating slope so chunked-prefill budgets step down
+/// smoothly *before* hitting TJMax trip points, preventing sawtooth throttling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThermalPredictor {
+    pub ema_temp_c: f32,
+    pub ema_slope_c_per_s: f32,
+    pub horizon_s: f32,
+    pub throttle_temp_c: f32,
+    initialized: bool,
+}
+
+impl ThermalPredictor {
+    pub const RAMP_BAND_C: f32 = 10.0;
+    pub const MIN_SCALE: f32 = 0.25;
+
+    pub const fn new(horizon_s: f32, throttle_temp_c: f32) -> Self {
+        Self {
+            ema_temp_c: 0.0,
+            ema_slope_c_per_s: 0.0,
+            horizon_s,
+            throttle_temp_c,
+            initialized: false,
+        }
+    }
+
+    pub const fn for_mode(mode: GovernorMode) -> Self {
+        Self::for_mode_power(mode, false)
+    }
+
+    pub const fn for_mode_power(mode: GovernorMode, on_battery: bool) -> Self {
+        match (mode, on_battery) {
+            (GovernorMode::Shared, true) => Self::new(2.5, 72.0),
+            (GovernorMode::Shared, false) => Self::new(2.5, 80.0),
+            (GovernorMode::Auto, true) => Self::new(2.0, 75.0),
+            (GovernorMode::Auto, false) => Self::new(2.0, 85.0),
+            (GovernorMode::Dedicated, _) => Self::new(1.5, 90.0),
+        }
+    }
+
+    /// Updates the EWMA temperature and derivative with a new sensor reading.
+    pub fn update(&mut self, temp_c: f32, dt_s: f32) {
+        if !temp_c.is_finite() || !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        if !self.initialized {
+            self.ema_temp_c = temp_c;
+            self.ema_slope_c_per_s = 0.0;
+            self.initialized = true;
+            return;
+        }
+        let prev = self.ema_temp_c;
+        let alpha = 0.35f32;
+        let next = prev + alpha * (temp_c - prev);
+        let inst_slope = ((temp_c - prev) / dt_s).clamp(-20.0, 20.0);
+        self.ema_temp_c = next;
+        self.ema_slope_c_per_s += alpha * (inst_slope - self.ema_slope_c_per_s);
+    }
+
+    /// Returns predicted temperature `T_hat = ema_temp_c + ema_slope_c_per_s * horizon_s`.
+    pub fn predicted_temp_c(&self) -> f32 {
+        if !self.initialized {
+            return 0.0;
+        }
+        self.ema_temp_c + self.ema_slope_c_per_s.max(0.0) * self.horizon_s
+    }
+
+    /// Smoothly scales prefill chunk budget in `[0.25, 1.0]` as `T_hat` approaches `throttle_temp_c`.
+    pub fn prefill_budget_scale(&self) -> f32 {
+        if !self.initialized {
+            return 1.0;
+        }
+        let ramp_start = self.throttle_temp_c - Self::RAMP_BAND_C;
+        let t_hat = self.predicted_temp_c();
+        if t_hat <= ramp_start {
+            1.0
+        } else if t_hat >= self.throttle_temp_c {
+            Self::MIN_SCALE
+        } else {
+            let frac = (t_hat - ramp_start) / Self::RAMP_BAND_C;
+            (1.0 - frac * (1.0 - Self::MIN_SCALE)).clamp(Self::MIN_SCALE, 1.0)
+        }
+    }
+
+    /// Applies the predicted thermal scale to a governor prefill chunk size.
+    /// Keeps the SMEM DP4A floor (`>= 32`) when throttling unrestricted (`0`) or `>= 32` chunks.
+    pub fn scale_prefill_chunk(&self, base_chunk: usize) -> usize {
+        let scale = self.prefill_budget_scale();
+        if scale >= 0.999 {
+            return base_chunk;
+        }
+        let effective_base = if base_chunk == 0 { 128 } else { base_chunk };
+        let min_floor = if effective_base >= 32 { 32 } else { 1 };
+        ((effective_base as f32 * scale).round() as usize).clamp(min_floor, effective_base)
     }
 }
 
@@ -939,5 +1290,161 @@ full avg10=2.75 avg60=0.50 avg300=0.10 total=4567
         );
         assert_eq!(ded.trim_level, TrimLevel::L0Normal);
         assert_eq!((ded.prefill_chunk, ded.yield_ms), (0, 0));
+    }
+
+    #[test]
+    fn test_thermal_predictor_step_response_and_scaling() {
+        let mut p = ThermalPredictor::for_mode(GovernorMode::Auto);
+        assert_eq!(p.prefill_budget_scale(), 1.0);
+        assert_eq!(p.scale_prefill_chunk(0), 0);
+
+        // Cool steady state stays at 1.0x.
+        for _ in 0..4 {
+            p.update(55.0, 0.5);
+        }
+        assert_eq!(p.prefill_budget_scale(), 1.0);
+        assert_eq!(p.scale_prefill_chunk(128), 128);
+
+        // Rapid heating curve predicts ahead of TJMax and smoothly scales down before 85 C.
+        for temp in [62.0, 68.0, 74.0, 79.0] {
+            p.update(temp, 0.5);
+        }
+        assert!(p.predicted_temp_c() > p.ema_temp_c);
+        let warm_scale = p.prefill_budget_scale();
+        assert!(
+            (ThermalPredictor::MIN_SCALE..1.0).contains(&warm_scale),
+            "expected predictive backoff before trip point, got scale={warm_scale}"
+        );
+        let scaled_unrestricted = p.scale_prefill_chunk(0);
+        assert!((32..128).contains(&scaled_unrestricted));
+
+        // Sustained overheat clamps cleanly at MIN_SCALE and respects SMEM DP4A floor.
+        for _ in 0..8 {
+            p.update(92.0, 0.5);
+        }
+        assert_eq!(p.prefill_budget_scale(), ThermalPredictor::MIN_SCALE);
+        assert_eq!(p.scale_prefill_chunk(128), 32);
+        assert_eq!(p.scale_prefill_chunk(8), 2);
+    }
+
+    #[test]
+    fn test_elastic_v2_battery_vram_swap_and_idle_unlock() {
+        let calm = PsiSample::default();
+        // Idle + cool + AC unlocks 100% physical cores, zero yield, auto_spec_allowed=true.
+        let idle = compute_governor_plan_full(
+            GovernorMode::Auto,
+            16384,
+            12000,
+            calm,
+            calm,
+            calm,
+            Some(55.0),
+            false,
+            Some(3072),
+            0,
+        );
+        assert_eq!(idle.active_worker_ratio, 1.0);
+        assert_eq!(idle.yield_us, 0);
+        assert!(!idle.io_soft);
+        assert!(idle.auto_spec_allowed);
+
+        // Battery uses cooler curve and softens worker ratio & IO priority.
+        let batt = compute_governor_plan_full(
+            GovernorMode::Auto,
+            16384,
+            12000,
+            calm,
+            calm,
+            calm,
+            Some(76.0),
+            true,
+            Some(3072),
+            0,
+        );
+        assert!(batt.active_worker_ratio <= 0.70);
+        assert!(batt.io_soft);
+        assert!(batt.yield_us > 0);
+        assert!(!batt.auto_spec_allowed);
+
+        // Low VRAM (< 128 MiB) triggers L4RejectNew before cudaErrorMemoryAllocation.
+        let oom_vram = compute_governor_plan_full(
+            GovernorMode::Auto,
+            16384,
+            12000,
+            calm,
+            calm,
+            calm,
+            Some(55.0),
+            false,
+            Some(64),
+            0,
+        );
+        assert_eq!(oom_vram.trim_level, TrimLevel::L4RejectNew);
+
+        // Swap thrashing triggers L4RejectNew.
+        let thrash = compute_governor_plan_full(
+            GovernorMode::Auto,
+            16384,
+            4096,
+            calm,
+            calm,
+            calm,
+            Some(55.0),
+            false,
+            Some(3072),
+            4096,
+        );
+        assert_eq!(thrash.trim_level, TrimLevel::L4RejectNew);
+
+        assert_eq!(
+            parse_vmstat_swap("nr_free_pages 100\npswpin 12\npswpout 34\n"),
+            Some((12, 34))
+        );
+        assert_eq!(
+            ThermalPredictor::for_mode_power(GovernorMode::Auto, true).throttle_temp_c,
+            75.0
+        );
+        assert_eq!(
+            ThermalPredictor::for_mode_power(GovernorMode::Auto, false).throttle_temp_c,
+            85.0
+        );
+
+        // AC + calm PSI + normal 88 C laptop boost keeps full workers & L0 memory_trim_level.
+        let boost = compute_governor_plan_full(
+            GovernorMode::Auto,
+            16384,
+            12000,
+            calm,
+            calm,
+            calm,
+            Some(88.0),
+            false,
+            Some(3072),
+            0,
+        );
+        assert_eq!(boost.active_worker_ratio, 1.0);
+        assert_eq!(boost.memory_trim_level, TrimLevel::L0Normal);
+
+        // Real desktop contention (CPU PSI >= 15) steps down workers and enables yield_us pacing.
+        let contended = PsiSample {
+            some_avg10: 25.0,
+            ..Default::default()
+        };
+        let shared_like = compute_governor_plan_full(
+            GovernorMode::Auto,
+            16384,
+            12000,
+            calm,
+            contended,
+            calm,
+            Some(65.0),
+            false,
+            Some(3072),
+            0,
+        );
+        assert!(shared_like.active_worker_ratio < 1.0);
+        assert!(shared_like.yield_us > 0);
+        assert_eq!(oom_vram.memory_trim_level, TrimLevel::L4RejectNew);
+        assert_eq!(thrash.memory_trim_level, TrimLevel::L4RejectNew);
     }
 }

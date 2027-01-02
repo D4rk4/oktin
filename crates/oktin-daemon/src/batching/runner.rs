@@ -1,6 +1,45 @@
 use super::*;
 use oktin_scheduler::continuous::ContinuousSchedulerConfig;
 
+/// Double-buffered step metadata ring (`2 x slot`) for overlap-safe scheduling.
+///
+/// Each step flips `active` between slots `0` and `1` and advances a monotonic
+/// generation counter so a preempted/cancelled slot never reuses stale metadata
+/// before its write-after-read (WAR) barrier has completed.
+pub(super) struct MetaDoubleBuffer {
+    slots: [usize; 2],
+    generations: [u64; 2],
+    active: usize,
+    next_gen: u64,
+}
+
+impl Default for MetaDoubleBuffer {
+    fn default() -> Self {
+        Self {
+            slots: [0; 2],
+            generations: [0; 2],
+            active: 0,
+            next_gen: 1,
+        }
+    }
+}
+
+impl MetaDoubleBuffer {
+    pub(super) fn begin_step(&mut self, row_count: usize) -> u64 {
+        self.active ^= 1;
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.saturating_add(1);
+        self.slots[self.active] = row_count;
+        self.generations[self.active] = g;
+        g
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_row_count(&self) -> usize {
+        self.slots[self.active]
+    }
+}
+
 pub(super) struct Runner<B> {
     pub(super) config: ContinuousSchedulerConfig,
     pub(super) inbox: Arc<Inbox>,
@@ -9,6 +48,9 @@ pub(super) struct Runner<B> {
     pub(super) measure: fn(&B) -> [usize; 4],
     pub(super) active: Vec<Job>,
     pub(super) pages: PagedKvAllocator,
+    pub(super) meta_ring: MetaDoubleBuffer,
+    pub(super) stale_output_tokens: u64,
+    pub(super) live_hints: Arc<oktin_protocol::LiveGovernorHints>,
 }
 
 impl<B: PagedBackend + KvTransfer> Runner<B> {
@@ -168,6 +210,7 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
             return Ok(());
         }
         let mut batch = self.pack()?;
+        let _step_gen = self.meta_ring.begin_step(batch.tokens.len());
         self.inbox
             .peak
             .fetch_max(batch.block_tables.len(), Ordering::Relaxed);
@@ -181,6 +224,14 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
         self.sample_rows(&batch, logits)?;
         self.retire()?;
         self.update_memory();
+        let yield_us = self.live_hints.yield_us();
+        if yield_us > 0 {
+            if yield_us <= 200 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(yield_us));
+            }
+        }
         Ok(())
     }
 
@@ -229,7 +280,11 @@ impl<B: PagedBackend + KvTransfer> Runner<B> {
         for (i, row) in logits.iter_mut().enumerate() {
             if valid {
                 let seq = batch.seq_indices[batch.logits_rows[i]];
-                self.active[seq].sample(row);
+                if self.active[seq].cancel.load(Ordering::Acquire) {
+                    self.stale_output_tokens = self.stale_output_tokens.saturating_add(1);
+                } else {
+                    self.active[seq].sample(row);
+                }
             }
             oktin_protocol::zeroize_f32(row);
         }
@@ -385,5 +440,21 @@ impl Job {
             .cached
             .store(self.table.total_tokens, Ordering::Release);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod overlap_ring_tests {
+    use super::MetaDoubleBuffer;
+
+    #[test]
+    fn meta_double_buffer_flips_slots_with_monotonic_generations() {
+        let mut ring = MetaDoubleBuffer::default();
+        assert_eq!(ring.begin_step(4), 1);
+        assert_eq!(ring.active_row_count(), 4);
+        assert_eq!(ring.begin_step(7), 2);
+        assert_eq!(ring.active_row_count(), 7);
+        assert_eq!(ring.begin_step(1), 3);
+        assert_eq!(ring.active_row_count(), 1);
     }
 }

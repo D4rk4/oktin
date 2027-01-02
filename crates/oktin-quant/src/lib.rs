@@ -6,6 +6,8 @@
 pub mod hadamard_quant;
 pub mod quant;
 pub mod quant_ladder;
+#[cfg(feature = "trellis-mul1")]
+pub mod trellis_mul1;
 
 pub use quant::{I2SMatrix, Q4_GROUP_SIZE, Q4Matrix, dot_i2s_row, dot_q4_g64_row};
 

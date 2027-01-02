@@ -40,9 +40,9 @@ fn parse_kv_quant_flag(args: &[String]) -> Result<Option<String>, String> {
     };
     let lower = raw.trim().to_ascii_lowercase();
     match lower.as_str() {
-        "bf16" | "q8" | "k8v4" | "turbo" => Ok(Some(lower)),
+        "bf16" | "q8" | "k8v4" | "turbo" | "turbo4" | "turbo4qjl" => Ok(Some(lower)),
         _ => Err(format!(
-            "Unsupported --kv-quant value {raw:?}. Valid options: bf16, q8, k8v4, turbo."
+            "Unsupported --kv-quant value {raw:?}. Valid options: bf16, q8, k8v4, turbo, turbo4, turbo4qjl."
         )),
     }
 }

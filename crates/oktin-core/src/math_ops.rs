@@ -372,6 +372,10 @@ pub fn swiglu(gate: &[f32], up: &[f32]) -> Vec<f32> {
 }
 
 pub fn apply_rope(x: &mut [f32], pos: usize, head_dim: usize, theta: f32) {
+    if head_dim >= 32 && head_dim.is_multiple_of(2) {
+        apply_rope_blocked(x, pos, head_dim, theta);
+        return;
+    }
     for i in (0..head_dim).step_by(2) {
         let freq = 1.0 / theta.powf((i as f32) / (head_dim as f32));
         let angle = (pos as f32) * freq;
@@ -397,6 +401,32 @@ pub fn apply_rope_half(x: &mut [f32], pos: usize, head_dim: usize, theta: f32) {
         let x1 = x[i + half];
         x[i] = x0 * cos - x1 * sin;
         x[i + half] = x0 * sin + x1 * cos;
+    }
+}
+
+/// Cache-line-blocked (64-byte / 16-float tile) in-place RoPE rotation matching `apply_rope`.
+/// Precomputes `(cos, sin)` pairs per tile to improve L1 locality on large head dimensions.
+pub fn apply_rope_blocked(x: &mut [f32], pos: usize, head_dim: usize, theta: f32) {
+    const TILE_PAIRS: usize = 8; // 8 pairs = 16 floats = 64 bytes (1 cache line)
+    let pairs = head_dim / 2;
+    let mut base = 0usize;
+    while base < pairs {
+        let len = (pairs - base).min(TILE_PAIRS);
+        let mut cs = [(0.0f32, 0.0f32); TILE_PAIRS];
+        for (k, slot) in cs.iter_mut().enumerate().take(len) {
+            let i = (base + k) * 2;
+            let freq = 1.0 / theta.powf((i as f32) / (head_dim as f32));
+            let (sin, cos) = ((pos as f32) * freq).sin_cos();
+            *slot = (cos, sin);
+        }
+        for (k, &(cos, sin)) in cs.iter().enumerate().take(len) {
+            let i = (base + k) * 2;
+            let x0 = x[i];
+            let x1 = x[i + 1];
+            x[i] = x0 * cos - x1 * sin;
+            x[i + 1] = x0 * sin + x1 * cos;
+        }
+        base += len;
     }
 }
 

@@ -224,17 +224,38 @@ impl BatchService {
             active: Vec::new(),
             pages: PagedKvAllocator::new(cfg.total_kv_blocks, cfg.block_size),
             measure: |_| [0; 4],
+            meta_ring: runner::MetaDoubleBuffer::default(),
+            stale_output_tokens: 0,
+            live_hints: Arc::new(oktin_protocol::LiveGovernorHints::default()),
         };
         Ok((Self { inbox, config }, runner))
     }
 
+    #[cfg(test)]
     pub(crate) fn start<B: PagedBackend + KvTransfer + 'static>(
         config: BatchConfig,
         backend: B,
         measure: fn(&B) -> [usize; 4],
         cache: Option<(&SnapshotConfig, oktin_protocol::ZdrPolicy)>,
     ) -> Result<Self, String> {
+        Self::start_with_hints(
+            config,
+            backend,
+            measure,
+            cache,
+            Arc::new(oktin_protocol::LiveGovernorHints::default()),
+        )
+    }
+
+    pub(crate) fn start_with_hints<B: PagedBackend + KvTransfer + 'static>(
+        config: BatchConfig,
+        backend: B,
+        measure: fn(&B) -> [usize; 4],
+        cache: Option<(&SnapshotConfig, oktin_protocol::ZdrPolicy)>,
+        live_hints: Arc<oktin_protocol::LiveGovernorHints>,
+    ) -> Result<Self, String> {
         let (service, mut runner) = Self::pair(config, backend)?;
+        runner.live_hints = live_hints;
         if !cfg!(feature = "kv-ssd") && cache.is_some() {
             return Err("rebuild with --features kv-ssd".into());
         }
@@ -415,11 +436,12 @@ impl crate::DaemonState {
             .map_err(|_| "CPU engine lock failed")?
             .take();
         if let Some(engine) = cpu {
-            return BatchService::start(
+            return BatchService::start_with_hints(
                 config,
                 engine,
                 |e| [e.weights_bytes(), e.kv_cache_bytes(), e.scratch_bytes(), 0],
                 cache,
+                Arc::clone(&self.live_hints),
             );
         }
         #[cfg(feature = "cuda")]
@@ -431,7 +453,7 @@ impl crate::DaemonState {
                 .map_err(|_| "CUDA engine lock failed")?
                 .take()
                 .ok_or("paged batching needs a loaded CPU or full CUDA resident model")?;
-            BatchService::start(
+            BatchService::start_with_hints(
                 config,
                 engine,
                 |e| {
@@ -443,6 +465,7 @@ impl crate::DaemonState {
                     ]
                 },
                 cache,
+                Arc::clone(&self.live_hints),
             )
         }
         #[cfg(not(feature = "cuda"))]

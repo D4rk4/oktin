@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Unified ComputeBackend trait seam for CPU, CUDA, Vulkan, Metal, and ROCm backends"
 
+[features]
+default = []
+sparse-attn = ["oktin-kv/sparse-attn"]
+
 [dependencies]
 oktin-kv = { path = "../oktin-kv" }
 oktin-protocol = { path = "../oktin-protocol" }

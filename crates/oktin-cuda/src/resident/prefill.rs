@@ -406,25 +406,33 @@ impl ResidentCudaEngine {
         if alloc_m == 0 {
             return Ok(Some(0));
         }
-        let chunk_size =
-            resolve_prefill_chunk(self.governor_prefill_chunk, alloc_m, total, is_sm75_plus);
         let yield_ms = self.governor_yield_ms;
         let mut offset = 0usize;
         while offset < total {
             if is_cancelled() {
                 return Ok(None);
             }
-            if offset > 0 && yield_ms > 0 {
-                if yield_ms == 1 {
+            let live_yield_us = self
+                .live_hints
+                .as_deref()
+                .map_or(yield_ms.saturating_mul(1000), |h| h.yield_us());
+            if offset > 0 && live_yield_us > 0 {
+                if live_yield_us <= 200 {
                     std::thread::yield_now();
                 } else {
-                    std::thread::sleep(std::time::Duration::from_millis(yield_ms));
+                    std::thread::sleep(std::time::Duration::from_micros(live_yield_us));
                 }
             }
+            let live_gov_chunk = self
+                .live_hints
+                .as_deref()
+                .map_or(self.governor_prefill_chunk, |h| h.prefill_chunk());
+            let live_chunk_size =
+                resolve_prefill_chunk(live_gov_chunk, alloc_m, total, is_sm75_plus);
             let m = if image.is_some() {
-                super::visual_batch_len(total - offset, chunk_size)
+                super::visual_batch_len(total - offset, live_chunk_size)
             } else {
-                (total - offset).min(chunk_size)
+                (total - offset).min(live_chunk_size)
             };
             let cur_pos = start_pos + offset;
             let chunk = &tokens[offset..offset + m];

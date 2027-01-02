@@ -501,7 +501,7 @@ pub fn parse_proc_meminfo(contents: &str) -> MemoryInfo {
 
 /// Lightweight RAM availability probe reading the OS memory API without full hardware scan.
 pub fn available_ram_mb() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(contents) = fs::read_to_string("/proc/meminfo") {
             for line in contents.lines() {
@@ -562,7 +562,7 @@ pub fn check_load_headroom_with_mem(
 }
 
 pub fn read_memory_info() -> MemoryInfo {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(contents) = fs::read_to_string("/proc/meminfo") {
             let mut info = parse_proc_meminfo(&contents);
@@ -598,7 +598,12 @@ pub fn read_memory_info() -> MemoryInfo {
         })
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     {
         MemoryInfo {
             total_mb: 0,
@@ -776,9 +781,9 @@ fn detect_simd_features() -> Vec<&'static str> {
 }
 
 /// Current process resident set size (RSS) in MiB.
-/// Reads `/proc/self/status` `VmRSS:` on Linux and `K32GetProcessMemoryInfo` on Windows (`0` elsewhere).
+/// Reads `/proc/self/status` `VmRSS:` on Linux/Android and `K32GetProcessMemoryInfo` on Windows (`0` elsewhere).
 pub fn process_rss_mb() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         parse_proc_status_kb("VmRSS:") / 1024
     }
@@ -788,16 +793,16 @@ pub fn process_rss_mb() -> u64 {
             .map(|c| (c.working_set_size as u64) / (1024 * 1024))
             .unwrap_or(0)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         0
     }
 }
 
 /// Peak process resident set size (high-water mark) in MiB.
-/// Reads `/proc/self/status` `VmHWM:` on Linux and `K32GetProcessMemoryInfo` on Windows (`0` elsewhere).
+/// Reads `/proc/self/status` `VmHWM:` on Linux/Android and `K32GetProcessMemoryInfo` on Windows (`0` elsewhere).
 pub fn peak_process_rss_mb() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         parse_proc_status_kb("VmHWM:") / 1024
     }
@@ -807,20 +812,20 @@ pub fn peak_process_rss_mb() -> u64 {
             .map(|c| (c.peak_working_set_size as u64) / (1024 * 1024))
             .unwrap_or(0)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         0
     }
 }
 
-/// Verifies that the executable name (or Linux `/proc/<pid>/cmdline`) of `pid` contains
+/// Verifies that the executable name (or Linux/Android `/proc/<pid>/cmdline`) of `pid` contains
 /// `expected_name_substr` (case-insensitive) to guard against stale PID reuse.
 pub fn process_matches_name(pid: u32, expected_name_substr: &str) -> bool {
     if pid == 0 {
         return false;
     }
     let expected_lower = expected_name_substr.to_ascii_lowercase();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
             return false;
@@ -840,7 +845,7 @@ pub fn process_matches_name(pid: u32, expected_name_substr: &str) -> bool {
         };
         image_name.to_ascii_lowercase().contains(&expected_lower)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
@@ -857,12 +862,12 @@ pub fn process_matches_name(pid: u32, expected_name_substr: &str) -> bool {
 
 /// Returns resident set size (RSS) in MiB for an arbitrary `pid`.
 /// When `expected_name_substr` is provided, verifies that the process executable name
-/// (or Linux `cmdline`) contains that substring (case-insensitive) to guard against stale PID reuse.
+/// (or Linux/Android `cmdline`) contains that substring (case-insensitive) to guard against stale PID reuse.
 pub fn process_rss_mb_for_pid(pid: u32, expected_name_substr: Option<&str>) -> Option<u64> {
     if pid == 0 {
         return None;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Some(expected) = expected_name_substr
             && !process_matches_name(pid, expected)
@@ -884,14 +889,14 @@ pub fn process_rss_mb_for_pid(pid: u32, expected_name_substr: Option<&str>) -> O
         let counters = win32_query_memory_counters(handle.0)?;
         Some((counters.working_set_size as u64) / (1024 * 1024))
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         let _ = expected_name_substr;
         None
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn parse_proc_status_kb(key: &str) -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -899,7 +904,7 @@ fn parse_proc_status_kb(key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn parse_proc_status_kb_in(txt: &str, key: &str) -> Option<u64> {
     txt.lines()
         .find(|l| l.starts_with(key))

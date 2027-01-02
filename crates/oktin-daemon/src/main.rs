@@ -183,6 +183,7 @@ fn cmd_up(args: &[String]) {
         "--device",
         "--quant",
         "--kv-quant",
+        "--kv-mode",
         "--gpu-layers",
         "--parallel",
         "--mode",
@@ -206,11 +207,14 @@ fn cmd_up(args: &[String]) {
     }
     let speculative_k = speculation.lookahead.unwrap_or(4).clamp(1, 8);
     let mut loaded_max_seq: Option<usize> = None;
-    let explicit_kv_quant_str =
-        parse_flag_value(args, "--kv-quant").or_else(|| std::env::var("OKTIN_KV_QUANT").ok());
-    let use_turbo_kv = explicit_kv_quant_str
+    let explicit_kv_quant_str = parse_flag_value(args, "--kv-mode")
+        .or_else(|| std::env::var("OKTIN_KV_MODE").ok())
+        .or_else(|| parse_flag_value(args, "--kv-quant"))
+        .or_else(|| std::env::var("OKTIN_KV_QUANT").ok());
+    let turbo_mode = explicit_kv_quant_str
         .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("turbo"));
+        .and_then(oktin_core::kv_turbo::TurboQuantMode::parse);
+    let use_turbo_kv = turbo_mode.is_some();
     #[cfg(feature = "cuda")]
     let explicit_kv_quant = explicit_kv_quant_str.clone();
     #[cfg(feature = "cuda")]
@@ -424,6 +428,9 @@ fn cmd_up(args: &[String]) {
         .speculative_ngram
         .store(speculation.ngram, std::sync::atomic::Ordering::SeqCst);
     raw_state
+        .speculative_auto
+        .store(speculation.auto, std::sync::atomic::Ordering::SeqCst);
+    raw_state
         .speculative_adaptive
         .store(speculation.adaptive, std::sync::atomic::Ordering::SeqCst);
     raw_state
@@ -510,9 +517,17 @@ fn cmd_up(args: &[String]) {
                     .load_ms
                     .store(cpu_load_ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
                 if use_turbo_kv {
-                    ce.set_turbo_kv(true);
-                    println!("KV Cache Quant     : turbo (Fast-TurboQuant FWHT rotated i8 KV)");
+                    let mode = turbo_mode.unwrap_or_default();
+                    ce.set_turbo_mode(mode);
+                    println!(
+                        "KV Cache Quant     : {} (Fast-TurboQuant FWHT rotated KV)",
+                        mode.as_str()
+                    );
                 }
+                let allow_gdn_prefix =
+                    zdr.mode == oktin_protocol::ZdrMode::Standard && zdr.allow_prefix_cache;
+                ce.set_gdn_prefix_cache(allow_gdn_prefix);
+                let _gdn_lease = oktin_scheduler::continuous::LinearStateLease::new(0, |_| {});
                 if !zdr.allow_kv_spill {
                     ce.set_zdr_strict(true);
                 }
@@ -2203,6 +2218,7 @@ fn main() {
         "monitor" | "top" => cmd_monitor(&args[1..]),
         "metrics" => cmd_metrics(&args[1..]),
         "cache" => cmd_cache(&args[1..]),
+        "ssd" => cli::ssd::cmd_ssd(&args[1..]),
         "schema" => cmd_schema(),
         "version" | "--version" | "-v" => {
             println!("oktin version is {}", oktin_daemon::DISPLAY_VERSION);

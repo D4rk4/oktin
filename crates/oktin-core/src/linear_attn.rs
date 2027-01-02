@@ -7,6 +7,9 @@
 //!   \(o_t = S_t q_t\).
 //! - ZDR-safe state zeroization via `oktin_protocol::zeroize_f32`.
 
+/// Block-aligned GDN recurrent-state checkpoint stride in tokens (`PLAN-005`).
+pub const GDN_CHECKPOINT_STRIDE: usize = 128;
+
 /// Architectural dimensions for a single Gated DeltaNet / Linear Attention layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GatedDeltaNetConfig {
@@ -41,6 +44,8 @@ pub struct GatedDeltaNetState {
 }
 
 impl GatedDeltaNetState {
+    #[cold]
+    #[inline(never)]
     pub fn new(cfg: GatedDeltaNetConfig) -> Self {
         let hist = cfg.conv_kernel.saturating_sub(1);
         Self {
@@ -53,6 +58,40 @@ impl GatedDeltaNetState {
     /// Bytes occupied by this layer's fixed-size recurrent state.
     pub fn memory_bytes(&self) -> usize {
         (self.conv_state.len() + self.state.len()) * std::mem::size_of::<f32>()
+    }
+
+    /// Serializes `conv_state` + `state` to deterministic little-endian bytes for radix checkpoints.
+    pub fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.memory_bytes());
+        out.extend_from_slice(&(self.conv_state.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.state.len() as u32).to_le_bytes());
+        for &v in self.conv_state.iter().chain(self.state.iter()) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Restores `conv_state` + `state` from bytes produced by `snapshot_bytes`.
+    pub fn restore_from_bytes(&mut self, src: &[u8]) -> Result<(), String> {
+        if src.len() < 8 {
+            return Err("GDN snapshot truncated".into());
+        }
+        let conv_n = u32::from_le_bytes(src[0..4].try_into().unwrap()) as usize;
+        let state_n = u32::from_le_bytes(src[4..8].try_into().unwrap()) as usize;
+        if conv_n != self.conv_state.len() || state_n != self.state.len() {
+            return Err("GDN snapshot shape mismatch".into());
+        }
+        let expected = 8 + (conv_n + state_n) * 4;
+        if src.len() != expected {
+            return Err("GDN snapshot byte length mismatch".into());
+        }
+        let payload = &src[8..];
+        let mut off = 0usize;
+        for dst in self.conv_state.iter_mut().chain(self.state.iter_mut()) {
+            *dst = f32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
+            off += 4;
+        }
+        Ok(())
     }
 
     /// Zeroizes recurrent state & conv buffer (ZDR-safe).
@@ -217,6 +256,52 @@ pub fn deltanet_recurrent_step(
                 o_acc += updated * q_h[j];
             }
             o_h[i] = o_acc;
+        }
+    }
+}
+
+/// Runs sequential Gated DeltaNet prefill over `seq_len` tokens and optionally invokes
+/// `on_checkpoint(token_count, &state)` at every multiple of `GDN_CHECKPOINT_STRIDE`.
+/// Under `ZdrMode::Strict`, callers pass `allow_prefix_cache = false` so no checkpoint is emitted.
+#[allow(clippy::too_many_arguments)]
+pub fn deltanet_prefill_with_checkpoints<F>(
+    state: &mut GatedDeltaNetState,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    a_raw: &[f32],
+    b_raw: &[f32],
+    a_log: &[f32],
+    dt_bias: &[f32],
+    seq_len: usize,
+    allow_prefix_cache: bool,
+    out: &mut [f32],
+    mut on_checkpoint: F,
+) where
+    F: FnMut(usize, &GatedDeltaNetState),
+{
+    let nh = state.cfg.num_heads;
+    let qkv = state.cfg.qkv_dim();
+    if nh == 0 || qkv == 0 {
+        return;
+    }
+    for t in 0..seq_len {
+        let q_off = t * qkv;
+        let g_off = t * nh;
+        deltanet_recurrent_step(
+            state,
+            &q[q_off..q_off + qkv],
+            &k[q_off..q_off + qkv],
+            &v[q_off..q_off + qkv],
+            &a_raw[g_off..g_off + nh],
+            &b_raw[g_off..g_off + nh],
+            a_log,
+            dt_bias,
+            &mut out[q_off..q_off + qkv],
+        );
+        let done = t + 1;
+        if allow_prefix_cache && done.is_multiple_of(GDN_CHECKPOINT_STRIDE) {
+            on_checkpoint(done, state);
         }
     }
 }
@@ -582,5 +667,104 @@ mod tests {
             state.memory_bytes(),
             GatedDeltaNetState::new(cfg).memory_bytes()
         );
+        let snap = state.snapshot_bytes();
+        let mut restored = GatedDeltaNetState::new(cfg);
+        restored.restore_from_bytes(&snap).unwrap();
+        assert_eq!(restored.conv_state, state.conv_state);
+        assert_eq!(restored.state, state.state);
+        assert!(
+            restored
+                .restore_from_bytes(&snap[..snap.len() - 4])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_deltanet_prefill_checkpoints_respect_zdr_gate() {
+        let cfg = GatedDeltaNetConfig {
+            num_heads: 2,
+            head_dim: 4,
+            conv_kernel: 4,
+            rms_eps: 1e-6,
+        };
+        let steps = GDN_CHECKPOINT_STRIDE + 8;
+        let qkv = cfg.qkv_dim();
+        let mut q = Vec::with_capacity(steps * qkv);
+        let mut k = Vec::with_capacity(steps * qkv);
+        let mut v = Vec::with_capacity(steps * qkv);
+        let mut a = Vec::with_capacity(steps * cfg.num_heads);
+        let mut b = Vec::with_capacity(steps * cfg.num_heads);
+        for s in 0..steps {
+            let [qs, ks, vs, as_, bs] = deterministic_step_inputs(s, cfg.num_heads, cfg.head_dim);
+            q.extend_from_slice(&qs);
+            k.extend_from_slice(&ks);
+            v.extend_from_slice(&vs);
+            a.extend_from_slice(&as_);
+            b.extend_from_slice(&bs);
+        }
+        let a_log = vec![-1.0f32; cfg.num_heads];
+        let dt_bias = vec![0.1f32; cfg.num_heads];
+
+        let mut st_strict = GatedDeltaNetState::new(cfg);
+        let mut out_strict = vec![0.0f32; steps * qkv];
+        let mut strict_hits = 0usize;
+        deltanet_prefill_with_checkpoints(
+            &mut st_strict,
+            &q,
+            &k,
+            &v,
+            &a,
+            &b,
+            &a_log,
+            &dt_bias,
+            steps,
+            false,
+            &mut out_strict,
+            |_, _| strict_hits += 1,
+        );
+        assert_eq!(strict_hits, 0, "Strict ZDR must never emit checkpoints");
+
+        let mut st_std = GatedDeltaNetState::new(cfg);
+        let mut out_std = vec![0.0f32; steps * qkv];
+        let mut ckpts = Vec::new();
+        deltanet_prefill_with_checkpoints(
+            &mut st_std,
+            &q,
+            &k,
+            &v,
+            &a,
+            &b,
+            &a_log,
+            &dt_bias,
+            steps,
+            true,
+            &mut out_std,
+            |tok, s| ckpts.push((tok, s.snapshot_bytes())),
+        );
+        assert_eq!(ckpts.len(), 1);
+        assert_eq!(ckpts[0].0, GDN_CHECKPOINT_STRIDE);
+        assert_eq!(out_strict, out_std);
+
+        // Resume suffix directly from checkpoint with zero prefix replay.
+        let mut resumed = GatedDeltaNetState::new(cfg);
+        resumed.restore_from_bytes(&ckpts[0].1).unwrap();
+        let off = GDN_CHECKPOINT_STRIDE * qkv;
+        let goff = GDN_CHECKPOINT_STRIDE * cfg.num_heads;
+        let mut tail = vec![0.0f32; 8 * qkv];
+        deltanet_prefill_with_checkpoints(
+            &mut resumed,
+            &q[off..],
+            &k[off..],
+            &v[off..],
+            &a[goff..],
+            &b[goff..],
+            &a_log,
+            &dt_bias,
+            8,
+            false,
+            &mut tail,
+            |_, _| {},
+        );
+        assert_eq!(tail, &out_std[off..]);
     }
 }

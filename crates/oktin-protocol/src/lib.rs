@@ -404,6 +404,16 @@ pub enum TrimLevel {
 }
 
 impl TrimLevel {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::L1ShrinkScratch,
+            2 => Self::L2EvictColdKv,
+            3 => Self::L3DowngradeOrUnload,
+            4.. => Self::L4RejectNew,
+            _ => Self::L0Normal,
+        }
+    }
+
     pub fn as_u8(self) -> u8 {
         self as u8
     }
@@ -440,6 +450,100 @@ impl TrimLevel {
             return Self::L1ShrinkScratch;
         }
         Self::L0Normal
+    }
+}
+
+/// Lock-free shared governor hints published by the background monitor and
+/// read mid-stream by CPU, CUDA, and continuous-batching loops (< 1 ns, zero locks).
+pub struct LiveGovernorHints {
+    prefill_chunk: std::sync::atomic::AtomicUsize,
+    yield_us: std::sync::atomic::AtomicU64,
+    trim_level: std::sync::atomic::AtomicU8,
+    memory_trim_level: std::sync::atomic::AtomicU8,
+    active_workers: std::sync::atomic::AtomicUsize,
+    auto_spec_allowed: std::sync::atomic::AtomicBool,
+}
+
+impl Default for LiveGovernorHints {
+    fn default() -> Self {
+        Self::new(0, 0, TrimLevel::L0Normal, TrimLevel::L0Normal, 1, true)
+    }
+}
+
+impl LiveGovernorHints {
+    pub fn new(
+        prefill_chunk: usize,
+        yield_us: u64,
+        trim_level: TrimLevel,
+        memory_trim_level: TrimLevel,
+        active_workers: usize,
+        auto_spec_allowed: bool,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize};
+        Self {
+            prefill_chunk: AtomicUsize::new(prefill_chunk),
+            yield_us: AtomicU64::new(yield_us),
+            trim_level: AtomicU8::new(trim_level.as_u8()),
+            memory_trim_level: AtomicU8::new(memory_trim_level.as_u8()),
+            active_workers: AtomicUsize::new(active_workers.max(1)),
+            auto_spec_allowed: AtomicBool::new(auto_spec_allowed),
+        }
+    }
+
+    #[inline]
+    pub fn update(
+        &self,
+        prefill_chunk: usize,
+        yield_us: u64,
+        trim_level: TrimLevel,
+        memory_trim_level: TrimLevel,
+        active_workers: usize,
+        auto_spec_allowed: bool,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.prefill_chunk.store(prefill_chunk, Relaxed);
+        self.yield_us.store(yield_us, Relaxed);
+        self.trim_level.store(trim_level.as_u8(), Relaxed);
+        self.memory_trim_level
+            .store(memory_trim_level.as_u8(), Relaxed);
+        self.active_workers.store(active_workers.max(1), Relaxed);
+        self.auto_spec_allowed.store(auto_spec_allowed, Relaxed);
+    }
+
+    #[inline]
+    pub fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn yield_us(&self) -> u64 {
+        self.yield_us.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn trim_level(&self) -> TrimLevel {
+        TrimLevel::from_u8(self.trim_level.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn memory_trim_level(&self) -> TrimLevel {
+        TrimLevel::from_u8(
+            self.memory_trim_level
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    #[inline]
+    pub fn active_workers(&self) -> usize {
+        self.active_workers
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn auto_spec_allowed(&self) -> bool {
+        self.auto_spec_allowed
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

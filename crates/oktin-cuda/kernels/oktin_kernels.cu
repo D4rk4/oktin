@@ -1,3 +1,4 @@
+#include "config_arch.cuh"
 #include <atomic>
 #include <cstdlib>
 #include <cuda_bf16.h>
@@ -5756,7 +5757,7 @@ int oktin_gqa_attention_kv_k8v4_q8_g(
 // FlashDecoding Split-K single-token decode attention (head_dim == 128, k8v4 & q8)
 // ============================================================================
 
-static constexpr int OKTIN_SPLITK_MAX = 64;
+static constexpr int OKTIN_SPLITK_MAX = 128;
 
 // Stage 1: Each CTA (blockIdx.x = head h, blockIdx.y = split s) scans a tile-aligned
 // KV slice [t_begin, t_end) using 8 warps and writes partial (acc, m, l).
@@ -7561,6 +7562,137 @@ int oktin_q4_unpack_magic_bf16(
     return (int)cudaGetLastError();
 }
 
+// 16-entry symmetric Gaussian Lloyd-Max centroids matching kv_turbo::LLOYD_MAX_4BIT (64 B).
+__device__ __constant__ float OKTIN_LLOYD_MAX_4BIT[16] = {
+    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f
+};
+
+// Factored H32 Walsh-Hadamard transform (had_4 in-register x had_8 warp shuffle).
+// Uses 12 butterfly shuffles per 32-element tile (down from 40 for naive H32).
+__device__ __forceinline__ float oktin_hadamard_h32_factored_lane(float v, int lane) {
+    // Stage 1: 4-point butterfly (xor 1, 2)
+    float t1 = __shfl_xor_sync(0xffffffffu, v, 1);
+    v = (lane & 1) ? (t1 - v) : (v + t1);
+    float t2 = __shfl_xor_sync(0xffffffffu, v, 2);
+    v = (lane & 2) ? (t2 - v) : (v + t2);
+    // Stage 2: 8-point butterfly across groups of 4 (xor 4, 8, 16)
+    float t4 = __shfl_xor_sync(0xffffffffu, v, 4);
+    v = (lane & 4) ? (t4 - v) : (v + t4);
+    float t8 = __shfl_xor_sync(0xffffffffu, v, 8);
+    v = (lane & 8) ? (t8 - v) : (v + t8);
+    float t16 = __shfl_xor_sync(0xffffffffu, v, 16);
+    v = (lane & 16) ? (t16 - v) : (v + t16);
+    return v * 0.1767766953f; // 1 / sqrt(32)
+}
+
+#ifdef OKTIN_ENABLE_TURBO_BLOCK32
+// Zero-straddle TurboBlock32 dot product matching crates/oktin-core/src/kv_turbo.rs.
+__device__ __forceinline__ float oktin_turbo_block32_dot_warp(
+    const uint32_t q4_plane[4],
+    float scale,
+    float q_lane,
+    int lane
+) {
+    uint32_t word = q4_plane[lane >> 3];
+    uint32_t idx = (word >> ((lane & 7) * 4)) & 0x0Fu;
+    float acc = q_lane * OKTIN_LLOYD_MAX_4BIT[idx];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    }
+    return acc * scale;
+}
+
+// 24-byte tile matching Rust `oktin_core::kv_turbo::TurboBlock32`.
+struct OktinTurboBlock32 {
+    uint32_t q4_plane[4];
+    uint32_t qjl_sign;
+    uint16_t scale_fp16;
+    uint16_t qjl_norm_fp16;
+};
+
+__device__ __forceinline__ float oktin_f16_bits_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t mant = (uint32_t)(h & 0x03FFu);
+    if (exp == 0u) {
+        if (mant == 0u) return __uint_as_float(sign);
+        int e = 127 - 14;
+        while ((mant & 0x0400u) == 0u) { mant <<= 1; --e; }
+        return __uint_as_float(sign | ((uint32_t)e << 23) | ((mant & 0x03FFu) << 13));
+    }
+    if (exp == 31u) return mant == 0u ? __uint_as_float(sign | 0x7F800000u) : 0.0f;
+    return __uint_as_float(sign | ((exp + 112u) << 23) | (mant << 13));
+}
+
+// Fused TurboBlock32 dequant GQA attention kernel (head_dim == 32, online softmax P-027).
+__global__ void kernel_gqa_attention_kv_turbo_block32(
+    const float* __restrict__ q_rot,
+    const OktinTurboBlock32* __restrict__ k_blocks,
+    const OktinTurboBlock32* __restrict__ v_blocks,
+    float* __restrict__ out,
+    int seq_len,
+    int num_heads,
+    int num_kv_heads,
+    float scale
+) {
+    int h = blockIdx.x;
+    int lane = threadIdx.x;
+    if (h >= num_heads || lane >= 32) return;
+    int kv_h = (h * num_kv_heads) / num_heads;
+    float q_lane = __ldg(&q_rot[(size_t)h * 32 + lane]);
+    float acc = 0.0f;
+    float max_s = -1e30f;
+    float sum_e = 0.0f;
+    for (int p = 0; p < seq_len; ++p) {
+        size_t idx = (size_t)p * num_kv_heads + kv_h;
+        const OktinTurboBlock32& kb = k_blocks[idx];
+        float ks = oktin_f16_bits_to_f32(kb.scale_fp16);
+        float score = oktin_turbo_block32_dot_warp(kb.q4_plane, ks, q_lane, lane) * scale;
+        float new_max = fmaxf(max_s, score);
+        float corr = (sum_e > 0.0f) ? __expf(max_s - new_max) : 0.0f;
+        float w = __expf(score - new_max);
+        const OktinTurboBlock32& vb = v_blocks[idx];
+        float vs = oktin_f16_bits_to_f32(vb.scale_fp16);
+        uint32_t v_word = vb.q4_plane[lane >> 3];
+        uint32_t v_idx = (v_word >> ((lane & 7) * 4)) & 0x0Fu;
+        float v_val = OKTIN_LLOYD_MAX_4BIT[v_idx] * vs;
+        acc = fmaf(w, v_val, acc * corr);
+        sum_e = fmaf(sum_e, corr, w);
+        max_s = new_max;
+    }
+    out[(size_t)h * 32 + lane] = (sum_e > 0.0f) ? (acc / sum_e) : 0.0f;
+}
+
+extern "C" int oktin_gqa_attention_kv_turbo_block32(
+    const float* d_q_rot,
+    const void* d_k_blocks,
+    const void* d_v_blocks,
+    float* d_out,
+    int seq_len,
+    int num_heads,
+    int num_kv_heads,
+    float scale
+) {
+    if (!d_q_rot || !d_k_blocks || !d_v_blocks || !d_out) return (int)cudaErrorInvalidValue;
+    if (seq_len <= 0 || num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    kernel_gqa_attention_kv_turbo_block32<<<num_heads, 32, 0, decode_stream()>>>(
+        d_q_rot,
+        (const OktinTurboBlock32*)d_k_blocks,
+        (const OktinTurboBlock32*)d_v_blocks,
+        d_out,
+        seq_len,
+        num_heads,
+        num_kv_heads,
+        scale
+    );
+    return (int)cudaGetLastError();
+}
+#endif // OKTIN_ENABLE_TURBO_BLOCK32
+
 __global__ void kernel_turbo_fwht_rotate_f32(
     float* __restrict__ vec,
     int head_dim,
@@ -7569,12 +7701,16 @@ __global__ void kernel_turbo_fwht_rotate_f32(
     int h = blockIdx.x;
     int tid = threadIdx.x;
     if (tid >= head_dim || (head_dim & (head_dim - 1)) != 0 || head_dim > 256) return;
-    __shared__ float s_buf[256];
     float* vh = vec + (size_t)h * head_dim;
     // Deterministic Rademacher sign flip (+/-1)
     uint64_t x = seed ^ ((uint64_t)tid * 0x9E3779B97F4A7C15ULL);
     x ^= x >> 30;
     float sign = (x & 1ULL) ? -1.0f : 1.0f;
+    if (head_dim == 32) {
+        vh[tid] = oktin_hadamard_h32_factored_lane(vh[tid] * sign, tid);
+        return;
+    }
+    __shared__ float s_buf[256];
     s_buf[tid] = vh[tid] * sign;
     __syncthreads();
     for (int len = 1; len < head_dim; len <<= 1) {
@@ -8215,3 +8351,88 @@ extern "C" int oktin_gather_f32_rows(const float* src, float* dst, const int* ro
     kernel_gather_f32_rows<<<(unsigned)((total + 255) / 256), 256, 0, decode_stream()>>>(src, dst, rows, count, width);
     return (int)cudaGetLastError();
 }
+
+#ifdef OKTIN_TRELLIS_MUL1
+// PLAN-011: Procedural LUT-free `mul1` trellis GEMV using hardware `__dp4a` (sm_61+).
+// Decodes 4 signed int8 weights directly in a 32-bit register via `state * 0x83DCD12Du`
+// with zero SRAM/L1 LUT traffic. Accumulates each 256-weight tile into FP32 before moving
+// to the next tile to avoid int32 overflow on very large K.
+static __device__ __forceinline__ int mul1_dot4_dp4a(uint32_t state, int32_t q_act, int32_t acc) {
+    uint32_t w = state * 0x83DCD12Du;
+    return oktin_dp4a(static_cast<int32_t>(w), q_act, acc);
+}
+
+__global__ void kernel_mul1_gemv_dp4a(
+    const uint32_t* __restrict__ states,
+    const float* __restrict__ scales,
+    const int8_t* __restrict__ q_act,
+    float act_scale,
+    float* __restrict__ out,
+    int out_dim,
+    int n_tiles_k,
+    int apply_deferred_bias
+) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= out_dim) return;
+    const int lane = threadIdx.x;
+    const int tile_row = row >> 4;
+    const int sub_row = row & 15;
+    float acc_f32 = 0.0f;
+
+    for (int tk = 0; tk < n_tiles_k; ++tk) {
+        const size_t tile_idx = (size_t)tile_row * (size_t)n_tiles_k + (size_t)tk;
+        // Each 16x16 tile holds 64 u32 states (16 rows x 4 u32 states/row = 256 int8 weights).
+        const uint32_t* row_st = states + tile_idx * 64u + (size_t)sub_row * 4u;
+        const int32_t* act_i32 = reinterpret_cast<const int32_t*>(q_act + (size_t)tk * 16u);
+        int32_t tile_acc = 0;
+        int32_t act_sum = 0;
+        if (lane < 4) {
+            const int32_t a = act_i32[lane];
+            tile_acc = mul1_dot4_dp4a(row_st[lane], a, 0);
+            if (apply_deferred_bias) {
+                act_sum = (int32_t)(int8_t)(a & 0xFF)
+                        + (int32_t)(int8_t)((a >> 8) & 0xFF)
+                        + (int32_t)(int8_t)((a >> 16) & 0xFF)
+                        + (int32_t)(int8_t)((a >> 24) & 0xFF);
+            }
+        }
+        // Full-warp reduction over the 4 active lanes (lanes 4..31 contribute 0).
+        for (int off = 2; off > 0; off >>= 1) {
+            tile_acc += __shfl_down_sync(0xFFFFFFFFu, tile_acc, off);
+            if (apply_deferred_bias) {
+                act_sum += __shfl_down_sync(0xFFFFFFFFu, act_sum, off);
+            }
+        }
+        if (lane == 0) {
+            float v = (float)tile_acc;
+            if (apply_deferred_bias) {
+                v -= 102.0f * (float)act_sum;
+            }
+            acc_f32 += v * (scales[tile_idx] * (1.0f / 127.0f)) * act_scale;
+        }
+    }
+    if (lane == 0) {
+        out[row] = acc_f32;
+    }
+}
+
+extern "C" int oktin_mul1_gemv_dp4a(
+    const uint32_t* states,
+    const float* scales,
+    const int8_t* q_act,
+    float act_scale,
+    float* out,
+    int out_dim,
+    int in_dim,
+    int apply_deferred_bias
+) {
+    if (!states || !scales || !q_act || !out || out_dim <= 0 || in_dim <= 0) return -1;
+    if ((out_dim & 15) != 0 || (in_dim & 15) != 0) return -1;
+    const int n_tiles_k = in_dim / 16;
+    dim3 block(32, 4);
+    dim3 grid((out_dim + 3) / 4);
+    kernel_mul1_gemv_dp4a<<<grid, block, 0, decode_stream()>>>(
+        states, scales, q_act, act_scale, out, out_dim, n_tiles_k, apply_deferred_bias);
+    return (int)cudaGetLastError();
+}
+#endif // OKTIN_TRELLIS_MUL1

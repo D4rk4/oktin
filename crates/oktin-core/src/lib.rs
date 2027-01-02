@@ -1,5 +1,6 @@
 #[cfg(feature = "audio")]
 pub mod audio;
+#[cfg(feature = "bitnet-158")]
 pub mod bitnet_158;
 pub mod cpu_engine;
 pub mod flash_stream;
@@ -24,290 +25,194 @@ use std::fmt;
 type LayerKvPair = (Vec<Vec<f32>>, Vec<Vec<f32>>);
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn dot_bf16_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
-    // SAFETY: Caller guarantees AVX2+FMA support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 2)`.
-    unsafe {
-        use std::arch::x86_64::*;
-        let n = vec.len().min(row_bytes.len() / 2);
-        let mut i = 0usize;
-        let mut acc = _mm256_setzero_ps();
-        let raw_ptr = row_bytes.as_ptr();
-        let vec_ptr = vec.as_ptr();
+use oktin_kernels_cpu::bf16::{
+    dot_bf16_4rows_avx2_kslice, dot_bf16_4rows_avx512_kslice, dot_bf16_4x3_avx2_kslice,
+    dot_bf16_4x4_avx512_kslice, dot_bf16_f32_avx2, dot_f32_f32_avx2, dot_f32_f32_avx512,
+};
+#[cfg(target_arch = "aarch64")]
+use oktin_kernels_cpu::bf16::{dot_bf16_4rows_neon_kslice, dot_bf16_4x4_neon_kslice};
 
-        while i + 8 <= n {
-            let halfs = _mm_loadu_si128(raw_ptr.add(i * 2) as *const __m128i);
-            let ints = _mm256_cvtepu16_epi32(halfs);
-            let shifted = _mm256_slli_epi32(ints, 16);
-            let w_ps = _mm256_castsi256_ps(shifted);
-            let v_ps = _mm256_loadu_ps(vec_ptr.add(i));
-            acc = _mm256_fmadd_ps(w_ps, v_ps, acc);
-            i += 8;
-        }
-
-        let mut buf = [0.0f32; 8];
-        _mm256_storeu_ps(buf.as_mut_ptr(), acc);
-        let mut sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
-        while i < n {
-            let b0 = *raw_ptr.add(i * 2);
-            let b1 = *raw_ptr.add(i * 2 + 1);
-            sum += bf16_to_f32(u16::from_le_bytes([b0, b1])) * *vec_ptr.add(i);
-            i += 1;
-        }
-        sum
-    }
-}
-
-/// 4-row unrolled BF16 dot product sharing each activation load across 4 weight rows.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn dot_bf16_4rows_avx2(
+/// Scalar K-slice accumulation fallback for 4 BF16 rows.
+#[inline]
+fn dot_bf16_4rows_scalar_kslice(
     data: &[u8],
     r0: usize,
     in_dim: usize,
+    k0: usize,
+    k1: usize,
     vec: &[f32],
-    out4: &mut [f32; 4],
+    acc4: &mut [f32; 4],
 ) {
-    // SAFETY: Caller guarantees AVX2+FMA support and `data.len() >= (r0 + 4) * in_dim * 2`; `i` stays `< n = vec.len().min(in_dim)`.
-    unsafe {
-        use std::arch::x86_64::*;
-        let stride = in_dim * 2;
-        let base = data.as_ptr();
-        let p0 = base.add(r0 * stride);
-        let p1 = base.add((r0 + 1) * stride);
-        let p2 = base.add((r0 + 2) * stride);
-        let p3 = base.add((r0 + 3) * stride);
-        let vp = vec.as_ptr();
-        let n = vec.len().min(in_dim);
-        let mut i = 0usize;
-        let mut a0 = _mm256_setzero_ps();
-        let mut a1 = _mm256_setzero_ps();
-        let mut a2 = _mm256_setzero_ps();
-        let mut a3 = _mm256_setzero_ps();
-        while i + 8 <= n {
-            let v_ps = _mm256_loadu_ps(vp.add(i));
-            let w0 = _mm256_castsi256_ps(_mm256_slli_epi32(
-                _mm256_cvtepu16_epi32(_mm_loadu_si128(p0.add(i * 2) as *const __m128i)),
-                16,
-            ));
-            let w1 = _mm256_castsi256_ps(_mm256_slli_epi32(
-                _mm256_cvtepu16_epi32(_mm_loadu_si128(p1.add(i * 2) as *const __m128i)),
-                16,
-            ));
-            let w2 = _mm256_castsi256_ps(_mm256_slli_epi32(
-                _mm256_cvtepu16_epi32(_mm_loadu_si128(p2.add(i * 2) as *const __m128i)),
-                16,
-            ));
-            let w3 = _mm256_castsi256_ps(_mm256_slli_epi32(
-                _mm256_cvtepu16_epi32(_mm_loadu_si128(p3.add(i * 2) as *const __m128i)),
-                16,
-            ));
-            a0 = _mm256_fmadd_ps(w0, v_ps, a0);
-            a1 = _mm256_fmadd_ps(w1, v_ps, a1);
-            a2 = _mm256_fmadd_ps(w2, v_ps, a2);
-            a3 = _mm256_fmadd_ps(w3, v_ps, a3);
-            i += 8;
+    let stride = in_dim * 2;
+    for r in 0..4 {
+        let row = &data[(r0 + r) * stride..(r0 + r + 1) * stride];
+        let mut s = 0.0f32;
+        for i in k0..k1 {
+            s += bf16_to_f32(u16::from_le_bytes([row[i * 2], row[i * 2 + 1]])) * vec[i];
         }
-        let hsum = |acc: __m256| {
-            let mut b = [0.0f32; 8];
-            _mm256_storeu_ps(b.as_mut_ptr(), acc);
-            b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + b[7]
-        };
-        let mut s = [hsum(a0), hsum(a1), hsum(a2), hsum(a3)];
-        let ptrs = [p0, p1, p2, p3];
-        while i < n {
-            let xv = *vp.add(i);
-            for k in 0..4 {
-                let p = ptrs[k];
-                s[k] += bf16_to_f32(u16::from_le_bytes([*p.add(i * 2), *p.add(i * 2 + 1)])) * xv;
-            }
-            i += 1;
-        }
-        *out4 = s;
+        acc4[r] += s;
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn dot_bf16_4rows_avx512(
+/// Accumulates 4 rows × 3 tokens over `k0..k1` into `acc4x3` (zero-spill AVX2 kernel).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dot_bf16_4x3_kslice(
     data: &[u8],
     r0: usize,
     in_dim: usize,
-    vec: &[f32],
-    out4: &mut [f32; 4],
+    k0: usize,
+    k1: usize,
+    vecs: [&[f32]; 3],
+    acc4x3: &mut [[f32; 3]; 4],
 ) {
-    // SAFETY: Caller guarantees AVX-512F support and `data.len() >= (r0 + 4) * in_dim * 2`; `i` stays `< n = vec.len().min(in_dim)`.
-    unsafe {
-        use std::arch::x86_64::*;
-        let stride = in_dim * 2;
-        let base = data.as_ptr();
-        let p0 = base.add(r0 * stride);
-        let p1 = base.add((r0 + 1) * stride);
-        let p2 = base.add((r0 + 2) * stride);
-        let p3 = base.add((r0 + 3) * stride);
-        let vp = vec.as_ptr();
-        let n = vec.len().min(in_dim);
-        let mut i = 0usize;
-        let mut a0 = _mm512_setzero_ps();
-        let mut a1 = _mm512_setzero_ps();
-        let mut a2 = _mm512_setzero_ps();
-        let mut a3 = _mm512_setzero_ps();
-        while i + 16 <= n {
-            let v_ps = _mm512_loadu_ps(vp.add(i));
-            let w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
-                _mm512_cvtepu16_epi32(_mm256_loadu_si256(p0.add(i * 2) as *const __m256i)),
-                16,
-            ));
-            let w1 = _mm512_castsi512_ps(_mm512_slli_epi32(
-                _mm512_cvtepu16_epi32(_mm256_loadu_si256(p1.add(i * 2) as *const __m256i)),
-                16,
-            ));
-            let w2 = _mm512_castsi512_ps(_mm512_slli_epi32(
-                _mm512_cvtepu16_epi32(_mm256_loadu_si256(p2.add(i * 2) as *const __m256i)),
-                16,
-            ));
-            let w3 = _mm512_castsi512_ps(_mm512_slli_epi32(
-                _mm512_cvtepu16_epi32(_mm256_loadu_si256(p3.add(i * 2) as *const __m256i)),
-                16,
-            ));
-            a0 = _mm512_fmadd_ps(w0, v_ps, a0);
-            a1 = _mm512_fmadd_ps(w1, v_ps, a1);
-            a2 = _mm512_fmadd_ps(w2, v_ps, a2);
-            a3 = _mm512_fmadd_ps(w3, v_ps, a3);
-            i += 16;
-        }
-        let mut s = [
-            _mm512_reduce_add_ps(a0),
-            _mm512_reduce_add_ps(a1),
-            _mm512_reduce_add_ps(a2),
-            _mm512_reduce_add_ps(a3),
-        ];
-        let ptrs = [p0, p1, p2, p3];
-        while i < n {
-            let xv = *vp.add(i);
-            for k in 0..4 {
-                let p = ptrs[k];
-                s[k] += bf16_to_f32(u16::from_le_bytes([*p.add(i * 2), *p.add(i * 2 + 1)])) * xv;
-            }
-            i += 1;
-        }
-        *out4 = s;
+    if k0 >= k1 {
+        return;
     }
-}
-
-/// 4x4 tiled BF16 dot product sharing each unpacked weight load across 4 tokens and 4 weight rows.
-/// Cuts BF16 weight loads and BF16->FP32 shift unpacks by 4x during CPU prefill.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn dot_bf16_4x4_avx2(
-    data: &[u8],
-    r0: usize,
-    in_dim: usize,
-    vecs: [&[f32]; 4],
-    out4x4: &mut [[f32; 4]; 4],
-) {
-    // SAFETY: Caller guarantees AVX2+FMA support and `data.len() >= (r0 + 4) * in_dim * 2`.
-    unsafe {
-        use std::arch::x86_64::*;
-        let stride = in_dim * 2;
-        let base = data.as_ptr();
-        let wp = [
-            base.add(r0 * stride),
-            base.add((r0 + 1) * stride),
-            base.add((r0 + 2) * stride),
-            base.add((r0 + 3) * stride),
-        ];
-        let xp = [
-            vecs[0].as_ptr(),
-            vecs[1].as_ptr(),
-            vecs[2].as_ptr(),
-            vecs[3].as_ptr(),
-        ];
-        let n = in_dim
-            .min(vecs[0].len())
-            .min(vecs[1].len())
-            .min(vecs[2].len())
-            .min(vecs[3].len());
-        let mut acc = [[_mm256_setzero_ps(); 4]; 4];
-        let mut i = 0usize;
-        while i + 8 <= n {
-            let x0 = _mm256_loadu_ps(xp[0].add(i));
-            let x1 = _mm256_loadu_ps(xp[1].add(i));
-            let x2 = _mm256_loadu_ps(xp[2].add(i));
-            let x3 = _mm256_loadu_ps(xp[3].add(i));
-            for r in 0..4 {
-                let w = _mm256_castsi256_ps(_mm256_slli_epi32(
-                    _mm256_cvtepu16_epi32(_mm_loadu_si128(wp[r].add(i * 2) as *const __m128i)),
-                    16,
-                ));
-                acc[r][0] = _mm256_fmadd_ps(w, x0, acc[r][0]);
-                acc[r][1] = _mm256_fmadd_ps(w, x1, acc[r][1]);
-                acc[r][2] = _mm256_fmadd_ps(w, x2, acc[r][2]);
-                acc[r][3] = _mm256_fmadd_ps(w, x3, acc[r][3]);
-            }
-            i += 8;
-        }
-        let hsum = |a: __m256| {
-            let s = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
-            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-            let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
-            _mm_cvtss_f32(s)
-        };
-        let mut out = [[0.0f32; 4]; 4];
-        for r in 0..4 {
-            for t in 0..4 {
-                out[r][t] = hsum(acc[r][t]);
-            }
-        }
-        while i < n {
-            let x0 = *xp[0].add(i);
-            let x1 = *xp[1].add(i);
-            let x2 = *xp[2].add(i);
-            let x3 = *xp[3].add(i);
-            for r in 0..4 {
-                let p = wp[r];
-                let w = bf16_to_f32(u16::from_le_bytes([*p.add(i * 2), *p.add(i * 2 + 1)]));
-                out[r][0] += w * x0;
-                out[r][1] += w * x1;
-                out[r][2] += w * x2;
-                out[r][3] += w * x3;
-            }
-            i += 1;
-        }
-        *out4x4 = out;
-    }
-}
-
-pub(crate) fn dot_bf16_4x4(
-    data: &[u8],
-    r0: usize,
-    in_dim: usize,
-    vecs: [&[f32]; 4],
-    out4x4: &mut [[f32; 4]; 4],
-) {
     let needed = (r0.saturating_add(4))
         .saturating_mul(in_dim)
         .saturating_mul(2);
     assert!(
-        data.len() >= needed,
-        "dot_bf16_4x4 out of bounds: data.len()={} < {needed}",
-        data.len()
+        data.len() >= needed && k1 <= in_dim,
+        "dot_bf16_4x3_kslice out of bounds"
     );
+    let end = k1.min(vecs[0].len()).min(vecs[1].len()).min(vecs[2].len());
+    if k0 >= end {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::cpu_engine::has_avx2_fma() {
-            // SAFETY: AVX2+FMA detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
-            unsafe { dot_bf16_4x4_avx2(data, r0, in_dim, vecs, out4x4) };
+            unsafe { dot_bf16_4x3_avx2_kslice(data, r0, in_dim, k0, end, vecs, acc4x3) };
+            return;
+        }
+    }
+    for t in 0..3 {
+        let mut col = [0.0f32; 4];
+        dot_bf16_4rows_kslice(data, r0, in_dim, k0, end, vecs[t], &mut col);
+        for r in 0..4 {
+            acc4x3[r][t] += col[r];
+        }
+    }
+}
+
+/// Accumulates 4 rows × 4 tokens over `k0..k1` into `acc4x4` (AVX-512F / NEON zero-spill kernel).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dot_bf16_4x4_kslice(
+    data: &[u8],
+    r0: usize,
+    in_dim: usize,
+    k0: usize,
+    k1: usize,
+    vecs: [&[f32]; 4],
+    acc4x4: &mut [[f32; 4]; 4],
+) {
+    if k0 >= k1 {
+        return;
+    }
+    let needed = (r0.saturating_add(4))
+        .saturating_mul(in_dim)
+        .saturating_mul(2);
+    assert!(
+        data.len() >= needed && k1 <= in_dim,
+        "dot_bf16_4x4_kslice out of bounds"
+    );
+    let end = k1
+        .min(vecs[0].len())
+        .min(vecs[1].len())
+        .min(vecs[2].len())
+        .min(vecs[3].len());
+    if k0 >= end {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::cpu_engine::has_avx512f() {
+            unsafe { dot_bf16_4x4_avx512_kslice(data, r0, in_dim, k0, end, vecs, acc4x4) };
+            return;
+        }
+        if crate::cpu_engine::has_avx2_fma() {
+            let mut acc3 = [[0.0f32; 3]; 4];
+            unsafe {
+                dot_bf16_4x3_avx2_kslice(
+                    data,
+                    r0,
+                    in_dim,
+                    k0,
+                    end,
+                    [vecs[0], vecs[1], vecs[2]],
+                    &mut acc3,
+                );
+            }
+            let mut col3 = [0.0f32; 4];
+            unsafe { dot_bf16_4rows_avx2_kslice(data, r0, in_dim, k0, end, vecs[3], &mut col3) };
+            for r in 0..4 {
+                acc4x4[r][0] += acc3[r][0];
+                acc4x4[r][1] += acc3[r][1];
+                acc4x4[r][2] += acc3[r][2];
+                acc4x4[r][3] += col3[r];
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu_engine::has_aarch64_neon() {
+            unsafe { dot_bf16_4x4_neon_kslice(data, r0, in_dim, k0, end, vecs, acc4x4) };
             return;
         }
     }
     for t in 0..4 {
         let mut col = [0.0f32; 4];
-        dot_bf16_4rows(data, r0, in_dim, vecs[t], &mut col);
+        dot_bf16_4rows_kslice(data, r0, in_dim, k0, end, vecs[t], &mut col);
         for r in 0..4 {
-            out4x4[r][t] = col[r];
+            acc4x4[r][t] += col[r];
         }
     }
+}
+
+/// Accumulates 4 rows × 1 token over `k0..k1` into `acc4`.
+pub(crate) fn dot_bf16_4rows_kslice(
+    data: &[u8],
+    r0: usize,
+    in_dim: usize,
+    k0: usize,
+    k1: usize,
+    vec: &[f32],
+    acc4: &mut [f32; 4],
+) {
+    if k0 >= k1 {
+        return;
+    }
+    let needed = (r0.saturating_add(4))
+        .saturating_mul(in_dim)
+        .saturating_mul(2);
+    assert!(
+        data.len() >= needed && k1 <= in_dim,
+        "dot_bf16_4rows_kslice out of bounds"
+    );
+    let end = k1.min(vec.len());
+    if k0 >= end {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::cpu_engine::has_avx512f() {
+            unsafe { dot_bf16_4rows_avx512_kslice(data, r0, in_dim, k0, end, vec, acc4) };
+            return;
+        }
+        if crate::cpu_engine::has_avx2_fma() {
+            unsafe { dot_bf16_4rows_avx2_kslice(data, r0, in_dim, k0, end, vec, acc4) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu_engine::has_aarch64_neon() {
+            unsafe { dot_bf16_4rows_neon_kslice(data, r0, in_dim, k0, end, vec, acc4) };
+            return;
+        }
+    }
+    dot_bf16_4rows_scalar_kslice(data, r0, in_dim, k0, end, vec, acc4);
 }
 
 pub(crate) fn dot_bf16_4rows(
@@ -317,77 +222,8 @@ pub(crate) fn dot_bf16_4rows(
     vec: &[f32],
     out4: &mut [f32; 4],
 ) {
-    let needed = (r0.saturating_add(4))
-        .saturating_mul(in_dim)
-        .saturating_mul(2);
-    assert!(
-        data.len() >= needed,
-        "dot_bf16_4rows out of bounds: data.len()={} < {needed}",
-        data.len()
-    );
-    #[cfg(target_arch = "x86_64")]
-    {
-        if crate::cpu_engine::has_avx512f() {
-            // SAFETY: AVX-512F detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
-            unsafe { dot_bf16_4rows_avx512(data, r0, in_dim, vec, out4) };
-            return;
-        }
-        if crate::cpu_engine::has_avx2_fma() {
-            // SAFETY: AVX2+FMA detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
-            unsafe { dot_bf16_4rows_avx2(data, r0, in_dim, vec, out4) };
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if crate::cpu_engine::has_aarch64_neon() {
-            // SAFETY: NEON detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
-            unsafe { dot_bf16_4rows_neon(data, r0, in_dim, vec, out4) };
-            return;
-        }
-    }
-    let stride = in_dim * 2;
-    for (k, dst) in out4.iter_mut().enumerate() {
-        let off = (r0 + k) * stride;
-        *dst = dot_bf16_row(&data[off..off + stride], vec);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn dot_f32_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
-    // SAFETY: Caller guarantees AVX2+FMA support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 4)`.
-    unsafe {
-        use std::arch::x86_64::*;
-        let n = vec.len().min(row_bytes.len() / 4);
-        let mut i = 0usize;
-        let mut acc = _mm256_setzero_ps();
-        let raw_ptr = row_bytes.as_ptr() as *const f32;
-        let vec_ptr = vec.as_ptr();
-
-        while i + 8 <= n {
-            let w_ps = _mm256_loadu_ps(raw_ptr.add(i));
-            let v_ps = _mm256_loadu_ps(vec_ptr.add(i));
-            acc = _mm256_fmadd_ps(w_ps, v_ps, acc);
-            i += 8;
-        }
-
-        let mut buf = [0.0f32; 8];
-        _mm256_storeu_ps(buf.as_mut_ptr(), acc);
-        let mut sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
-        while i < n {
-            let b_off = i * 4;
-            let w = f32::from_le_bytes([
-                row_bytes[b_off],
-                row_bytes[b_off + 1],
-                row_bytes[b_off + 2],
-                row_bytes[b_off + 3],
-            ]);
-            sum += w * *vec_ptr.add(i);
-            i += 1;
-        }
-        sum
-    }
+    *out4 = [0.0f32; 4];
+    dot_bf16_4rows_kslice(data, r0, in_dim, 0, in_dim, vec, out4);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -417,41 +253,6 @@ unsafe fn dot_bf16_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
             let b0 = *raw_ptr.add(i * 2);
             let b1 = *raw_ptr.add(i * 2 + 1);
             sum += bf16_to_f32(u16::from_le_bytes([b0, b1])) * *vec_ptr.add(i);
-            i += 1;
-        }
-        sum
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn dot_f32_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
-    // SAFETY: Caller guarantees AVX-512F support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 4)`.
-    unsafe {
-        use std::arch::x86_64::*;
-        let n = vec.len().min(row_bytes.len() / 4);
-        let mut i = 0usize;
-        let mut acc = _mm512_setzero_ps();
-        let raw_ptr = row_bytes.as_ptr() as *const f32;
-        let vec_ptr = vec.as_ptr();
-
-        while i + 16 <= n {
-            let w_ps = _mm512_loadu_ps(raw_ptr.add(i));
-            let v_ps = _mm512_loadu_ps(vec_ptr.add(i));
-            acc = _mm512_fmadd_ps(w_ps, v_ps, acc);
-            i += 16;
-        }
-
-        let mut sum = _mm512_reduce_add_ps(acc);
-        while i < n {
-            let b_off = i * 4;
-            let w = f32::from_le_bytes([
-                row_bytes[b_off],
-                row_bytes[b_off + 1],
-                row_bytes[b_off + 2],
-                row_bytes[b_off + 3],
-            ]);
-            sum += w * *vec_ptr.add(i);
             i += 1;
         }
         sum
@@ -488,71 +289,6 @@ unsafe fn dot_bf16_f32_neon(row_bytes: &[u8], vec: &[f32]) -> f32 {
             i += 1;
         }
         sum
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn dot_bf16_4rows_neon(
-    data: &[u8],
-    r0: usize,
-    in_dim: usize,
-    vec: &[f32],
-    out4: &mut [f32; 4],
-) {
-    unsafe {
-        use std::arch::aarch64::*;
-        let stride = in_dim * 2;
-        let base = data.as_ptr();
-        let p0 = base.add(r0 * stride);
-        let p1 = base.add((r0 + 1) * stride);
-        let p2 = base.add((r0 + 2) * stride);
-        let p3 = base.add((r0 + 3) * stride);
-        let vp = vec.as_ptr();
-        let n = vec.len().min(in_dim);
-        let mut i = 0usize;
-        let mut a0 = vdupq_n_f32(0.0);
-        let mut a1 = vdupq_n_f32(0.0);
-        let mut a2 = vdupq_n_f32(0.0);
-        let mut a3 = vdupq_n_f32(0.0);
-
-        while i + 4 <= n {
-            let v_ps = vld1q_f32(vp.add(i));
-            let w0 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
-                vld1_u8(p0.add(i * 2)),
-            ))));
-            let w1 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
-                vld1_u8(p1.add(i * 2)),
-            ))));
-            let w2 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
-                vld1_u8(p2.add(i * 2)),
-            ))));
-            let w3 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
-                vld1_u8(p3.add(i * 2)),
-            ))));
-            a0 = vfmaq_f32(a0, w0, v_ps);
-            a1 = vfmaq_f32(a1, w1, v_ps);
-            a2 = vfmaq_f32(a2, w2, v_ps);
-            a3 = vfmaq_f32(a3, w3, v_ps);
-            i += 4;
-        }
-
-        let mut s = [
-            vaddvq_f32(a0),
-            vaddvq_f32(a1),
-            vaddvq_f32(a2),
-            vaddvq_f32(a3),
-        ];
-        let ptrs = [p0, p1, p2, p3];
-        while i < n {
-            let xv = *vp.add(i);
-            for k in 0..4 {
-                let p = ptrs[k];
-                s[k] += bf16_to_f32(u16::from_le_bytes([*p.add(i * 2), *p.add(i * 2 + 1)])) * xv;
-            }
-            i += 1;
-        }
-        *out4 = s;
     }
 }
 

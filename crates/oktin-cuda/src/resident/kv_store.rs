@@ -313,6 +313,14 @@ impl ResidentCudaEngine {
         self.governor_yield_ms = yield_ms;
     }
 
+    /// Attaches lock-free shared governor hints read mid-stream during prefill and decode.
+    pub fn set_live_governor_hints(
+        &mut self,
+        hints: std::sync::Arc<oktin_protocol::LiveGovernorHints>,
+    ) {
+        self.live_hints = Some(hints);
+    }
+
     pub fn kv_cache_bytes(&self) -> usize {
         self.k_caches
             .iter()
@@ -753,6 +761,84 @@ pub fn turbo_fwht_rotate_f32(
     }
     for (dst, chunk) in vec.iter_mut().zip(out.as_chunks::<4>().0.iter()) {
         *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    Ok(())
+}
+
+/// Launches fused `TurboBlock32` dequant GQA attention (`head_dim == 32`, online softmax) on GPU.
+///
+/// # Safety
+/// All device pointers (`d_q_rot`, `d_k_blocks`, `d_v_blocks`, `d_out`) must be valid,
+/// properly aligned allocations on the active CUDA device covering the requested
+/// `seq_len`, `num_heads`, and `num_kv_heads` dimensions.
+#[cfg(all(feature = "cuda", feature = "cuda-turbo-block32"))]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gqa_attention_kv_turbo_block32(
+    d_q_rot: *const f32,
+    d_k_blocks: *const c_void,
+    d_v_blocks: *const c_void,
+    d_out: *mut f32,
+    seq_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    scale: f32,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_gqa_attention_kv_turbo_block32(
+            d_q_rot,
+            d_k_blocks,
+            d_v_blocks,
+            d_out,
+            seq_len as i32,
+            num_heads as i32,
+            num_kv_heads as i32,
+            scale,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Launches one resident Gated DeltaNet recurrent token step on GPU (`PLAN-005` T4).
+///
+/// # Safety
+/// All device pointers (`d_state`, `d_q`, `d_k`, `d_v`, `d_a_raw`, `d_b_raw`, `d_a_log`,
+/// `d_dt_bias`, `d_out`) must be valid, properly aligned allocations on the active CUDA
+/// device covering the requested `num_heads` and `head_dim` dimensions.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn deltanet_recurrent_step_resident(
+    d_state: *mut f32,
+    d_q: *const f32,
+    d_k: *const f32,
+    d_v: *const f32,
+    d_a_raw: *const f32,
+    d_b_raw: *const f32,
+    d_a_log: *const f32,
+    d_dt_bias: *const f32,
+    num_heads: usize,
+    head_dim: usize,
+    d_out: *mut f32,
+) -> Result<(), CudaError> {
+    let rc = unsafe {
+        ffi::oktin_launch_deltanet_recurrent_step_f32(
+            d_state,
+            d_q,
+            d_k,
+            d_v,
+            d_a_raw,
+            d_b_raw,
+            d_a_log,
+            d_dt_bias,
+            num_heads as i32,
+            head_dim as i32,
+            d_out,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
     }
     Ok(())
 }

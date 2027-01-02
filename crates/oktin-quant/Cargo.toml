@@ -9,6 +9,8 @@ description = "Stateless quantization primitives (Q2_I64-Q8_G64, Hadamard/QuaRot
 [features]
 default = []
 quant-e8p = []
+trellis-mul1 = []
+offline-encode = ["trellis-mul1"]
 
 [dependencies]
 rayon = "1.10"

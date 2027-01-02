@@ -54,6 +54,7 @@ pub fn print_command_help(cmd: &str) -> bool {
                --quant <tier>         Quantization: bf16 | auto | q8 | q6 | q5 | q4 | q4_i64 | q3 | q2\n\
                --ctx <n>              Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --kv-quant <mode>      KV cache mode: bf16 | q8 | k8v4 | turbo\n\
+               --kv-mode <mode>       Turbo/default KV mode: k8v4 | turbo4 | turbo4qjl (default: k8v4)\n\
                --gpu-layers <n>       Number of transformer layers offloaded to GPU (hybrid)\n\
                --parallel <n>         Alias of --max-num-seqs\n\
                --max-num-seqs <n>     Continuous batching, limit live sequences (default: 1)\n\

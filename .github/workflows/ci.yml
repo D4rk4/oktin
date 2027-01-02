@@ -29,14 +29,35 @@ jobs:
       - name: Binary size gate
         run: |
           BIN="target/release/oktin"
+          WARN_BYTES=1468006
           MAX_BYTES=1572864
           SIZE=$(stat -c%s "$BIN")
           HEADROOM=$((MAX_BYTES - SIZE))
           echo "Binary size: ${SIZE} bytes (budget: ${MAX_BYTES} bytes / 1.5 MiB, headroom: ${HEADROOM} bytes)"
+          if [ "$SIZE" -gt "$WARN_BYTES" ]; then
+            echo "::warning::${BIN} exceeds 1.4 MiB warning threshold (${SIZE} > ${WARN_BYTES} bytes)."
+          fi
           if [ "$SIZE" -gt "$MAX_BYTES" ]; then
             echo "Error: ${BIN} exceeds 1.5 MiB CPU-only budget (${SIZE} > ${MAX_BYTES} bytes)." >&2
             exit 1
           fi
+      - name: External runtime dependency count gate
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
+          allowed = {"memmap2", "rayon", "libc", "sha2", "ash"}
+          direct = set()
+          for pkg in meta["packages"]:
+              for dep in pkg["dependencies"]:
+                  if dep["kind"] is None and dep.get("path") is None:
+                      direct.add(dep["name"])
+          extra = sorted(direct - allowed)
+          print(f"Direct external runtime crates ({len(direct)}): {sorted(direct)}")
+          if len(direct) > 5 or extra:
+              print(f"Error: unexpected external runtime crates: {extra}", file=sys.stderr)
+              sys.exit(1)
+          PY
       - name: Reproducibility smoke test
         env:
           SOURCE_DATE_EPOCH: "1700000000"
@@ -65,3 +86,29 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  cuda-gate:
+    if: ${{ vars.ENABLE_CUDA_CI == 'true' }}
+    runs-on: [self-hosted, cuda]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: CUDA kernel stack and spill gate
+        run: bash scripts/check_cuda_stack.sh
+      - name: Build CUDA release
+        run: cargo build --release --locked -p oktin-daemon --features cuda,nvrtc
+      - name: CUDA binary size gate
+        run: |
+          BIN="target/release/oktin"
+          WARN_BYTES=1940000
+          MAX_BYTES=2097152
+          SIZE=$(stat -c%s "$BIN")
+          HEADROOM=$((MAX_BYTES - SIZE))
+          echo "CUDA binary size: ${SIZE} bytes (budget: < ${MAX_BYTES} bytes / 2.0 MiB, headroom: ${HEADROOM} bytes)"
+          if [ "$SIZE" -gt "$WARN_BYTES" ]; then
+            echo "::warning::${BIN} exceeds 1.94 MB CUDA warning threshold (${SIZE} > ${WARN_BYTES} bytes)."
+          fi
+          if [ "$SIZE" -ge "$MAX_BYTES" ]; then
+            echo "Error: ${BIN} must be strictly under 2.0 MiB CUDA budget (${SIZE} >= ${MAX_BYTES} bytes)." >&2
+            exit 1
+          fi

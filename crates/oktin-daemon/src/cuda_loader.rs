@@ -882,6 +882,7 @@ pub fn load_resident_cuda_with_options_and_label(
             is_moe: arch_desc.is_moe,
             is_causal: meta.is_causal,
             is_encoder_post_ln: arch_desc.arch.is_encoder_only(),
+            rope_scaling: oktin_core::cpu_engine::RopeScaling::None,
         };
         let rope =
             oktin_core::cpu_engine::Rope::new_partial(cfg.head_dim, cfg.rotary_dim, cfg.rope_theta);

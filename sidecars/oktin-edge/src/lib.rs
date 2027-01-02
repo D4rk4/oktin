@@ -370,6 +370,7 @@ fn handle_http_connection(
     let mut has_origin = false;
     let mut json = false;
     let mut host_header: Option<String> = None;
+    let mut session_header: Option<String> = None;
 
     let mut header_line = String::new();
     let mut header_count: usize = 0;
@@ -410,6 +411,13 @@ fn handle_http_connection(
             let name = name.trim();
             if name.eq_ignore_ascii_case("authorization") {
                 auth_header = Some(val.trim().to_string());
+            } else if name.eq_ignore_ascii_case("x-oktin-session")
+                || name.eq_ignore_ascii_case("x-session-id")
+            {
+                let v = val.trim();
+                if !v.is_empty() {
+                    session_header = Some(v.to_string());
+                }
             } else if name.eq_ignore_ascii_case("content-length") {
                 if seen_content_length {
                     write_http_response(
@@ -758,7 +766,12 @@ fn handle_http_connection(
             }
         };
         let req_id = next_req_id("msg");
-        let samp_parts = build_sampling_config(&body_str, false);
+        let mut samp_parts = build_sampling_config(&body_str, false);
+        let scope_seed = session_header.as_deref().unwrap_or(&tenant.tenant_id);
+        samp_parts.push(format!(
+            "session_scope={}",
+            derive_edge_session_scope(scope_seed)
+        ));
         if let Err(failure) = configure_inference(
             &mut ipc,
             &req_id,
@@ -1395,7 +1408,12 @@ fn handle_http_connection(
             }
         };
         let req_id = next_req_id("cmp");
-        let samp_parts = build_sampling_config(&body_str, true);
+        let mut samp_parts = build_sampling_config(&body_str, true);
+        let scope_seed = session_header.as_deref().unwrap_or(&tenant.tenant_id);
+        samp_parts.push(format!(
+            "session_scope={}",
+            derive_edge_session_scope(scope_seed)
+        ));
         if let Err(failure) =
             configure_inference(&mut ipc, &req_id, gw.ipc_model(Some(&model)), samp_parts)
         {
@@ -1561,7 +1579,21 @@ fn handle_http_connection(
             return Ok(());
         }
         let prompt = if let Some(dir) = parse_tool_choice_directive(&body_str) {
-            format!("[Tool directive: {dir}]\n\n{prompt}")
+            if prompt.starts_with("<|im_start|>") {
+                let directive_block =
+                    format!("<|im_start|>system\n[Tool directive: {dir}]<|im_end|>\n");
+                if let Some(pos) = prompt.rfind("<|im_start|>assistant\n") {
+                    let mut out = String::with_capacity(prompt.len() + directive_block.len());
+                    out.push_str(&prompt[..pos]);
+                    out.push_str(&directive_block);
+                    out.push_str(&prompt[pos..]);
+                    out
+                } else {
+                    format!("{directive_block}{prompt}")
+                }
+            } else {
+                format!("[Tool directive: {dir}]\n\n{prompt}")
+            }
         } else {
             prompt
         };
@@ -1584,7 +1616,12 @@ fn handle_http_connection(
 
         let req_id = next_req_id("chatcmpl");
         // Forward sampling parameters (temperature, top_p, top_k, repeat_penalty, seed, max_tokens) if present
-        let samp_parts = build_sampling_config(&body_str, true);
+        let mut samp_parts = build_sampling_config(&body_str, true);
+        let scope_seed = session_header.as_deref().unwrap_or(&tenant.tenant_id);
+        samp_parts.push(format!(
+            "session_scope={}",
+            derive_edge_session_scope(scope_seed)
+        ));
         if let Err(failure) = configure_inference(
             &mut ipc,
             &req_id,

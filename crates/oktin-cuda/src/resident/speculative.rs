@@ -1244,3 +1244,27 @@ mod speculative_w4a16_tests {
         }
     }
 }
+
+/// Experimental Sequoia `N <= 64` tree-mask verification hook (`P-082`, gated behind
+/// `--features cuda,spec-experimental`; zero bytes in default builds).
+#[cfg(all(feature = "cuda", feature = "spec-experimental"))]
+impl ResidentCudaEngine {
+    pub fn verify_tree_tokens_mask_gpu(
+        &mut self,
+        tokens: &[u32],
+        tree_mask: &[u64; 64],
+        start_pos: usize,
+    ) -> Result<Vec<u32>, CudaError> {
+        let n = tokens.len().min(64);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        // Validate causal mask invariant (each node must attend to itself) before dispatch.
+        for (i, &row) in tree_mask.iter().enumerate().take(n) {
+            if (row & (1u64 << i)) == 0 {
+                return Err(CudaError::KernelError(-2));
+            }
+        }
+        self.verify_tokens_batch_gpu(&tokens[..n], start_pos)
+    }
+}
