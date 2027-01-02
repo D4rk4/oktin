@@ -152,6 +152,10 @@ fn fixture(dir: &Path) -> PathBuf {
 
 impl TestDaemon {
     fn start() -> (Self, IpcClient) {
+        Self::start_with(&[])
+    }
+
+    fn start_with(extra: &[&str]) -> (Self, IpcClient) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -194,10 +198,10 @@ impl TestDaemon {
             .env("XDG_STATE_HOME", dir.join("state"))
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
-        if std::env::var("OKTIN_PAGED_TEST_STRICT").as_deref() == Ok("1") {
+        if extra.is_empty() && std::env::var("OKTIN_PAGED_TEST_STRICT").as_deref() == Ok("1") {
             command.args(["--zdr-mode", "strict"]);
         }
-        let child = command.spawn().expect("start daemon process");
+        let child = command.args(extra).spawn().expect("start daemon process");
         let mut daemon = Self { child, dir, socket };
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -435,4 +439,62 @@ fn real_daemon_mixed_streams_cancel_and_context_limits() {
         Some(2.0),
         "{stats}"
     );
+}
+
+#[cfg(feature = "kv-ssd")]
+fn cached_turn(client: &mut IpcClient, id: &str, ch: &str) -> (usize, Vec<String>) {
+    configure(client, id, 4);
+    let prompt = std::iter::repeat_n(ch, 50).collect::<Vec<_>>().join(" ");
+    send(
+        client,
+        request(id, Method::InferStream, Some(&prompt), None),
+    );
+    let mut deltas = Vec::new();
+    loop {
+        let line = read(client);
+        match extract_json_string(&line, "event").as_deref() {
+            Some("progress") => (),
+            Some("delta") => deltas.push(extract_json_string(&line, "text").unwrap()),
+            Some("done") => {
+                return (
+                    extract_json_f64(&line, "cached_tokens").unwrap() as usize,
+                    deltas,
+                );
+            }
+            _ => panic!("unexpected frame {line}"),
+        }
+    }
+}
+
+#[cfg(feature = "kv-ssd")]
+#[test]
+fn ssd_restore_survives_process_restart_and_respects_scope() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    // Use a distinct name even when two clock reads return the same timestamp.
+    let dir = std::env::temp_dir().join(format!("oktin-ssd-{}-{nonce}", std::process::id()));
+    let run = |scope: &str, ch: &str| {
+        let (_server, mut client) = TestDaemon::start_with(&[
+            "--zdr-mode",
+            "standard",
+            "--allow-kv-spill",
+            "--allow-prefix-cache",
+            "--kv-cache-ssd",
+            dir.to_str().unwrap(),
+            "--kv-cache-scope",
+            scope,
+        ]);
+        cached_turn(&mut client, "test", ch)
+    };
+    let cold = run("a", "a");
+    assert_eq!(cold.0, 0);
+    assert_eq!(cold.1.len(), 4);
+    assert_eq!(run("b", "a").0, 0);
+    assert_eq!(run("a", "b").0, 0);
+    let warm = run("a", "a");
+    assert!(warm.0 >= 48);
+    assert_eq!(cold.1, warm.1);
+    fs::remove_dir_all(dir).unwrap();
 }

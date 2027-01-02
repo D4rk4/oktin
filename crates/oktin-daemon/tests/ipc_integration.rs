@@ -327,3 +327,98 @@ fn loader_prefix_reuse_follows_the_ipc_connection() {
     drop(state);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+#[cfg(unix)]
+fn optional_loop_guard_stops_generic_backend_with_explicit_reason() {
+    use oktin_backend::{BackendStats, ComputeBackend};
+    use oktin_protocol::EngineError;
+    use std::io::{BufRead, BufReader, Write};
+
+    struct Repeater;
+    impl ComputeBackend for Repeater {
+        fn backend_name(&self) -> &'static str {
+            "repeater"
+        }
+        fn prefill(&mut self, _: &[u32]) -> Result<Vec<f32>, EngineError> {
+            Ok(vec![0., 1.])
+        }
+        fn decode_step(&mut self, _: u32, _: usize) -> Result<Vec<f32>, EngineError> {
+            Ok(vec![0., 1.])
+        }
+        fn kv_alloc(&mut self, _: usize) -> Result<usize, EngineError> {
+            Ok(0)
+        }
+        fn trim(&mut self) -> usize {
+            0
+        }
+        fn stats(&self) -> BackendStats {
+            BackendStats::default()
+        }
+    }
+
+    let path = write_tiny_safetensors("loop-guard");
+    let state = Arc::new(DaemonState::with_loader(
+        HardwareProfile::detect(),
+        Some(open_model_auto(&path).unwrap()),
+        None,
+        "tiny".into(),
+    ));
+    *state.backend_engine.lock().unwrap() = Some(Box::new(Repeater));
+    let (client, server) = oktin_ipc::IpcStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let handler = thread::spawn(move || oktin_daemon::handle_connection(server, state));
+    let mut reader = BufReader::new(client);
+    for (enabled, expected_count) in [(true, 32), (false, 40)] {
+        let spec = if enabled {
+            "max_tokens=40;loop_guard=1"
+        } else {
+            "max_tokens=40"
+        };
+        let config = Request {
+            id: "cfg".into(),
+            method: Method::SessionConfig,
+            model: None,
+            prompt: Some(spec.into()),
+            system: None,
+            target_id: Some("run".into()),
+        };
+        let infer = Request {
+            id: "run".into(),
+            method: Method::InferStream,
+            model: None,
+            prompt: Some("hello".into()),
+            system: None,
+            target_id: None,
+        };
+        writeln!(reader.get_mut(), "{}", config.to_ndjson_line()).unwrap();
+        writeln!(reader.get_mut(), "{}", infer.to_ndjson_line()).unwrap();
+        let mut count = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            match extract_json_string(&line, "event").as_deref() {
+                Some("pong" | "progress") => {}
+                Some("delta") => count += 1,
+                Some("done") => {
+                    assert_eq!(
+                        extract_json_string(&line, "stop_reason").as_deref(),
+                        enabled.then_some("loop_guard")
+                    );
+                    assert!(
+                        line.contains(&format!("\"output_tokens\":{expected_count}")),
+                        "{line}"
+                    );
+                    break;
+                }
+                _ => panic!("unexpected response {line}"),
+            }
+        }
+        assert_eq!(count, expected_count);
+    }
+    drop(reader);
+    handler.join().unwrap();
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

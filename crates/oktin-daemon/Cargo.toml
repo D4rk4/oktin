@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = []
+kv-ssd = []
 cuda = ["oktin-cuda/cuda"]
 nvrtc = ["oktin-cuda/nvrtc"]
 rocm = ["oktin-rocm/rocm"]
