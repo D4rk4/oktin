@@ -7,17 +7,58 @@ The [normal launch](README.md#run) serves one sequence at a time. For concurrent
 -e OKTIN_SPECULATIVE=off -e OKTIN_ALLOW_PREFIX_CACHE=0
 ```
 
-Set `"temperature": 0` on each generation request. The worker rejects non-greedy requests, including requests that omit temperature. The combined prompt and generation budget must fit the smaller of 2048 tokens and the checkpoint's dense attention budget. The tested layout has 16 query heads, two KV heads of width 256, BF16 KV and device-resident lexical tables. Qwen4Exp, mapped lexical tables, speculative decoding and prefix reuse are outside these modes.
+Set `"temperature": 0` on each generation request. The worker rejects non-greedy requests, including requests that omit temperature. Grouped mode accepts up to 262144 tokens including the completion. Mode `1` remains limited to the smaller of 2048 and the checkpoint’s dense attention budget. The tested layout has 16 query heads, two KV heads of width 256, BF16 KV and device-resident lexical tables. Qwen4Exp, mapped lexical tables, speculative decoding and prefix reuse are outside these modes.
 
 | OKTIN_Q4_BATCH | Prompt handling | Decode |
 | --- | --- | --- |
 | `0` (default) | Standard worker | Standard worker |
 | `1` | Run ordinary dense prefill in chunks of 128 and copy the state into private pages | Gather each slot's pages for PyTorch SDPA. Use CUDA graphs through 512 positions and eager execution for larger buckets. |
-| `grouped` | Process 128-token blocks across active slots with causal SDPA and private GDN states. Group the remaining tokens separately. | Read private KV pages directly with Triton for all slots. |
+| `grouped` | Use grouped dense prefill for short requests and grouped indexed attention for longer budgets. | Combine live rows while preserving private dense or indexed histories. |
 
 Both batch modes use the [shared worker modules](../continuous/README.md) from #149. Slots own their KV pages, recurrent state, convolution and lexical history. A request can join between decode steps. A new prefill can delay a running stream. The scheduler releases slots on completion, disconnect or failure. Each socket has a bounded writer queue.
 
-Capacity defaults to four slots and accepts 1–16. Start small. Each prefill step processes up to 128 new tokens per slot. The attention history grows with the number of previous blocks. The optional collection delay `OKTIN_BATCH_DELAY_MS` defaults to 3 ms and accepts 0–5 ms. Set `OKTIN_GRAPHS=0` to disable graph capture.
+Capacity defaults to four slots and accepts 1–16. Start small. Each dense prefill step processes up to 128 new tokens per slot. Indexed prefill uses `OKTIN_PREFILL_CHUNK`. The attention history grows with the number of previous blocks. The optional collection delay `OKTIN_BATCH_DELAY_MS` defaults to 3 ms and accepts 0–5 ms. Set `OKTIN_GRAPHS=0` to disable graph capture.
+
+## Grouped contexts up to 262144 tokens
+
+Use the [worker launch instructions](README.md#run) and replace the context and speculative options with the following settings for the tested Thor configuration. The limit includes prompt and generated tokens. The checkpoint must support the requested context. See the [Thor profile](#earlier-agx1-measurements-and-test-configuration) below for the W4A4, BF16 KV, CuTe GDN and sparse attention options used in the measurements.
+
+```sh
+-e OKTIN_Q4_BATCH=grouped -e OKTIN_CONTEXT=262144 -e OKTIN_MAX_CONCURRENT=4 \
+-e OKTIN_PREFILL_CHUNK=4096 -e OKTIN_SPECULATIVE=off -e OKTIN_ALLOW_PREFIX_CACHE=0 \
+-e OKTIN_IPC_TIMEOUT_SECS=1800
+```
+
+Set `temperature` to zero and request a completion budget that fits the remaining context. A 262136-token prompt can request eight output tokens. A budget of nine exceeds this window. Allow enough client and gateway time for cold prefill.
+
+- **Admission.** Prompt length plus the requested generation budget selects the attention path before the first KV write. On the tested checkpoint, requests through 2048 tokens keep dense paged attention. Larger requests build the compressed QSA index from the start, even if the prompt alone fits the dense window.
+- **Prefill.** Group equal-length chunks at each offset. The batch shares the checkpoint weights. Each row selects keys from its own history. Compatible GDN and expert operations pack up to 4096 rows. Larger operations keep the native per-sequence matrix shapes to preserve reduction order and avoid extra copies. A partial final chunk can run alone.
+- **Decode.** Dense and indexed rows can coexist. Each indexed query uses its own causal limit and top-k selection. Recurrence, expert computation and vocabulary projection share panels of up to eight rows. Capture follows a real warm-up step. The worker keeps at most eight indexed graphs keyed by cache identity, slot order and context buckets.
+- **Memory.** The first indexed slot reuses the loaded model's KV and index allocation. Additional slots allocate private tensors as needed, rounded to the next verification bucket. For this 35B layout, a full extra history requires about 5 GiB of BF16 KV plus 0.94 GiB of index buffers. Releasing a slot clears the used history. Idle buffers can be reused. Size concurrency for available GPU memory and scratch space. A configured maximum of 16 slots does not guarantee that 16 full 256K histories fit.
+
+### Parallel quality checks on AGX1
+
+The tests used the same RadixArk Qwen4-35B-A3B-NVFP4 weights and tokenizer as the [single-client reference](LONG_CONTEXT.md#runtime-and-inputs). Draft decoding, thinking and prefix reuse were disabled. Graph decode used the same indexed context buckets as the serial worker.
+
+Set `OKTIN_BATCH_QUALITY` to a writable JSON path to run four groups of four requests against independent serial greedy continuations before readiness. Each decoder feeds back its own generated tokens. The report counts the stop token when present and identifies the first differing token by zero-based index. These are opt-in tests and can add several minutes to startup.
+
+| Workload | Prompt tokens | Exact responses | Matching tokens | Correct reference / grouped |
+| --- | ---: | ---: | ---: | ---: |
+| Dispatch word | 532 | 4/4 | 11/11 | 4/4 and 4/4 |
+| Dispatch word | 3924 | 4/4 | 11/11 | 4/4 and 4/4 |
+| Numeric continuations | 4140 | 4/4 | 256/256 | Token parity only |
+| Archive and shelf lookup | 131072–131099 | 4/4 | 47/47 | 4/4 and 4/4 |
+
+Set `OKTIN_BATCH_CODE_OUTPUT` to a separate writable JSONL path to generate the four [programming cases](bench_long.py) concurrently with 1536-token budgets. The probe verifies the 14-prompt token digest before generation. Treat generated code as untrusted. Score only in an isolated sandbox using the [400 deterministic fixtures](bench_cases.py).
+
+All four generated answer texts were byte-identical to the saved serial Oktin reference on the same inputs. Both sets were independently scored in network-disabled, read-only containers with a non-root user and resource limits.
+
+| Implementation | Paint | Deps | Log | Limit | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Saved serial Oktin reference | 100 | 100 | 26 | 100 | 326/400 |
+| Grouped, four concurrent slots | 100 | 100 | 26 | 100 | 326/400 |
+
+All 400 individual outcomes matched. The generated Paint solution imported `sortedcontainers` despite the standard-library-only instruction. The historical evaluation image includes that package. With site packages disabled, Paint scored zero in both runs and both totals were 226/400. The comparison measures parity with serial Oktin. It does not establish general model quality.
 
 ## Checks
 
@@ -32,9 +73,9 @@ python3 bench_batch.py --url http://127.0.0.1:8080/v1 --model Qwen/Qwen4-35B-A3B
   --output /tmp/batch.json --seed agx1-dual145-z3 --rounds 3 --tokens 128 --levels 1,2,4
 ```
 
-## Long grouped prefill on AGX1
+## Dense grouped prefill on AGX1
 
-Set `OKTIN_Q4_BATCH=grouped` in the launch above. The existing limit of 2048 tokens includes both prompt and completion. A 2047-token prompt leaves room for one generated token.
+Set `OKTIN_Q4_BATCH=grouped` in the launch above. In this earlier test, the configured window of 2048 tokens included both prompt and completion. Larger budgets use the indexed path above.
 
 The worker reserves pages once. At each offset it packs one 128-token block from every prompt that still has a full block. CuTe receives cumulative sequence lengths and one initial GDN state per active slot. Slot order can change as shorter requests finish. Attention uses absolute positions, reads the preceding pages of that slot and writes only live rows. The last hidden row of each prompt feeds the output head in request order.
 

@@ -1,6 +1,6 @@
 # Qwen4-MoE NVFP4 text worker
 
-This experimental worker runs one sequence at a time by default on one CUDA GPU. [Continuous batching](BATCHING.md) is available for short, greedy Qwen4-MoE requests. Oktin Edge handles HTTP and admission. It starts the worker over a private Unix socket. Python and PyTorch run the graph and the Rust `oktin-cuda` library launches the native kernels on the current PyTorch stream. No external inference server is needed.
+This experimental worker runs one sequence at a time by default on one CUDA GPU. [Continuous batching](BATCHING.md) supports greedy Qwen4-MoE requests with up to 262144 tokens in grouped mode. Oktin Edge handles HTTP and admission. It starts the worker over a private Unix socket. Python and PyTorch run the graph and the Rust `oktin-cuda` library launches the native kernels on the current PyTorch stream. No external inference server is needed.
 
 ## Checkpoint contract
 
