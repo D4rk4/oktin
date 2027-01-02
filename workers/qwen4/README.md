@@ -1,6 +1,6 @@
 # Qwen4-MoE NVFP4 text worker
 
-This experimental worker runs one sequence at a time on one CUDA GPU. Oktin Edge handles HTTP and admission. It starts the worker over a private Unix socket. Python and PyTorch run the graph and the Rust `oktin-cuda` library launches the native kernels on the current PyTorch stream. No external inference server is needed.
+This experimental worker runs one sequence at a time by default on one CUDA GPU. [Continuous batching](BATCHING.md) is available for short, greedy Qwen4-MoE requests. Oktin Edge handles HTTP and admission. It starts the worker over a private Unix socket. Python and PyTorch run the graph and the Rust `oktin-cuda` library launches the native kernels on the current PyTorch stream. No external inference server is needed.
 
 ## Checkpoint contract
 
@@ -163,7 +163,7 @@ On Thor with 2048 hidden channels the DFlash2 proposer screens the full vocabula
 
 Greedy DFlash2 requests can use indexed target attention beyond the dense budget, including 128K prompts. This requires a draft with all sliding-attention layers and a declared maximum position covering the prompt and requested output. Only its visible window of target features is retained. The draft uses absolute rotary positions with a circular KV buffer. MTP, n-gram and other draft layouts stay within the dense budget. Sampling and ineligible requests use the target alone. The target verifies every proposed block. On Thor, when the bridge exports replay and the proposer uses at most seven positions, each GDN layer commits the first verified input and records FP32 factors for the rest. The next verification first applies the accepted suffix. Request reset discards pending updates. Other paths snapshot the recurrent state, restore it on rejection and rerun the accepted prefix. Both paths rewind convolution and lexical history on rejection. Future KV slots stay masked until overwritten. Batch-dependent numerical rounding may change greedy ties.
 
-The worker provides health checks, model list and detail, tokenization, detokenization and text chat completions with JSON or SSE responses. It supports template reasoning options and automatic function calls. It does not execute tools. There is no continuous batching, image input, grammar-constrained decoding or raw completions route. A configured context limit is an allocation limit, not a long-context quality result.
+The worker provides health checks, model list and detail, tokenization, detokenization and text chat completions with JSON or SSE responses. It supports template reasoning options and automatic function calls. It does not execute tools. Image input, grammar-constrained decoding and raw completions are unsupported. A configured context limit is an allocation limit, not a long-context quality result.
 
 ## Reusing a document
 
