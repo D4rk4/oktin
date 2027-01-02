@@ -43,22 +43,10 @@ impl ResidentCudaEngine {
                 Err(CudaError::KernelError(rc))
             }
         };
-        struct StreamSyncGuard(*mut c_void);
-        impl Drop for StreamSyncGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: drain in-flight stream work on error unwind so pageable host
-                    // scratch buffers are never left with pending DMA/kernels.
-                    unsafe {
-                        let _ = oktin_cuda_stream_sync(self.0);
-                    }
-                }
-            }
-        }
         unsafe {
             oktin_cuda_set_active_stream(self.decode_stream);
         }
-        let mut unwind_sync_guard = StreamSyncGuard(self.decode_stream);
+        let mut unwind_sync_guard = StreamGuard(self.decode_stream);
         let cfg = &self.cfg;
         let tid = (token_id as usize) % cfg.vocab;
         let seq_len = (pos + 1).min(cfg.max_seq);
@@ -218,54 +206,28 @@ impl ResidentCudaEngine {
                         ))?;
                     }
                     oktin_protocol::KvMode::Bf16 => {
-                        if let Some(ref qn) = layer.q_norm {
-                            chk(oktin_bf16_rmsnorm(
-                                self.d_q.as_f32_ptr(),
-                                qn.as_ptr(),
-                                self.d_q.as_f32_ptr(),
-                                cfg.num_heads as i32,
-                                cfg.head_dim as i32,
-                                cfg.rms_eps,
-                            ))?;
-                        }
-                        if let Some(ref kn) = layer.k_norm {
-                            chk(oktin_bf16_rmsnorm(
-                                self.d_k.as_f32_ptr(),
-                                kn.as_ptr(),
-                                self.d_k.as_f32_ptr(),
-                                cfg.num_kv_heads as i32,
-                                cfg.head_dim as i32,
-                                cfg.rms_eps,
-                            ))?;
-                        }
-                        chk(oktin_rope_apply(
+                        // Match prefill and graph decode: partial rotary dimensions and
+                        // per-head Q/K normalization must use the same positions and basis.
+                        chk(oktin_rope_kv_append_batch(
                             self.d_q.as_f32_ptr(),
-                            cfg.num_heads as i32,
-                            cfg.head_dim as i32,
-                            pos as i32,
-                            cfg.rope_theta,
-                        ))?;
-                        chk(oktin_rope_apply(
                             self.d_k.as_f32_ptr(),
+                            self.d_v.as_f32_ptr(),
+                            self.k_caches[i].as_ptr(),
+                            self.v_caches[i].as_ptr(),
+                            self.d_inv_freq.as_f32_ptr(),
+                            1,
+                            pos as i32,
+                            cfg.num_heads as i32,
                             cfg.num_kv_heads as i32,
                             cfg.head_dim as i32,
-                            pos as i32,
-                            cfg.rope_theta,
+                            cfg.rotary_dim as i32,
+                            q_norm_ptr,
+                            k_norm_ptr,
+                            cfg.rms_eps,
+                            0,
+                            0,
+                            0,
                         ))?;
-
-                        chk(oktin_kv_append_bf16(
-                            self.k_caches[i].as_ptr(),
-                            self.d_k.as_f32_ptr(),
-                            pos as i32,
-                            cfg.kv_dim as i32,
-                        ))?;
-                        chk(oktin_kv_append_bf16(
-                            self.v_caches[i].as_ptr(),
-                            self.d_v.as_f32_ptr(),
-                            pos as i32,
-                            cfg.kv_dim as i32,
-                        ))?;
-
                         chk(oktin_gqa_attention_kv_bf16(
                             self.d_q.as_f32_ptr(),
                             self.k_caches[i].as_ptr(),
@@ -611,18 +573,6 @@ impl ResidentCudaEngine {
                 || self.uses_gpu_gumbel_sampling()
                 || self.ensure_pinned_logits());
 
-        struct InflightSyncGuard(*mut c_void);
-        impl Drop for InflightSyncGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: drain in-flight async DMA/graph launch before unwinding.
-                    unsafe {
-                        let _ = oktin_cuda_stream_sync(self.0);
-                    }
-                }
-            }
-        }
-
         for step in 0..max_new_tokens {
             let cur_pos = start_gen_pos + step;
             if cur_pos >= self.cfg.max_seq || eos_token_id == Some(next_tok) {
@@ -636,7 +586,7 @@ impl ResidentCudaEngine {
                 // Launch next token's CUDA Graph asynchronously BEFORE emitting `next_tok`,
                 // overlapping 100% of detokenizer + IPC + HTTP SSE work with GPU compute.
                 self.launch_token_graph_async(next_tok, cur_pos)?;
-                let mut sync_guard = InflightSyncGuard(self.decode_stream);
+                let mut sync_guard = StreamGuard(self.decode_stream);
                 let keep_going = on_token(next_tok);
                 sync_guard.0 = std::ptr::null_mut();
                 let produced = self.finish_token_graph_async()?;

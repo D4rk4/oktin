@@ -31,6 +31,7 @@ pub struct CpuResidentEngine {
     /// SSD/flash cold-layer streaming plan when model exceeds hot RAM budget (disabled in ZDR strict).
     pub cold_stream_plan: Option<crate::flash_stream::NeuronBundlePlan>,
     has_linear_attention: bool,
+    paged: Option<CpuPagedCache>,
 }
 
 /// Minimum available host RAM (MiB) required before issuing speculative `MADV_WILLNEED`
@@ -393,6 +394,7 @@ impl CpuResidentEngine {
             is_native_ternary,
             cold_stream_plan,
             has_linear_attention: loader.metadata().has_linear_attention,
+            paged: None,
         })
     }
 
@@ -518,6 +520,7 @@ impl CpuResidentEngine {
             .iter()
             .map(|l| l.kv_cache_bytes())
             .sum::<usize>()
+            + self.paged.as_ref().map_or(0, CpuPagedCache::bytes)
     }
 
     pub fn scratch_bytes(&self) -> usize {
@@ -533,6 +536,11 @@ impl CpuResidentEngine {
         self.cached_tokens.clear();
         for l in &mut self.layers {
             l.clear();
+        }
+        if let Some(paged) = &mut self.paged {
+            for layer in &mut paged.layers {
+                layer.clear();
+            }
         }
         self.decode_scratch.zeroize_and_clear();
         oktin_protocol::zeroize_f32(&mut self.logits_scratch);
@@ -1255,6 +1263,265 @@ impl CpuResidentEngine {
     }
 }
 
+impl CpuResidentEngine {
+    fn validate_paged_capacity(&self, block_size: usize, num_blocks: usize) -> Result<(), String> {
+        let capacity = block_size
+            .checked_mul(num_blocks)
+            .ok_or("KV capacity overflow")?;
+        if block_size == 0 || num_blocks == 0 || capacity > self.cfg.max_seq {
+            return Err("invalid paged KV capacity".into());
+        }
+        block_size
+            .checked_mul(self.cfg.kv_dim)
+            .ok_or("KV page size overflow")?;
+        Ok(())
+    }
+
+    fn validate_paged_architecture(&self) -> Result<(), String> {
+        if !self.cfg.is_causal
+            || self.cfg.is_encoder_post_ln
+            || self.pos_embed.is_some()
+            || self.embed_norm.is_some()
+        {
+            return Err("paged inference requires a causal decoder".into());
+        }
+        if self.has_linear_attention || self.layers.iter().any(|layer| layer.linear_attn.is_some())
+        {
+            return Err("paged linear attention is not supported".into());
+        }
+        Ok(())
+    }
+
+    fn validate_paged_features(&self) -> Result<(), String> {
+        if self.use_turbo_kv || self.layers.iter().any(|layer| layer.turbo_seed != 0) {
+            return Err("paged Turbo KV is not supported".into());
+        }
+        if self
+            .layers
+            .iter()
+            .any(|layer| layer.zdr_strict && layer.moe.is_some())
+        {
+            return Err("strict paged MoE temporary cleanup is not supported".into());
+        }
+        Ok(())
+    }
+
+    fn validate_paged_dimensions(&self) -> Result<(), String> {
+        let cfg = &self.cfg;
+        if cfg.hidden == 0
+            || cfg.vocab == 0
+            || cfg.head_dim == 0
+            || cfg.num_heads == 0
+            || cfg.num_kv_heads == 0
+            || cfg.num_heads.checked_mul(cfg.head_dim) != Some(cfg.q_dim)
+            || cfg.num_kv_heads.checked_mul(cfg.head_dim) != Some(cfg.kv_dim)
+        {
+            return Err("invalid paged model dimensions".into());
+        }
+        Ok(())
+    }
+
+    fn validate_paged_runtime(&self, strict: bool) -> Result<(), String> {
+        if self.use_turbo_kv
+            || self.layers.iter().any(|layer| {
+                layer.turbo_seed != 0
+                    || layer.linear_attn.is_some()
+                    || (strict && layer.moe.is_some())
+            })
+        {
+            return Err("paged inference configuration changed after preparation".into());
+        }
+        Ok(())
+    }
+
+    fn validate_paged_batch(
+        &self,
+        batch: &oktin_backend::PagedBatch,
+        strict: bool,
+    ) -> Result<usize, String> {
+        let paged = self
+            .paged
+            .as_ref()
+            .ok_or("paged KV has not been prepared")?;
+        if batch.block_size != paged.block_size {
+            return Err("paged KV block size mismatch".into());
+        }
+        self.validate_paged_runtime(strict)?;
+        batch.validate(paged.block_size * paged.num_blocks, self.cfg.vocab)?;
+        batch
+            .logits_rows
+            .len()
+            .checked_mul(self.cfg.vocab)
+            .ok_or_else(|| "logits size overflow".into())
+    }
+
+    fn embed_paged_batch(
+        &self,
+        batch: &oktin_backend::PagedBatch,
+        strict: bool,
+    ) -> Result<SensitiveF32, String> {
+        let h = self.cfg.hidden;
+        let len = batch
+            .tokens
+            .len()
+            .checked_mul(h)
+            .ok_or("hidden size overflow")?;
+        let mut hidden = SensitiveF32::new(Vec::new(), strict);
+        hidden
+            .try_reserve_exact(len)
+            .map_err(|_| "hidden allocation failed")?;
+        let scale = if self.cfg.scale_embeddings {
+            (h as f32).sqrt()
+        } else {
+            1.0
+        };
+        for &token in &batch.tokens {
+            let row = SensitiveF32::new(self.embed.row_f32(token as usize), strict);
+            hidden.extend(row.iter().map(|&value| value * scale));
+        }
+        Ok(hidden)
+    }
+
+    fn run_paged_layers(
+        &mut self,
+        batch: &oktin_backend::PagedBatch,
+        hidden: &mut [f32],
+    ) -> Result<(), String> {
+        // validate_paged_batch established that the cache exists.
+        let paged = self.paged.as_mut().expect("validated paged cache");
+        for layer in &paged.layers {
+            layer.check_append(batch)?;
+        }
+        let result = run_in_cpu_pool(|| -> Result<(), String> {
+            for (idx, (layer, cache)) in self.layers.iter_mut().zip(&mut paged.layers).enumerate() {
+                layer.forward_paged(
+                    hidden,
+                    &self.cfg,
+                    &self.rope,
+                    &mut self.decode_scratch,
+                    (batch, cache),
+                    Some((&mut self.moe_cache, idx, self.trim_level)),
+                )?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            for layer in &mut paged.layers {
+                layer.rollback(batch, self.cfg.kv_dim);
+            }
+        }
+        result
+    }
+
+    fn project_paged_logits(
+        &self,
+        batch: &oktin_backend::PagedBatch,
+        hidden: &[f32],
+        size: usize,
+        strict: bool,
+    ) -> Vec<Vec<f32>> {
+        if batch.logits_rows.is_empty() {
+            return Vec::new();
+        }
+        let h = self.cfg.hidden;
+        let lm = self.lm_head.as_ref().unwrap_or(&self.embed);
+        let rows = SensitiveInputs::new(
+            batch
+                .logits_rows
+                .iter()
+                .map(|&row| {
+                    PreparedInput::new_for(
+                        rmsnorm(
+                            &hidden[row * h..(row + 1) * h],
+                            &self.final_norm,
+                            self.cfg.rms_eps,
+                        ),
+                        lm.needs_q4_prep(),
+                    )
+                })
+                .collect(),
+            strict,
+        );
+        let mut logits = SensitiveF32::new(vec![0.0; size], strict);
+        lm.matmul(&rows, &mut logits);
+        if let Some(cap) = self.cfg.final_logit_softcapping
+            && cap > 0.0
+        {
+            softcap_slice_inplace(&mut logits, cap);
+        }
+        logits
+            .chunks_exact(self.cfg.vocab)
+            .map(|row| row.to_vec())
+            .collect()
+    }
+
+    fn forward_paged_batch(
+        &mut self,
+        batch: &oktin_backend::PagedBatch,
+        strict: bool,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let size = self.validate_paged_batch(batch, strict)?;
+        let mut hidden = self.embed_paged_batch(batch, strict)?;
+        self.run_paged_layers(batch, &mut hidden)?;
+        Ok(self.project_paged_logits(batch, &hidden, size, strict))
+    }
+}
+
+impl oktin_backend::PagedBackend for CpuResidentEngine {
+    fn prepare_paged(&mut self, block_size: usize, num_blocks: usize) -> Result<(), String> {
+        self.validate_paged_capacity(block_size, num_blocks)?;
+        self.validate_paged_architecture()?;
+        self.validate_paged_features()?;
+        self.validate_paged_dimensions()?;
+        self.paged = Some(CpuPagedCache::new(
+            block_size,
+            num_blocks,
+            self.layers.len(),
+        ));
+        Ok(())
+    }
+
+    fn forward_batch(
+        &mut self,
+        batch: &oktin_backend::PagedBatch,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let strict = self.layers.iter().any(|layer| layer.zdr_strict);
+        let result = self.forward_paged_batch(batch, strict);
+        if strict {
+            self.decode_scratch.zeroize_and_clear();
+            zeroize_vec_f32(&mut self.logits_scratch);
+        }
+        result
+    }
+
+    fn clear_pages(&mut self, block_size: usize, blocks: &[usize]) -> Result<(), String> {
+        let result = (|| {
+            let paged = self
+                .paged
+                .as_mut()
+                .ok_or("paged KV has not been prepared")?;
+            if block_size != paged.block_size {
+                return Err("paged KV block size mismatch".into());
+            }
+            paged.clear_pages(blocks)
+        })();
+        if self.layers.iter().any(|layer| layer.zdr_strict) {
+            self.decode_scratch.zeroize_and_clear();
+            zeroize_vec_f32(&mut self.logits_scratch);
+        }
+        result
+    }
+
+    fn trim_paged_scratch(&mut self) -> usize {
+        let before = self.scratch_bytes();
+        self.decode_scratch.zeroize_and_clear();
+        self.decode_scratch = CpuDecodeScratch::default();
+        zeroize_vec_f32(&mut self.logits_scratch);
+        self.logits_scratch = Vec::new();
+        before
+    }
+}
+
 impl oktin_backend::ComputeBackend for CpuResidentEngine {
     fn backend_name(&self) -> &'static str {
         "cpu"
@@ -1305,7 +1572,8 @@ impl oktin_backend::ComputeBackend for CpuResidentEngine {
 
     fn stats(&self) -> oktin_backend::BackendStats {
         oktin_backend::BackendStats {
-            active_kv_bytes: (self.layers.len() * self.cached_tokens.len() * self.cfg.kv_dim * 4)
+            active_kv_bytes: (self.layers.len() * self.cached_tokens.len() * self.cfg.kv_dim * 4
+                + self.paged.as_ref().map_or(0, CpuPagedCache::bytes))
                 as u64,
             weights_bytes: self.memory_bytes() as u64,
             gpu_layers: 0,
@@ -1534,10 +1802,15 @@ mod tests {
         assert!((y[0] - 3.0).abs() < 1e-6);
     }
 
-    #[test]
-    fn test_ngram_speculative_cpu_exact_greedy_parity() {
-        let (hidden, q_dim, kv_dim, inter_dim, vocab) = (16usize, 16, 8, 8, 16);
-        let (n_h, n_kv, hd) = (4usize, 2, 4);
+    fn make_test_engine() -> CpuResidentEngine {
+        make_test_engine_with_quant(false)
+    }
+
+    fn make_test_engine_with_quant(use_q4: bool) -> CpuResidentEngine {
+        let hidden = if use_q4 { 64 } else { 16 };
+        let (q_dim, kv_dim, inter_dim, vocab) =
+            (hidden, hidden / 2, if use_q4 { 64 } else { 8 }, 16);
+        let (n_h, n_kv, hd) = (4usize, 2, hidden / 4);
         let cfg = CpuModelConfig {
             hidden,
             q_dim,
@@ -1566,10 +1839,10 @@ mod tests {
                 .map(|i| (((i * 7 + seed) % 11) as f32 - 5.0) * 0.09)
                 .flat_map(|v| f32_to_bf16_bits(v).to_le_bytes())
                 .collect();
-            HostWeight::from_bf16_with_tier(&bytes, rows, cols, None).expect("make_w")
+            HostWeight::from_bf16(&bytes, rows, cols, use_q4)
         };
-        let make_engine = || {
-            let layer = CpuLayer {
+        {
+            let make_layer = || CpuLayer {
                 in_norm: vec![1.0f32; hidden],
                 in_norm_b: None,
                 q_w: make_w(q_dim, hidden, 1),
@@ -1610,7 +1883,7 @@ mod tests {
                 embed: make_w(vocab, hidden, 9),
                 pos_embed: None,
                 embed_norm: None,
-                layers: vec![layer],
+                layers: vec![make_layer(), make_layer()],
                 final_norm: vec![1.0f32; hidden],
                 lm_head: Some(make_w(vocab, hidden, 11)),
                 score_head: None,
@@ -1633,8 +1906,234 @@ mod tests {
                 is_native_ternary: false,
                 cold_stream_plan: None,
                 has_linear_attention: false,
+                paged: None,
             }
+        }
+    }
+
+    #[test]
+    fn paged_mixed_batch_matches_isolated_cpu_sequences() {
+        assert_paged_parity(false);
+        assert_paged_parity(true);
+    }
+
+    fn assert_paged_parity(use_q4: bool) {
+        use oktin_backend::{PagedBackend, PagedBatch};
+
+        let mut engine = make_test_engine_with_quant(use_q4);
+        let mut a = make_test_engine_with_quant(use_q4);
+        let mut b = make_test_engine_with_quant(use_q4);
+        engine.prepare_paged(2, 8).unwrap();
+        let first = PagedBatch {
+            block_size: 2,
+            tokens: vec![1, 2, 3, 4, 5],
+            positions: vec![0, 1, 2, 0, 1],
+            seq_indices: vec![0, 0, 0, 1, 1],
+            block_tables: vec![vec![4, 1], vec![6]],
+            logits_rows: vec![0, 1, 2, 3, 4],
         };
+        let got = engine.forward_batch(&first).unwrap();
+        let expected = vec![
+            a.forward_logits(&[1], 0),
+            a.forward_logits(&[2], 1),
+            a.forward_logits(&[3], 2),
+            b.forward_logits(&[4], 0),
+            b.forward_logits(&[5], 1),
+        ];
+        assert_logits_close(&got, &expected);
+
+        // The active sequence order changes, with a decode row packed alongside
+        // two new prefill rows and two additional non-adjacent physical pages.
+        let second = PagedBatch {
+            block_size: 2,
+            tokens: vec![6, 7, 8],
+            positions: vec![2, 3, 4],
+            seq_indices: vec![0, 1, 1],
+            block_tables: vec![vec![6, 0], vec![4, 1, 7]],
+            logits_rows: vec![0, 1, 2],
+        };
+        let got = engine.forward_batch(&second).unwrap();
+        let expected = vec![
+            b.forward_logits(&[6], 2),
+            a.forward_logits(&[7], 3),
+            a.forward_logits(&[8], 4),
+        ];
+        assert_logits_close(&got, &expected);
+
+        // Releasing one sequence must not disturb another, even if its pages
+        // are immediately recycled in a different order by a new sequence.
+        engine.clear_pages(2, &[4, 1, 7]).unwrap();
+        let third = PagedBatch {
+            block_size: 2,
+            tokens: vec![9, 10, 11, 12],
+            positions: vec![0, 1, 2, 3],
+            seq_indices: vec![0, 0, 0, 1],
+            block_tables: vec![vec![1, 4], vec![6, 0]],
+            logits_rows: vec![2, 3],
+        };
+        let got = engine.forward_batch(&third).unwrap();
+        let mut c = make_test_engine_with_quant(use_q4);
+        let expected = vec![
+            c.forward_logits(&[9, 10, 11], 0),
+            b.forward_logits(&[12], 3),
+        ];
+        assert_logits_close(&got, &expected);
+    }
+
+    #[test]
+    fn paged_rejects_missing_prefix_without_poisoning_pages() {
+        use oktin_backend::{PagedBackend, PagedBatch};
+        let mut engine = make_test_engine();
+        engine.prepare_paged(2, 8).unwrap();
+        let batch = |token, position| PagedBatch {
+            block_size: 2,
+            tokens: vec![token],
+            positions: vec![position],
+            seq_indices: vec![0],
+            block_tables: vec![vec![3, 5]],
+            logits_rows: vec![0],
+        };
+        assert!(engine.forward_batch(&batch(3, 2)).is_err());
+        assert!(engine.forward_batch(&batch(2, 1)).is_err());
+        engine.forward_batch(&batch(1, 0)).unwrap();
+        assert!(engine.forward_batch(&batch(1, 0)).is_err());
+        assert!(engine.forward_batch(&batch(3, 2)).is_err());
+        assert!(engine.clear_pages(2, &[8]).is_err());
+        engine.forward_batch(&batch(2, 1)).unwrap();
+        let got = engine.forward_batch(&batch(3, 2)).unwrap();
+        let mut reference = make_test_engine();
+        assert_logits_close(&got, &[reference.forward_logits(&[1, 2, 3], 0)]);
+    }
+
+    #[test]
+    fn paged_strict_wipes_scratch_after_success_errors_and_clear() {
+        use oktin_backend::{PagedBackend, PagedBatch};
+        let mut engine = make_test_engine_with_quant(true);
+        engine.set_zdr_strict(true);
+        engine.prepare_paged(2, 8).unwrap();
+        let batch = |tokens: Vec<u32>, positions: Vec<usize>| PagedBatch {
+            block_size: 2,
+            seq_indices: vec![0; tokens.len()],
+            tokens,
+            positions,
+            block_tables: vec![vec![3, 5]],
+            logits_rows: vec![0],
+        };
+        engine
+            .forward_batch(&batch(vec![1, 2], vec![0, 1]))
+            .unwrap();
+        assert_scratch_wiped(&engine.decode_scratch);
+        // Force a missing-page error after Q/K/V projection has populated scratch.
+        let bad = PagedBatch {
+            block_size: 2,
+            tokens: vec![3],
+            positions: vec![2],
+            seq_indices: vec![0],
+            block_tables: vec![vec![4, 5]],
+            logits_rows: vec![0],
+        };
+        assert!(engine.forward_batch(&bad).is_err());
+        assert_scratch_wiped(&engine.decode_scratch);
+        engine.decode_scratch.q = vec![42.0; 8];
+        engine.clear_pages(2, &[3]).unwrap();
+        assert_scratch_wiped(&engine.decode_scratch);
+    }
+
+    fn assert_scratch_wiped(scratch: &CpuDecodeScratch) {
+        for buffer in [
+            &scratch.q,
+            &scratch.k,
+            &scratch.v,
+            &scratch.attn,
+            &scratch.proj,
+            &scratch.fused,
+            &scratch.normed_buf,
+        ] {
+            assert!(buffer.is_empty(), "strict scratch must be cleared");
+            // zeroize_and_clear initialized and overwrote the full capacity before clearing.
+            for i in 0..buffer.capacity() {
+                // SAFETY: this test only reads the allocation just initialized by
+                // zeroize_and_clear; f32 has no destructor and every bit pattern is valid.
+                assert_eq!(
+                    unsafe { *buffer.as_ptr().add(i) },
+                    0.0,
+                    "scratch retained data"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paged_trim_releases_scratch_without_losing_live_context() {
+        use oktin_backend::{PagedBackend, PagedBatch};
+        let mut engine = make_test_engine_with_quant(true);
+        engine.prepare_paged(2, 8).unwrap();
+        let batch = |token, pos| PagedBatch {
+            block_size: 2,
+            tokens: vec![token],
+            positions: vec![pos],
+            seq_indices: vec![0],
+            block_tables: vec![vec![3]],
+            logits_rows: vec![0],
+        };
+        engine.forward_batch(&batch(1, 0)).unwrap();
+        let retained_kv = engine.kv_cache_bytes();
+        assert!(retained_kv > 0);
+        assert!(engine.trim_paged_scratch() > 0);
+        assert_eq!(engine.scratch_bytes(), 0);
+        assert_eq!(engine.kv_cache_bytes(), retained_kv);
+        let got = engine.forward_batch(&batch(2, 1)).unwrap();
+        let mut reference = make_test_engine_with_quant(true);
+        assert_logits_close(&got, &[reference.forward_logits(&[1, 2], 0)]);
+    }
+
+    #[test]
+    fn paged_rejects_unsupported_model_modes() {
+        use oktin_backend::PagedBackend;
+        let mut engine = make_test_engine();
+        assert!(engine.prepare_paged(0, 1).is_err());
+        assert!(engine.prepare_paged(2, 33).is_err());
+        engine.cfg.is_causal = false;
+        assert!(engine.prepare_paged(2, 8).is_err());
+        engine.cfg.is_causal = true;
+        engine.has_linear_attention = true;
+        assert!(engine.prepare_paged(2, 8).is_err());
+        engine.has_linear_attention = false;
+        engine.set_turbo_kv(true);
+        assert!(engine.prepare_paged(2, 8).is_err());
+        engine.set_turbo_kv(false);
+        engine.layers[0].moe = Some(CpuMoeBlock {
+            router: Vec::new(),
+            num_experts: 0,
+            hidden: 0,
+            top_k: 0,
+            norm_topk_prob: false,
+            experts: Vec::new(),
+        });
+        engine.set_zdr_strict(true);
+        assert!(engine.prepare_paged(2, 8).is_err());
+        engine.set_zdr_strict(false);
+        assert!(engine.prepare_paged(2, 8).is_ok());
+        assert!(engine.clear_pages(4, &[0]).is_err());
+    }
+
+    fn assert_logits_close(got: &[Vec<f32>], expected: &[Vec<f32>]) {
+        assert_eq!(got.len(), expected.len());
+        for (row, (got, expected)) in got.iter().zip(expected).enumerate() {
+            assert_eq!(got.len(), expected.len());
+            for (col, (got, expected)) in got.iter().zip(expected).enumerate() {
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "logit mismatch at ({row}, {col}): {got} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_ngram_speculative_cpu_exact_greedy_parity() {
+        let make_engine = make_test_engine;
+        let cfg = make_engine().cfg;
         // Repeating prompt forces n-gram proposals to trigger immediately.
         let prompt = [1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
         let mut eng_ref = make_engine();

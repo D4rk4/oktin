@@ -21,7 +21,9 @@ use oktin_quant::quant_ladder::{LadderMatrix, QuantTier};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
+mod cpu_paged;
 mod cpu_pool;
+use cpu_paged::{CpuPagedCache, CpuPagedLayer, SensitiveF32, SensitiveInputs};
 pub(crate) use cpu_pool::*;
 pub use cpu_pool::{SamplingConfig, cpu_threads, f32_to_bf16_bits, sample_logits};
 
@@ -4630,15 +4632,54 @@ impl CpuLayer {
         cfg: &CpuModelConfig,
         rope: &Rope,
         scratch: &mut CpuDecodeScratch,
-        mut moe_ctx: Option<(
+        moe_ctx: Option<(
             &mut crate::moe_cache::MoeExpertCache,
             usize,
             oktin_hw::governor::TrimLevel,
         )>,
     ) {
+        self.forward_impl(hidden, start_pos, cfg, rope, scratch, moe_ctx, None)
+            .expect("non-paged CPU layer forward cannot fail");
+    }
+
+    fn forward_paged(
+        &mut self,
+        hidden: &mut [f32],
+        cfg: &CpuModelConfig,
+        rope: &Rope,
+        scratch: &mut CpuDecodeScratch,
+        paged: (&oktin_backend::PagedBatch, &mut CpuPagedLayer),
+        moe_ctx: Option<(
+            &mut crate::moe_cache::MoeExpertCache,
+            usize,
+            oktin_hw::governor::TrimLevel,
+        )>,
+    ) -> Result<(), String> {
+        self.forward_impl(hidden, 0, cfg, rope, scratch, moe_ctx, Some(paged))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_impl(
+        &mut self,
+        hidden: &mut [f32],
+        start_pos: usize,
+        cfg: &CpuModelConfig,
+        rope: &Rope,
+        scratch: &mut CpuDecodeScratch,
+        mut moe_ctx: Option<(
+            &mut crate::moe_cache::MoeExpertCache,
+            usize,
+            oktin_hw::governor::TrimLevel,
+        )>,
+        paged: Option<(&oktin_backend::PagedBatch, &mut CpuPagedLayer)>,
+    ) -> Result<(), String> {
         let h = cfg.hidden;
         let t = hidden.len() / h;
+        let strict_paged = self.zdr_strict && paged.is_some();
         if let Some(ref mut gdn) = self.linear_attn {
+            if paged.is_some() {
+                return Err("paged linear attention is not supported".into());
+            }
             let mut normed = hidden.to_vec();
             for row in normed.chunks_exact_mut(h) {
                 rmsnorm_inplace(row, &self.in_norm, cfg.rms_eps);
@@ -4665,7 +4706,7 @@ impl CpuLayer {
                         *x += p;
                     }
                 }
-                return;
+                return Ok(());
             }
             let need_ffn_prep = self.gate_w.needs_q4_prep() || self.up_w.needs_q4_prep();
             let need_down_prep = self.down_w.needs_q4_prep();
@@ -4707,7 +4748,7 @@ impl CpuLayer {
             for (x, p) in hidden.iter_mut().zip(&out) {
                 *x += p;
             }
-            return;
+            return Ok(());
         }
         let (qd, kvd, hd) = (cfg.q_dim, cfg.kv_dim, cfg.head_dim);
 
@@ -4730,17 +4771,20 @@ impl CpuLayer {
             let x = scratch.prep.prepare(x_src, need_qkv_prep);
             run_qkv_single_fused(&self.q_w, &self.k_w, &self.v_w, x, &mut q, &mut k, &mut v);
         } else {
-            let normed: Vec<PreparedInput> = hidden
-                .chunks_exact(h)
-                .map(|x| {
-                    let v = if cfg.is_encoder_post_ln {
-                        x.to_vec()
-                    } else {
-                        rmsnorm(x, &self.in_norm, cfg.rms_eps)
-                    };
-                    PreparedInput::new_for(v, need_qkv_prep)
-                })
-                .collect();
+            let normed = SensitiveInputs::new(
+                hidden
+                    .chunks_exact(h)
+                    .map(|x| {
+                        let v = if cfg.is_encoder_post_ln {
+                            x.to_vec()
+                        } else {
+                            rmsnorm(x, &self.in_norm, cfg.rms_eps)
+                        };
+                        PreparedInput::new_for(v, need_qkv_prep)
+                    })
+                    .collect(),
+                strict_paged,
+            );
             self.q_w.matmul(&normed, &mut q);
             self.k_w.matmul(&normed, &mut k);
             self.v_w.matmul(&normed, &mut v);
@@ -4793,14 +4837,20 @@ impl CpuLayer {
             if half <= 128 {
                 let mut sc = [(0.0f32, 1.0f32); 128];
                 for j in 0..t {
-                    rope.compute_sc(start_pos + j, &mut sc[..half]);
+                    let pos = paged
+                        .as_ref()
+                        .map_or(start_pos + j, |(batch, _)| batch.positions[j]);
+                    rope.compute_sc(pos, &mut sc[..half]);
                     rope.apply_precomputed(&mut q[j * qd..(j + 1) * qd], &sc[..half]);
                     rope.apply_precomputed(&mut k[j * kvd..(j + 1) * kvd], &sc[..half]);
                 }
             } else {
                 let mut sc = vec![(0.0f32, 1.0f32); half];
                 for j in 0..t {
-                    rope.compute_sc(start_pos + j, &mut sc);
+                    let pos = paged
+                        .as_ref()
+                        .map_or(start_pos + j, |(batch, _)| batch.positions[j]);
+                    rope.compute_sc(pos, &mut sc);
                     rope.apply_precomputed(&mut q[j * qd..(j + 1) * qd], &sc);
                     rope.apply_precomputed(&mut k[j * kvd..(j + 1) * kvd], &sc);
                 }
@@ -4817,7 +4867,17 @@ impl CpuLayer {
         attn.resize(t * qd, 0.0);
         attn.fill(0.0);
         let q_ref = &q;
-        if turbo_seed != 0 {
+        if let Some((batch, paged)) = paged {
+            if let Err(error) =
+                paged.append_and_attend(batch, cfg, &k, &v, q_ref, &mut attn, scale, attn_softcap)
+            {
+                scratch.q = q;
+                scratch.k = k;
+                scratch.v = v;
+                scratch.attn = attn;
+                return Err(error);
+            }
+        } else if turbo_seed != 0 {
             self.turbo_n_kv = n_kv;
             self.turbo_padded_hd = padded_hd;
             self.append_and_attend_turbo(
@@ -4924,10 +4984,12 @@ impl CpuLayer {
             let attn_ref = scratch.prep.prepare(&attn, need_o_prep);
             self.o_w.matmul_single(attn_ref, &mut proj);
         } else {
-            let attn_in: Vec<PreparedInput> = attn
-                .chunks_exact(qd)
-                .map(|a| PreparedInput::new_for(a.to_vec(), need_o_prep))
-                .collect();
+            let attn_in = SensitiveInputs::new(
+                attn.chunks_exact(qd)
+                    .map(|a| PreparedInput::new_for(a.to_vec(), need_o_prep))
+                    .collect(),
+                strict_paged,
+            );
             self.o_w.matmul(&attn_in, &mut proj);
         }
         if let Some(ref b) = self.o_b {
@@ -4998,7 +5060,7 @@ impl CpuLayer {
             scratch.v = v;
             scratch.attn = attn;
             scratch.proj = proj;
-            return;
+            return Ok(());
         }
 
         let mlp_norm = self.pre_ffn_norm.as_deref().unwrap_or(&self.post_norm);
@@ -5023,7 +5085,7 @@ impl CpuLayer {
             scratch.v = v;
             scratch.attn = attn;
             scratch.proj = proj;
-            return;
+            return Ok(());
         }
 
         let need_ffn_prep = self.gate_w.needs_q4_prep() || self.up_w.needs_q4_prep();
@@ -5040,34 +5102,41 @@ impl CpuLayer {
             self.down_w.matmul_single(act_ref, &mut proj);
             scratch.fused = fused;
         } else {
-            let post: Vec<PreparedInput> = hidden
-                .chunks_exact(h)
-                .map(|x| PreparedInput::new_for(rmsnorm(x, mlp_norm, cfg.rms_eps), need_ffn_prep))
-                .collect();
-            let mut gate = vec![0.0f32; t * id];
-            let mut up = vec![0.0f32; t * id];
+            let post = SensitiveInputs::new(
+                hidden
+                    .chunks_exact(h)
+                    .map(|x| {
+                        PreparedInput::new_for(rmsnorm(x, mlp_norm, cfg.rms_eps), need_ffn_prep)
+                    })
+                    .collect(),
+                strict_paged,
+            );
+            let mut gate = SensitiveF32::new(vec![0.0f32; t * id], strict_paged);
+            let mut up = SensitiveF32::new(vec![0.0f32; t * id], strict_paged);
             self.gate_w.matmul(&post, &mut gate);
             self.up_w.matmul(&post, &mut up);
-            let act: Vec<PreparedInput> = gate
-                .chunks_exact(id)
-                .zip(up.chunks_exact(id))
-                .map(|(g, u)| {
-                    PreparedInput::new_for(
-                        g.iter()
-                            .zip(u)
-                            .map(|(&g, &u)| {
-                                let a = if use_gelu {
-                                    gelu_tanh(g)
-                                } else {
-                                    g / (1.0 + (-g).exp())
-                                };
-                                a * u
-                            })
-                            .collect(),
-                        need_down_prep,
-                    )
-                })
-                .collect();
+            let act = SensitiveInputs::new(
+                gate.chunks_exact(id)
+                    .zip(up.chunks_exact(id))
+                    .map(|(g, u)| {
+                        PreparedInput::new_for(
+                            g.iter()
+                                .zip(u)
+                                .map(|(&g, &u)| {
+                                    let a = if use_gelu {
+                                        gelu_tanh(g)
+                                    } else {
+                                        g / (1.0 + (-g).exp())
+                                    };
+                                    a * u
+                                })
+                                .collect(),
+                            need_down_prep,
+                        )
+                    })
+                    .collect(),
+                strict_paged,
+            );
             self.down_w.matmul(&act, &mut proj);
         }
         if let Some(ref pfn) = self.post_ffn_norm {
@@ -5083,6 +5152,7 @@ impl CpuLayer {
         scratch.v = v;
         scratch.attn = attn;
         scratch.proj = proj;
+        Ok(())
     }
 }
 
@@ -7427,7 +7497,7 @@ impl CpuLayer {
 }
 
 /// Applies the same CTRL-style repetition penalty as the CUDA kernel using a reusable buffer.
-pub(crate) fn apply_repetition_penalty_with_scratch(
+pub fn apply_repetition_penalty_with_scratch(
     logits: &mut [f32],
     recent: &[u32],
     penalty: f32,

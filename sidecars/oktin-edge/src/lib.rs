@@ -756,26 +756,14 @@ fn handle_http_connection(
         };
         let req_id = next_req_id("msg");
         let samp_parts = build_sampling_config(&body_str, false);
-        if !samp_parts.is_empty() {
-            if let Err(e) = ipc.send_request(&Request {
-                id: format!("{req_id}-cfg"),
-                method: Method::SessionConfig,
-                model: gw.ipc_model(model.as_deref()),
-                prompt: Some(samp_parts.join(";")),
-                system: None,
-                target_id: Some(req_id.clone()),
-            }) {
-                let body = format!("{{\"error\":{{\"message\":\"IPC config failed: {e}\"}}}}");
-                write_http_response(
-                    &mut stream,
-                    502,
-                    "Bad Gateway",
-                    "application/json",
-                    body.as_bytes(),
-                )?;
-                return Ok(());
-            }
-            let _ = ipc.read_line();
+        if let Err(failure) = configure_inference(
+            &mut ipc,
+            &req_id,
+            gw.ipc_model(model.as_deref()),
+            samp_parts,
+        ) {
+            write_inference_failure(&mut stream, &failure)?;
+            return Ok(());
         }
         if let Err(e) = ipc.send_request(&Request {
             id: req_id.clone(),
@@ -795,26 +783,46 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
+        let Some((mut first_frame, watcher)) =
+            begin_inference(&mut ipc, &mut stream, gw.oktin_socket(), &req_id, is_stream)?
+        else {
+            return Ok(());
+        };
         let model_esc = oktin_ipc::escape_json(model.as_deref().unwrap_or(DEFAULT_MODEL_NAME));
         if is_stream {
+            let watcher = watcher.expect("streaming inference has a disconnect watcher");
             let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n: keep-alive\n\n";
-            stream.write_all(sse_hdr.as_bytes())?;
             let start_ev = format!(
                 "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{req_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[],\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
             );
-            stream.write_all(start_ev.as_bytes())?;
-            let _ = stream.flush();
-            let stream_done = spawn_sse_cancel_watcher(&stream, gw.oktin_socket(), &req_id);
+            if let Err(e) = stream
+                .write_all(sse_hdr.as_bytes())
+                .and_then(|_| stream.write_all(start_ev.as_bytes()))
+                .and_then(|_| stream.flush())
+            {
+                send_ipc_cancel(gw.oktin_socket(), &req_id);
+                watcher.finish();
+                return Err(e);
+            }
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
             let mut parser = oktin_protocol::structured::StructuredStreamParser::new();
             let mut terminated = false;
             loop {
-                let line = match ipc.read_line() {
+                let line = match next_inference_frame(&mut ipc, &mut first_frame) {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
-                    Err(_) => break,
+                    Err(failure) => {
+                        terminated = true;
+                        let err_ev = format!(
+                            "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{}\"}}}}\n\n",
+                            oktin_ipc::escape_json(&failure.message)
+                        );
+                        let _ = stream.write_all(err_ev.as_bytes());
+                        let _ = stream.flush();
+                        break;
+                    }
                 };
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
@@ -895,18 +903,6 @@ fn handle_http_connection(
                         let _ = stream.flush();
                         break;
                     }
-                    Some("error") => {
-                        terminated = true;
-                        let msg = extract_json_string(&line, "message")
-                            .unwrap_or_else(|| "daemon inference error".to_string());
-                        let err_ev = format!(
-                            "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{}\"}}}}\n\n",
-                            oktin_ipc::escape_json(&msg)
-                        );
-                        let _ = stream.write_all(err_ev.as_bytes());
-                        let _ = stream.flush();
-                        break;
-                    }
                     _ => break,
                 }
             }
@@ -916,7 +912,7 @@ fn handle_http_connection(
                 );
                 let _ = stream.flush();
             }
-            stream_done.store(true, Ordering::Release);
+            watcher.finish();
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
             return Ok(());
         } else {
@@ -924,14 +920,14 @@ fn handle_http_connection(
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
-            let mut ipc_err: Option<String> = None;
+            let mut ipc_err: Option<InferenceFailure> = None;
             let mut done = false;
             loop {
-                let line = match ipc.read_line() {
+                let line = match next_inference_frame(&mut ipc, &mut first_frame) {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
-                    Err(e) => {
-                        ipc_err = Some(format!("IPC read failed: {e}"));
+                    Err(failure) => {
+                        ipc_err = Some(failure);
                         break;
                     }
                 };
@@ -946,35 +942,20 @@ fn handle_http_connection(
                         done = true;
                         break;
                     }
-                    Some("error") => {
-                        ipc_err = Some(
-                            extract_json_string(&line, "message")
-                                .unwrap_or_else(|| "daemon inference error".to_string()),
-                        );
-                        break;
-                    }
                     Some("cancelled") => {
-                        ipc_err = Some("request cancelled".to_string());
+                        ipc_err = Some(InferenceFailure::new("request cancelled".to_string()));
                         break;
                     }
                     _ => break,
                 }
             }
             if ipc_err.is_none() && !done {
-                ipc_err = Some("daemon stream ended before completion".to_string());
+                ipc_err = Some(InferenceFailure::new(
+                    "daemon stream ended before completion".to_string(),
+                ));
             }
-            if let Some(msg) = ipc_err {
-                let err_json = format!(
-                    "{{\"error\":{{\"type\":\"api_error\",\"message\":\"{}\"}}}}",
-                    oktin_ipc::escape_json(&msg)
-                );
-                write_http_response(
-                    &mut stream,
-                    502,
-                    "Bad Gateway",
-                    "application/json",
-                    err_json.as_bytes(),
-                )?;
+            if let Some(failure) = ipc_err {
+                write_inference_failure(&mut stream, &failure)?;
                 return Ok(());
             }
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
@@ -1397,28 +1378,13 @@ fn handle_http_connection(
         };
         let req_id = next_req_id("cmp");
         let samp_parts = build_sampling_config(&body_str, true);
-        if ipc
-            .send_request(&Request {
-                id: format!("{req_id}-cfg"),
-                method: Method::SessionConfig,
-                model: gw.ipc_model(Some(&model)),
-                prompt: Some(samp_parts.join(";")),
-                system: None,
-                target_id: Some(req_id.clone()),
-            })
-            .is_err()
+        if let Err(failure) =
+            configure_inference(&mut ipc, &req_id, gw.ipc_model(Some(&model)), samp_parts)
         {
             oktin_protocol::zeroize_bytes(&mut body_bytes);
-            write_http_response(
-                &mut stream,
-                502,
-                "Bad Gateway",
-                "application/json",
-                b"{\"error\":{\"message\":\"IPC session config failed\",\"type\":\"api_error\"}}",
-            )?;
+            write_inference_failure(&mut stream, &failure)?;
             return Ok(());
         }
-        let _ = ipc.read_line();
         if ipc
             .send_request(&Request {
                 id: req_id.clone(),
@@ -1440,16 +1406,21 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
+        let Some((mut first_frame, _)) =
+            begin_inference(&mut ipc, &mut stream, gw.oktin_socket(), &req_id, false)?
+        else {
+            return Ok(());
+        };
         let mut full_text = String::new();
         let (mut prompt_tok, mut cached_tok, mut output_tok) = (0u64, 0u64, 0u64);
-        let mut daemon_err: Option<String> = None;
+        let mut daemon_err: Option<InferenceFailure> = None;
         let mut done = false;
         loop {
-            let line = match ipc.read_line() {
+            let line = match next_inference_frame(&mut ipc, &mut first_frame) {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
-                Err(e) => {
-                    daemon_err = Some(format!("IPC read failed: {e}"));
+                Err(failure) => {
+                    daemon_err = Some(failure);
                     break;
                 }
             };
@@ -1464,36 +1435,21 @@ fn handle_http_connection(
                     done = true;
                     break;
                 }
-                Some("error") => {
-                    daemon_err = Some(
-                        extract_json_string(&line, "message")
-                            .unwrap_or_else(|| "daemon inference error".to_string()),
-                    );
-                    break;
-                }
                 Some("cancelled") => {
-                    daemon_err = Some("request cancelled".to_string());
+                    daemon_err = Some(InferenceFailure::new("request cancelled".to_string()));
                     break;
                 }
                 _ => {}
             }
         }
         if daemon_err.is_none() && !done {
-            daemon_err = Some("daemon stream ended before completion".to_string());
+            daemon_err = Some(InferenceFailure::new(
+                "daemon stream ended before completion".to_string(),
+            ));
         }
         oktin_protocol::zeroize_bytes(&mut body_bytes);
-        if let Some(msg) = daemon_err {
-            let err_body = format!(
-                "{{\"error\":{{\"message\":\"{}\",\"type\":\"api_error\"}}}}",
-                oktin_ipc::escape_json(&msg)
-            );
-            write_http_response(
-                &mut stream,
-                502,
-                "Bad Gateway",
-                "application/json",
-                err_body.as_bytes(),
-            )?;
+        if let Some(failure) = daemon_err {
+            write_inference_failure(&mut stream, &failure)?;
             return Ok(());
         }
         gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
@@ -1600,16 +1556,14 @@ fn handle_http_connection(
         let req_id = next_req_id("chatcmpl");
         // Forward sampling parameters (temperature, top_p, top_k, repeat_penalty, seed, max_tokens) if present
         let samp_parts = build_sampling_config(&body_str, true);
-        if !samp_parts.is_empty() {
-            let _ = ipc.send_request(&Request {
-                id: format!("{req_id}-cfg"),
-                method: Method::SessionConfig,
-                model: gw.ipc_model(model.as_deref()),
-                prompt: Some(samp_parts.join(";")),
-                system: None,
-                target_id: Some(req_id.clone()),
-            });
-            let _ = ipc.read_line();
+        if let Err(failure) = configure_inference(
+            &mut ipc,
+            &req_id,
+            gw.ipc_model(model.as_deref()),
+            samp_parts,
+        ) {
+            write_inference_failure(&mut stream, &failure)?;
+            return Ok(());
         }
         let ipc_req = Request {
             id: req_id.clone(),
@@ -1630,10 +1584,20 @@ fn handle_http_connection(
             )?;
             return Ok(());
         }
+        let Some((mut first_frame, watcher)) =
+            begin_inference(&mut ipc, &mut stream, gw.oktin_socket(), &req_id, is_stream)?
+        else {
+            return Ok(());
+        };
 
         if is_stream {
+            let watcher = watcher.expect("streaming inference has a disconnect watcher");
             let sse_header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n: keep-alive\n\n";
-            stream.write_all(sse_header.as_bytes())?;
+            if let Err(e) = stream.write_all(sse_header.as_bytes()) {
+                send_ipc_cancel(gw.oktin_socket(), &req_id);
+                watcher.finish();
+                return Err(e);
+            }
             let created = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1646,14 +1610,14 @@ fn handle_http_connection(
                 );
                 let _ = stream.write_all(progress_chunk.as_bytes());
             }
-            stream.flush()?;
+            if let Err(e) = stream.flush() {
+                send_ipc_cancel(gw.oktin_socket(), &req_id);
+                watcher.finish();
+                return Err(e);
+            }
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
-
-            // Background disconnect watcher so mid-prefill client aborts send InferCancel
-            // immediately instead of waiting until the first token write fails.
-            let stream_done = spawn_sse_cancel_watcher(&stream, gw.oktin_socket(), &req_id);
 
             let mut parser = oktin_protocol::structured::StructuredStreamParser::with_options(
                 parse_reasoning,
@@ -1663,10 +1627,19 @@ fn handle_http_connection(
             let mut terminated = false;
 
             loop {
-                let line = match ipc.read_line() {
+                let line = match next_inference_frame(&mut ipc, &mut first_frame) {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
-                    Err(_) => break,
+                    Err(failure) => {
+                        terminated = true;
+                        let err_chunk = format!(
+                            "data: {{\"error\":{{\"message\":\"{}\",\"type\":\"api_error\"}}}}\n\ndata: [DONE]\n\n",
+                            oktin_ipc::escape_json(&failure.message)
+                        );
+                        let _ = stream.write_all(err_chunk.as_bytes());
+                        let _ = stream.flush();
+                        break;
+                    }
                 };
                 match extract_json_string(&line, "event").as_deref() {
                     Some("delta") => {
@@ -1805,18 +1778,6 @@ fn handle_http_connection(
                         let _ = stream.flush();
                         break;
                     }
-                    Some("error") => {
-                        terminated = true;
-                        let msg = extract_json_string(&line, "message")
-                            .unwrap_or_else(|| "daemon inference error".to_string());
-                        let err_chunk = format!(
-                            "data: {{\"error\":{{\"message\":\"{}\",\"type\":\"api_error\"}}}}\n\ndata: [DONE]\n\n",
-                            oktin_ipc::escape_json(&msg)
-                        );
-                        let _ = stream.write_all(err_chunk.as_bytes());
-                        let _ = stream.flush();
-                        break;
-                    }
                     _ => break,
                 }
             }
@@ -1827,7 +1788,7 @@ fn handle_http_connection(
                 );
                 let _ = stream.flush();
             }
-            stream_done.store(true, Ordering::Release);
+            watcher.finish();
             gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
             return Ok(());
         } else {
@@ -1836,15 +1797,15 @@ fn handle_http_connection(
             let mut prompt_tok = 0u64;
             let mut cached_tok = 0u64;
             let mut output_tok = 0u64;
-            let mut ipc_err: Option<String> = None;
+            let mut ipc_err: Option<InferenceFailure> = None;
             let mut done = false;
 
             loop {
-                let line = match ipc.read_line() {
+                let line = match next_inference_frame(&mut ipc, &mut first_frame) {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
-                    Err(e) => {
-                        ipc_err = Some(format!("IPC read failed: {e}"));
+                    Err(failure) => {
+                        ipc_err = Some(failure);
                         break;
                     }
                 };
@@ -1859,11 +1820,8 @@ fn handle_http_connection(
                         done = true;
                         break;
                     }
-                    Some("error") => {
-                        ipc_err = Some(
-                            extract_json_string(&line, "message")
-                                .unwrap_or_else(|| "daemon inference error".to_string()),
-                        );
+                    Some("cancelled") => {
+                        ipc_err = Some(InferenceFailure::new("request cancelled".to_string()));
                         break;
                     }
                     _ => break,
@@ -1871,20 +1829,12 @@ fn handle_http_connection(
             }
 
             if ipc_err.is_none() && !done {
-                ipc_err = Some("daemon stream ended before completion".to_string());
+                ipc_err = Some(InferenceFailure::new(
+                    "daemon stream ended before completion".to_string(),
+                ));
             }
-            if let Some(msg) = ipc_err {
-                let err_json = format!(
-                    "{{\"error\":{{\"type\":\"api_error\",\"message\":\"{}\"}}}}",
-                    oktin_ipc::escape_json(&msg)
-                );
-                write_http_response(
-                    &mut stream,
-                    502,
-                    "Bad Gateway",
-                    "application/json",
-                    err_json.as_bytes(),
-                )?;
+            if let Some(failure) = ipc_err {
+                write_inference_failure(&mut stream, &failure)?;
                 return Ok(());
             }
 

@@ -8,7 +8,6 @@ pub(crate) fn build_sampling_config(body_str: &str, check_json_mode: bool) -> Ve
         ("top_k", "0"),
         ("repeat_penalty", "1.12"),
         ("seed", "0"),
-        ("max_tokens", "512"),
     ];
     for (key, default_val) in defaults {
         if let Some(v) = parse_num_field(body_str, key) {
@@ -16,6 +15,9 @@ pub(crate) fn build_sampling_config(body_str: &str, check_json_mode: bool) -> Ve
         } else {
             samp_parts.push(format!("{key}={default_val}"));
         }
+    }
+    if let Some(max_tokens) = parse_num_field(body_str, "max_tokens") {
+        samp_parts.push(format!("max_tokens={max_tokens}"));
     }
     let json_flag = if check_json_mode && wants_json_response_format(body_str) {
         "1"
@@ -39,15 +41,36 @@ pub(crate) fn send_ipc_cancel(sock_path: &Path, req_id: &str) {
     }
 }
 
+pub(crate) struct SseCancelWatcher {
+    done: Arc<AtomicBool>,
+    disconnected: Arc<AtomicBool>,
+}
+
+impl SseCancelWatcher {
+    pub(crate) fn finish(&self) {
+        self.done.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn cancel_if_disconnected(&self, sock_path: &Path, req_id: &str) {
+        if self.disconnected.load(Ordering::Acquire) {
+            // A cancellation sent before the daemon registered the request may
+            // have missed it. Admission confirms that registration occurred.
+            send_ipc_cancel(sock_path, req_id);
+        }
+    }
+}
+
 pub(crate) fn spawn_sse_cancel_watcher(
     stream: &TcpStream,
     sock_path: &Path,
     req_id: &str,
-) -> Arc<AtomicBool> {
+) -> SseCancelWatcher {
     let stream_done = Arc::new(AtomicBool::new(false));
+    let disconnected = Arc::new(AtomicBool::new(false));
     if let Ok(watch_stream) = stream.try_clone() {
         let _ = watch_stream.set_read_timeout(Some(Duration::from_millis(10)));
         let done_flag = Arc::clone(&stream_done);
+        let disconnected_flag = Arc::clone(&disconnected);
         let sock_path = sock_path.to_path_buf();
         let watch_req_id = req_id.to_string();
         std::thread::spawn(move || {
@@ -56,6 +79,7 @@ pub(crate) fn spawn_sse_cancel_watcher(
                 match watch_stream.peek(&mut buf) {
                     Ok(0) => {
                         if !done_flag.load(Ordering::Acquire) {
+                            disconnected_flag.store(true, Ordering::Release);
                             send_ipc_cancel(&sock_path, &watch_req_id);
                         }
                         break;
@@ -72,6 +96,7 @@ pub(crate) fn spawn_sse_cancel_watcher(
                     }
                     Err(_) => {
                         if !done_flag.load(Ordering::Acquire) {
+                            disconnected_flag.store(true, Ordering::Release);
                             send_ipc_cancel(&sock_path, &watch_req_id);
                         }
                         break;
@@ -80,7 +105,166 @@ pub(crate) fn spawn_sse_cancel_watcher(
             }
         });
     }
-    stream_done
+    SseCancelWatcher {
+        done: stream_done,
+        disconnected,
+    }
+}
+
+pub(crate) struct InferenceFailure {
+    pub(crate) code: Option<String>,
+    pub(crate) message: String,
+}
+
+impl InferenceFailure {
+    pub(crate) fn new(message: String) -> Self {
+        Self {
+            code: None,
+            message,
+        }
+    }
+
+    fn from_frame(line: &str) -> Option<Self> {
+        let failed = oktin_ipc::extract_json_bool(line, "ok") == Some(false)
+            || extract_json_string(line, "event").as_deref() == Some("error");
+        failed.then(|| Self {
+            code: extract_json_string(line, "code"),
+            message: extract_json_string(line, "message")
+                .unwrap_or_else(|| "daemon inference error".to_string()),
+        })
+    }
+}
+
+pub(crate) fn configure_inference(
+    ipc: &mut IpcClient,
+    req_id: &str,
+    model: Option<String>,
+    sampling: Vec<String>,
+) -> Result<(), InferenceFailure> {
+    let config_id = format!("{req_id}-cfg");
+    ipc.send_request(&Request {
+        id: config_id.clone(),
+        method: Method::SessionConfig,
+        model,
+        prompt: Some(sampling.join(";")),
+        system: None,
+        target_id: Some(req_id.to_string()),
+    })
+    .map_err(|e| InferenceFailure::new(format!("IPC config failed: {e}")))?;
+    let line = read_inference_frame(ipc)?
+        .ok_or_else(|| InferenceFailure::new("no daemon response to session config".to_string()))?;
+    if extract_json_string(&line, "id").as_deref() != Some(&config_id)
+        || oktin_ipc::extract_json_bool(&line, "ok") != Some(true)
+    {
+        return Err(InferenceFailure::new(
+            "invalid daemon session config response".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn begin_inference(
+    ipc: &mut IpcClient,
+    stream: &mut TcpStream,
+    sock_path: &Path,
+    req_id: &str,
+    streaming: bool,
+) -> io::Result<Option<(Option<String>, Option<SseCancelWatcher>)>> {
+    let watcher = streaming.then(|| spawn_sse_cancel_watcher(stream, sock_path, req_id));
+    match await_inference_admission(ipc) {
+        Ok(first) => {
+            if let Some(watcher) = &watcher {
+                watcher.cancel_if_disconnected(sock_path, req_id);
+            }
+            Ok(Some((first, watcher)))
+        }
+        Err(failure) => {
+            if let Some(watcher) = &watcher {
+                watcher.finish();
+            }
+            write_inference_failure(stream, &failure)?;
+            Ok(None)
+        }
+    }
+}
+
+fn read_inference_frame(ipc: &mut IpcClient) -> Result<Option<String>, InferenceFailure> {
+    let line = ipc
+        .read_line()
+        .map_err(|e| InferenceFailure::new(format!("IPC read failed: {e}")))?;
+    if let Some(failure) = line.as_deref().and_then(InferenceFailure::from_frame) {
+        return Err(failure);
+    }
+    Ok(line)
+}
+
+/// A batched daemon signals successful submission with `admitted`. Older
+/// daemons start with a delta or done frame, which must be processed normally.
+pub(crate) fn await_inference_admission(
+    ipc: &mut IpcClient,
+) -> Result<Option<String>, InferenceFailure> {
+    loop {
+        let line = read_inference_frame(ipc)?.ok_or_else(|| {
+            InferenceFailure::new("daemon stream ended before admission".to_string())
+        })?;
+        match extract_json_string(&line, "event").as_deref() {
+            Some("progress") => {
+                if extract_json_string(&line, "stage").as_deref() == Some("admitted") {
+                    return Ok(None);
+                }
+            }
+            Some("delta" | "done" | "cancelled") => return Ok(Some(line)),
+            _ => {
+                return Err(InferenceFailure::new(
+                    "unexpected daemon inference frame".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+pub(crate) fn next_inference_frame(
+    ipc: &mut IpcClient,
+    first: &mut Option<String>,
+) -> Result<Option<String>, InferenceFailure> {
+    loop {
+        let line = if first.is_some() {
+            first.take()
+        } else {
+            read_inference_frame(ipc)?
+        };
+        if line
+            .as_deref()
+            .and_then(|line| extract_json_string(line, "event"))
+            .as_deref()
+            != Some("progress")
+        {
+            return Ok(line);
+        }
+    }
+}
+
+pub(crate) fn write_inference_failure(
+    stream: &mut TcpStream,
+    failure: &InferenceFailure,
+) -> io::Result<()> {
+    let (status, reason, error_type) = match failure.code.as_deref() {
+        Some(
+            "context_length_exceeded"
+            | "duplicate_request"
+            | "unsupported_modality"
+            | "invalid_token",
+        ) => (400, "Bad Request", "invalid_request_error"),
+        Some("busy") => (503, "Service Unavailable", "server_error"),
+        _ => (502, "Bad Gateway", "api_error"),
+    };
+    let code = failure.code.as_deref().unwrap_or("inference_error");
+    let body = format!(
+        "{{\"error\":{{\"message\":\"{}\",\"type\":\"{error_type}\",\"code\":\"{}\"}}}}",
+        oktin_ipc::escape_json(&failure.message),
+        oktin_ipc::escape_json(code)
+    );
+    write_http_response(stream, status, reason, "application/json", body.as_bytes())
 }
 
 pub(crate) fn format_prometheus_metrics(gw: &CommercialGateway) -> String {

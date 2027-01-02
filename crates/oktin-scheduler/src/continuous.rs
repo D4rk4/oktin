@@ -400,6 +400,49 @@ impl ContinuousScheduler {
     }
 }
 
+impl ContinuousSchedulerConfig {
+    /// Plan a mixed step for the live page owner. The owner admits only
+    /// sequences that fit, including partial prompts. A sequence with its
+    /// prompt already cached needs one decode row for its latest prediction.
+    /// No second, speculative copy of page accounting is maintained here.
+    pub fn plan_packed(&self, cached_and_prompt: &[(usize, usize)]) -> Vec<usize> {
+        let mut budget = self.max_num_batched_tokens;
+        let mut rows = vec![0; cached_and_prompt.len()];
+        let live = &cached_and_prompt[..cached_and_prompt.len().min(self.max_num_seqs)];
+        let mut prompts = 0;
+        for (i, &(cached, prompt)) in live.iter().enumerate() {
+            if cached < prompt {
+                prompts += 1;
+            } else if budget > 0 {
+                rows[i] = 1;
+                budget -= 1;
+            }
+        }
+        for (i, &(cached, prompt)) in live.iter().enumerate() {
+            if cached < prompt {
+                rows[i] = (prompt - cached).min(budget.div_ceil(prompts));
+                budget -= rows[i];
+                prompts -= 1;
+            }
+        }
+        rows
+    }
+}
+
+#[test]
+fn packed_step_keeps_decoding_while_admitting_chunked_prompts() {
+    let cfg = ContinuousSchedulerConfig {
+        max_num_seqs: 3,
+        max_num_batched_tokens: 6,
+        max_queue_depth: 2,
+        total_kv_blocks: 16,
+        block_size: 4,
+    };
+    assert_eq!(cfg.plan_packed(&[(0, 8), (2, 2), (0, 4)]), vec![3, 1, 2]);
+    assert_eq!(cfg.plan_packed(&[(0, 1), (3, 3), (0, 8)]), vec![1, 1, 4]);
+    assert_eq!(cfg.plan_packed(&[(1, 1), (3, 3)]), vec![1, 1]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

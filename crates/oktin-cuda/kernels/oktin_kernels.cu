@@ -8029,3 +8029,189 @@ int oktin_launch_deltanet_recurrent_step_f32(
 }
 
 } // extern "C"
+
+// Paged KV cache. Each row has an independent logical position and physical write
+// slot. Rows belonging to one sequence share a block table, but causal visibility
+// ends at that row's own position, including during mixed prefill/decode batches.
+__global__ void kernel_rope_kv_append_paged(
+    float* q, float* k, const float* v, void* k_cache, void* v_cache,
+    float* k_scales, float* v_scales, const float* inv_freq,
+    const int* positions, const int* slots, int rows, int num_heads,
+    int num_kv_heads, int head_dim, int rotary_dim,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
+    float rms_eps, int mode
+) {
+    __shared__ float s_norm[8], s_max_k[8], s_max_v[8];
+    const int b = blockIdx.x, row = blockIdx.y, idx = threadIdx.x;
+    const int half = head_dim / 2;
+    if (row >= rows || idx >= half) return;
+    const int rhalf = (rotary_dim > 0 && rotary_dim < head_dim) ? rotary_dim / 2 : half;
+    int i0, i1;
+    float sn = 0.0f, cs = 1.0f;
+    if (idx < rhalf) {
+        i0 = idx; i1 = idx + rhalf;
+        __sincosf((float)positions[row] * __ldg(&inv_freq[idx]), &sn, &cs);
+    } else {
+        i0 = 2 * rhalf + idx - rhalf;
+        i1 = i0 + half - rhalf;
+    }
+    if (b < num_heads) {
+        float* qh = q + ((size_t)row * num_heads + b) * head_dim;
+        float x0 = qh[i0], x1 = qh[i1];
+        oktin_head_rmsnorm_pair(x0, x1, i0, i1, q_norm_w, rms_eps, s_norm, idx, head_dim);
+        qh[i0] = x0 * cs - x1 * sn;
+        qh[i1] = x1 * cs + x0 * sn;
+        return;
+    }
+    const int kh = b - num_heads;
+    float* kp = k + ((size_t)row * num_kv_heads + kh) * head_dim;
+    const float* vp = v + ((size_t)row * num_kv_heads + kh) * head_dim;
+    float x0 = kp[i0], x1 = kp[i1];
+    oktin_head_rmsnorm_pair(x0, x1, i0, i1, k_norm_w, rms_eps, s_norm, idx, head_dim);
+    const float r0 = x0 * cs - x1 * sn, r1 = x1 * cs + x0 * sn;
+    kp[i0] = r0; kp[i1] = r1;
+    const size_t base = ((size_t)slots[row] * num_kv_heads + kh) * head_dim;
+    if (mode == 0) {
+        __nv_bfloat16* kc = (__nv_bfloat16*)k_cache;
+        __nv_bfloat16* vc = (__nv_bfloat16*)v_cache;
+        kc[base + i0] = oktin_f32_to_bf16(r0); kc[base + i1] = oktin_f32_to_bf16(r1);
+        vc[base + i0] = oktin_f32_to_bf16(vp[i0]); vc[base + i1] = oktin_f32_to_bf16(vp[i1]);
+        return;
+    }
+    const float v0 = mode == 2 ? vp[idx] : vp[i0];
+    const float v1 = mode == 2 ? vp[idx + half] : vp[i1];
+    const float km = block_reduce_max_abs_kv(fmaxf(fabsf(r0), fabsf(r1)), s_max_k, idx, half);
+    const float vm = block_reduce_max_abs_kv(fmaxf(fabsf(v0), fabsf(v1)), s_max_v, idx, half);
+    const float iks = km > 0 ? 127.0f / km : 0.0f;
+    const float vmax = mode == 2 ? 7.0f : 127.0f;
+    const float ivs = vm > 0 ? vmax / vm : 0.0f;
+    int8_t* kc = (int8_t*)k_cache;
+    kc[base + i0] = (int8_t)max(-127, min(127, __float2int_rn(r0 * iks)));
+    kc[base + i1] = (int8_t)max(-127, min(127, __float2int_rn(r1 * iks)));
+    if (mode == 1) {
+        int8_t* vc = (int8_t*)v_cache;
+        vc[base + i0] = (int8_t)max(-127, min(127, __float2int_rn(v0 * ivs)));
+        vc[base + i1] = (int8_t)max(-127, min(127, __float2int_rn(v1 * ivs)));
+    } else {
+        int a = max(-8, min(7, __float2int_rn(v0 * ivs))) + 8;
+        int b4 = max(-8, min(7, __float2int_rn(v1 * ivs))) + 8;
+        ((uint8_t*)v_cache)[base / 2 + idx] = (uint8_t)(a | (b4 << 4));
+    }
+    if (idx == 0) {
+        const size_t s = (size_t)slots[row] * num_kv_heads + kh;
+        k_scales[s] = km / 127.0f;
+        v_scales[s] = vm / vmax;
+    }
+}
+
+__global__ void kernel_gqa_attention_kv_paged(
+    const float* q, const void* k_cache, const void* v_cache,
+    const float* k_scales, const float* v_scales, float* out,
+    const int* positions, const int* seq_indices, const int* table_offsets,
+    const int* pages, int block_size, int rows, int num_heads,
+    int num_kv_heads, int head_dim, float scale, int mode
+) {
+    constexpr int WARPS = 8, ITEMS = 8;
+    const int h = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    if (row >= rows || h >= num_heads) return;
+    const int warp = tid / 32, lane = tid % 32;
+    const int kh = h / (num_heads / num_kv_heads);
+    const int seq = seq_indices[row];
+    const float* qh = q + ((size_t)row * num_heads + h) * head_dim;
+    float qr[ITEMS], acc[ITEMS];
+    int n = 0;
+    for (int d = lane; d < head_dim; d += 32) { qr[n] = __ldg(&qh[d]); acc[n++] = 0.0f; }
+    float mx = -1e30f, sum = 0.0f;
+    for (int t = warp; t <= positions[row]; t += WARPS) {
+        const int slot = pages[table_offsets[seq] + t / block_size] * block_size + t % block_size;
+        const size_t base = ((size_t)slot * num_kv_heads + kh) * head_dim;
+        const size_t si = (size_t)slot * num_kv_heads + kh;
+        const float ks = mode ? __ldg(&k_scales[si]) : 1.0f;
+        const float vs = mode ? __ldg(&v_scales[si]) : 1.0f;
+        float dot = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            int d = lane + i * 32;
+            float kval = mode ? (float)__ldg(&((const int8_t*)k_cache)[base + d]) * ks
+                              : oktin_bf16_to_f32(__ldg(&((const __nv_bfloat16*)k_cache)[base + d]));
+            dot = fmaf(qr[i], kval, dot);
+        }
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        const float score = dot * scale;
+        const float next = fmaxf(mx, score);
+        const float old = sum > 0.0f ? __expf(mx - next) : 0.0f;
+        const float cur = __expf(score - next);
+        for (int i = 0; i < n; ++i) {
+            const int d = lane + i * 32;
+            float val;
+            if (mode == 0) val = oktin_bf16_to_f32(__ldg(&((const __nv_bfloat16*)v_cache)[base + d]));
+            else if (mode == 1) val = (float)__ldg(&((const int8_t*)v_cache)[base + d]) * vs;
+            else {
+                int packed = __ldg(&((const uint8_t*)v_cache)[base / 2 + d % (head_dim / 2)]);
+                val = (float)(((d < head_dim / 2 ? packed : packed >> 4) & 15) - 8) * vs;
+            }
+            acc[i] = fmaf(cur, val, acc[i] * old);
+        }
+        sum = fmaf(sum, old, cur); mx = next;
+    }
+    __shared__ float sm[WARPS], ss[WARPS], sa[WARPS][256];
+    if (lane == 0) { sm[warp] = mx; ss[warp] = sum; }
+    for (int i = 0; i < n; ++i) sa[warp][lane + i * 32] = acc[i];
+    __syncthreads();
+    if (tid < head_dim) {
+        float all_max = -1e30f, all_sum = 0.0f, all_acc = 0.0f;
+        for (int w = 0; w < WARPS; ++w) if (ss[w] > 0.0f) all_max = fmaxf(all_max, sm[w]);
+        for (int w = 0; w < WARPS; ++w) if (ss[w] > 0.0f) {
+            float alpha = __expf(sm[w] - all_max);
+            all_sum += ss[w] * alpha; all_acc += sa[w][tid] * alpha;
+        }
+        out[((size_t)row * num_heads + h) * head_dim + tid] = all_sum > 0.0f ? all_acc / all_sum : 0.0f;
+    }
+}
+
+extern "C" int oktin_rope_kv_append_paged(
+    float* q, float* k, const float* v, void* kc, void* vc, float* ks, float* vs,
+    const float* inv, const int* positions, const int* slots, int rows, int heads,
+    int kv_heads, int dim, int rotary_dim, const void* qn, const void* kn, float eps, int mode
+) {
+    if (rows == 0) return 0;
+    if (!q || !k || !v || !kc || !vc || !inv || !positions || !slots || rows < 0 || rows > 65535 ||
+        heads <= 0 || kv_heads <= 0 || heads % kv_heads || dim <= 0 || dim > 256 || dim % 2 ||
+        mode < 0 || mode > 2 || (mode && (!ks || !vs))) return -1;
+    dim3 grid(heads + kv_heads, rows);
+    kernel_rope_kv_append_paged<<<grid, dim / 2, 0, decode_stream()>>>(q, k, v, kc, vc, ks, vs,
+        inv, positions, slots, rows, heads, kv_heads, dim, rotary_dim,
+        (const __nv_bfloat16*)qn, (const __nv_bfloat16*)kn, eps, mode);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int oktin_gqa_attention_kv_paged(
+    const float* q, const void* kc, const void* vc, const float* ks, const float* vs, float* out,
+    const int* positions, const int* seqs, const int* offsets, const int* pages, int block_size,
+    int rows, int heads, int kv_heads, int dim, float scale, int mode
+) {
+    if (rows == 0) return 0;
+    if (!q || !kc || !vc || !out || !positions || !seqs || !offsets || !pages || block_size <= 0 ||
+        rows < 0 || rows > 65535 || heads <= 0 || kv_heads <= 0 || heads % kv_heads ||
+        dim <= 0 || dim > 256 || dim % 2 || mode < 0 || mode > 2 || (mode && (!ks || !vs))) return -1;
+    dim3 grid(heads, rows);
+    kernel_gqa_attention_kv_paged<<<grid, 256, 0, decode_stream()>>>(q, kc, vc, ks, vs, out,
+        positions, seqs, offsets, pages, block_size, rows, heads, kv_heads, dim, scale, mode);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int oktin_cuda_zero_async(void* ptr, size_t bytes, void* stream) {
+    return (int)cudaMemsetAsync(ptr, 0, bytes, (cudaStream_t)stream);
+}
+
+__global__ void kernel_gather_f32_rows(const float* src, float* dst, const int* rows, int count, int width) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)count * width;
+    if (i < total) dst[i] = src[(size_t)rows[i / width] * width + i % width];
+}
+extern "C" int oktin_gather_f32_rows(const float* src, float* dst, const int* rows, int count, int width) {
+    if (!src || !dst || !rows || count <= 0 || width <= 0) return -1;
+    size_t total = (size_t)count * width;
+    if (total > (size_t)INT_MAX) return -1;
+    kernel_gather_f32_rows<<<(unsigned)((total + 255) / 256), 256, 0, decode_stream()>>>(src, dst, rows, count, width);
+    return (int)cudaGetLastError();
+}

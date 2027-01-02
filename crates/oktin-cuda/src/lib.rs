@@ -238,6 +238,9 @@ impl CudaDeviceInfo {
                     let _ =
                         unsafe { ffi::oktin_cuda_mem_info_device(dev, &mut free_b, &mut total_b) };
                     let smi = smi_list.get(dev as usize);
+                    // Jetson exposes shared memory as N/A (parsed as zero) in
+                    // nvidia-smi. Use the CUDA runtime memory pair in this case.
+                    let memory = smi.filter(|s| s.1 > 0);
                     let name = smi
                         .map(|s| s.0.clone())
                         .unwrap_or_else(|| format!("NVIDIA CUDA GPU {dev}"));
@@ -249,8 +252,8 @@ impl CudaDeviceInfo {
                         device_id: dev,
                         available: true,
                         name,
-                        total_vram_mb: smi.map(|s| s.1).unwrap_or((total_b / (1024 * 1024)) as u64),
-                        free_vram_mb: smi.map(|s| s.2).unwrap_or((free_b / (1024 * 1024)) as u64),
+                        total_vram_mb: memory.map(|s| s.1).unwrap_or((total_b >> 20) as u64),
+                        free_vram_mb: memory.map(|s| s.2).unwrap_or((free_b >> 20) as u64),
                         driver_version: smi
                             .map(|s| s.3.clone())
                             .unwrap_or_else(|| "unknown".to_string()),

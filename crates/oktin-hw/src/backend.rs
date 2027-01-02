@@ -373,7 +373,15 @@ mod tests {
         assert_eq!(BackendKind::parse("rocm"), Some(BackendKind::Rocm));
         assert!(BackendKind::Cpu.is_supported_on_current_host(false));
         assert!(BackendKind::Cuda.is_supported_on_current_host(true));
-        assert!(!BackendKind::Metal.is_supported_on_current_host(true));
+        let metal_available = cfg!(target_os = "macos") && MetalPreflight::detect().available;
+        assert_eq!(
+            BackendKind::Metal.is_supported_on_current_host(false),
+            metal_available
+        );
+        assert_eq!(
+            BackendKind::Metal.is_supported_on_current_host(true),
+            metal_available
+        );
         assert!(
             BackendKind::Metal
                 .unsupported_reason(true)

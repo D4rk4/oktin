@@ -102,6 +102,10 @@ Aliases take precedence over matching daemon IDs. The list and detail routes exp
 
 ---
 
+#### Continuous batching and PagedAttention
+
+For resident text models, run `oktin serve --model qwen3-1.7b --device gpu --quant q4 --max-num-seqs 4 --max-model-len 8192` and start Edge as above. The default pool holds four full contexts in this example. Use `--kv-cache-tokens` to set a smaller shared pool. See [capacity planning, supported backends and tests](docs/CONTINUOUS_BATCHING.md).
+
 #### Dedicated JSON workers and screenshot grounding
 
 Use `oktin-edge --bind 127.0.0.1:8081 --no-auth-loopback --socket /tmp/oktin-point/point.sock --worker-bin /path/to/owl-point` for a dedicated worker. Edge starts the program with `OKTIN_WORKER_SOCKET` set to the same private path. For a separately supervised worker use `--worker` with `--socket` instead. Give each worker a distinct socket in a private runtime directory.

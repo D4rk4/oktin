@@ -49,6 +49,16 @@ fn detect_active_gpu_banner() -> (bool, String, u64) {
     (false, "None".to_string(), 0)
 }
 
+fn invalid_batch_config<T>(message: String) -> T {
+    oktin_log!(
+        LogLevel::Error,
+        "oktin-daemon",
+        "invalid_batch_config",
+        "{message}"
+    );
+    process::exit(1)
+}
+
 fn cmd_up(args: &[String]) {
     let zdr = parse_zdr_policy(args);
     let socket_path = parse_flag_value(args, "--socket")
@@ -120,10 +130,12 @@ fn cmd_up(args: &[String]) {
             _ => {}
         }
     }
-    let parallel_slots: usize = parse_flag_value(args, "--parallel")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, 16);
+    let batch_options = oktin_daemon::batching::BatchOptions::parse(
+        args,
+        std::env::var("OKTIN_MAX_CONCURRENT").ok().as_deref(),
+    )
+    .unwrap_or_else(invalid_batch_config);
+    let explicit_ctx = batch_options.context;
     let governor_mode = parse_flag_value(args, "--mode")
         .as_deref()
         .and_then(oktin_hw::governor::GovernorMode::parse)
@@ -156,13 +168,6 @@ fn cmd_up(args: &[String]) {
         process::exit(1);
     }
     let speculative_k = speculation.lookahead.unwrap_or(4).clamp(1, 8);
-    let explicit_ctx = match oktin_daemon::parse_ctx_flag(args, &serve_value_flags) {
-        Ok(c) => c,
-        Err(msg) => {
-            oktin_log!(LogLevel::Error, "oktin-daemon", "invalid_ctx", "{msg}");
-            process::exit(1);
-        }
-    };
     let mut loaded_max_seq: Option<usize> = None;
     let explicit_kv_quant_str =
         parse_flag_value(args, "--kv-quant").or_else(|| std::env::var("OKTIN_KV_QUANT").ok());
@@ -331,6 +336,47 @@ fn cmd_up(args: &[String]) {
         );
     }
 
+    let use_paging = batch_options.enabled;
+    let default_context = if cfg!(feature = "cuda")
+        && device_mode != DeviceMode::Cpu
+        && matches!(quant_policy, oktin_core::cpu_engine::CpuQuantPolicy::Bf16)
+    {
+        1024
+    } else {
+        2048
+    };
+    let batch = if use_paging {
+        if speculation.ngram || speculation.draft.is_some() {
+            invalid_batch_config::<()>(
+                "speculative decoding is not supported with paged batching".into(),
+            );
+        }
+        let model_limit = model
+            .as_ref()
+            .and_then(|m| m.metadata().max_position_embeddings)
+            .map(|n| n as usize)
+            .filter(|n| *n > 0);
+        let cfg = batch_options
+            .resolve(default_context.min(model_limit.unwrap_or(default_context)))
+            .unwrap_or_else(invalid_batch_config);
+        if device_mode != DeviceMode::Cpu && cfg.scheduler.max_num_batched_tokens > 65535 {
+            invalid_batch_config::<()>(
+                "CUDA supports at most 65535 packed rows per step; reduce --max-num-batched-tokens"
+                    .into(),
+            );
+        }
+        if let Some(max) = model_limit
+            && cfg.max_model_len > max
+        {
+            invalid_batch_config::<()>(format!(
+                "context {} exceeds model maximum {}",
+                cfg.max_model_len, max
+            ));
+        }
+        Some(cfg)
+    } else {
+        None
+    };
     let mut raw_state = DaemonState::with_loader(profile, model, tokenizer, model_name);
     raw_state.set_zdr_policy(zdr);
     raw_state.shed_noise = shed_noise;
@@ -351,8 +397,6 @@ fn cmd_up(args: &[String]) {
         zdr.allow_prefix_cache
     );
     println!("Elastic Governor   : {governor_mode} (background monitor active)");
-    println!("Parallel Slots     : {parallel_slots} (BatchScheduler RAII active)");
-    let _ = state.batch_scheduler.stats();
 
     if device_mode == DeviceMode::Cpu
         && let Some(ref loader) = state.model
@@ -389,7 +433,10 @@ fn cmd_up(args: &[String]) {
             );
         }
         let label = quant_policy.label();
-        let cpu_max_seq = oktin_daemon::resolve_max_seq(explicit_ctx, 2048);
+        let cpu_max_seq = batch.map_or_else(
+            || oktin_daemon::resolve_max_seq(explicit_ctx, 2048),
+            |b| b.capacity(),
+        );
         if let Some(req) = explicit_ctx
             && let Some(model_max) = loader.metadata().max_position_embeddings
             && req > model_max as usize
@@ -467,7 +514,10 @@ fn cmd_up(args: &[String]) {
         }
         let label = if use_q4 { "Q4_G64 (in-situ)" } else { "BF16" };
         let total_layers = loader.metadata().layer_count as usize;
-        let max_seq = oktin_daemon::resolve_max_seq(explicit_ctx, if use_q4 { 2048 } else { 1024 });
+        let max_seq = batch.map_or_else(
+            || oktin_daemon::resolve_max_seq(explicit_ctx, if use_q4 { 2048 } else { 1024 }),
+            |b| b.capacity(),
+        );
         if let Some(req) = explicit_ctx
             && let Some(model_max) = loader.metadata().max_position_embeddings
             && req > model_max as usize
@@ -735,6 +785,30 @@ fn cmd_up(args: &[String]) {
                 "Requested GPU execution, but no compiled GPU runtime loaded the model; running on CPU fallback."
             );
         }
+    }
+
+    if let Some(cfg) = batch {
+        state
+            .start_batching(cfg)
+            .unwrap_or_else(invalid_batch_config);
+        loaded_max_seq = Some(cfg.max_model_len);
+        let sc = cfg.scheduler;
+        println!(
+            "PagedAttention     : {} sequences, context {}, {} tokens/step, queue {}",
+            sc.max_num_seqs, cfg.max_model_len, sc.max_num_batched_tokens, sc.max_queue_depth
+        );
+        println!(
+            "Shared KV cache    : {} tokens ({} blocks of {}), {} simultaneous full contexts",
+            cfg.capacity(),
+            sc.total_kv_blocks,
+            sc.block_size,
+            (sc.total_kv_blocks / cfg.max_model_len.div_ceil(sc.block_size)).min(sc.max_num_seqs)
+        );
+    }
+    if let Some(limit) = loaded_max_seq {
+        state
+            .model_context
+            .store(limit, std::sync::atomic::Ordering::Release);
     }
 
     let server = match IpcServer::bind_at(&socket_path) {
@@ -1201,6 +1275,8 @@ fn stream_prompt(
     prompt: &str,
     opts: RunOutputOpts<'_>,
 ) -> bool {
+    // Cancellation targets must be unambiguous across concurrent CLI processes.
+    let req_id = format!("{}-{req_id}", process::id());
     if let Err(err) = client.send_request(&Request {
         id: req_id.to_string(),
         method: Method::InferStream,
@@ -1281,6 +1357,7 @@ fn stream_prompt(
         };
     while let Ok(Some(line)) = client.read_line() {
         match extract_json_string(&line, "event").as_deref() {
+            Some("progress") => continue,
             Some("delta") => {
                 if let Some(text) = extract_json_string(&line, "text") {
                     if opts.json_stream {

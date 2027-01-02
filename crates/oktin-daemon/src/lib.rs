@@ -1,5 +1,6 @@
 pub const DISPLAY_VERSION: &str = env!("OKTIN_DISPLAY_VERSION");
 
+pub mod batching;
 pub mod calibrate;
 pub mod cold_load;
 pub mod cuda_loader;
@@ -407,15 +408,17 @@ pub struct DaemonState {
     pub json_mode: AtomicBool,
     pub speculative_ngram: AtomicBool,
     pub speculative_k: AtomicUsize,
-    pub pending_session_configs: Mutex<HashMap<String, String>>,
+    pending_session_configs: Mutex<HashMap<(u64, String), String>>,
     pub governor_mode: Mutex<oktin_hw::governor::GovernorMode>,
     pub live_prefill_chunk: AtomicUsize,
     pub live_yield_ms: AtomicU64,
     pub live_trim_level: AtomicU8,
-    pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_requests: Mutex<HashMap<String, (u64, Arc<AtomicBool>)>>,
     pub batch_scheduler: BatchScheduler,
     pub continuous_scheduler: Mutex<oktin_scheduler::continuous::ContinuousScheduler>,
     pub next_seq_id: AtomicU64,
+    pub model_context: AtomicUsize,
+    pub batching: std::sync::OnceLock<batching::BatchService>,
     pub profiles: Mutex<profiles::ModelProfileRegistry>,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
     pub zdr: ZdrPolicy,
@@ -452,13 +455,6 @@ impl DaemonState {
         let initial_mode = oktin_hw::governor::GovernorMode::Auto;
         let initial_plan =
             oktin_hw::governor::sample_live_plan(initial_mode, profile.memory.total_mb);
-        // Default to 1 because resident engines share a single mutable KV cache and
-        // sampling config per daemon instance; callers may opt into 2..=16 explicitly.
-        let max_concurrent = std::env::var("OKTIN_MAX_CONCURRENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 16))
-            .unwrap_or(1);
         let mut profile_registry = profiles::ModelProfileRegistry::default();
         if let Some(cfg_path) = std::env::var_os("OKTIN_PROFILES_FILE")
             .filter(|s| !s.is_empty())
@@ -491,11 +487,11 @@ impl DaemonState {
             live_yield_ms: AtomicU64::new(initial_plan.yield_ms),
             live_trim_level: AtomicU8::new(initial_plan.trim_level.as_u8()),
             active_requests: Mutex::new(HashMap::new()),
-            batch_scheduler: BatchScheduler::new(max_concurrent, 32),
+            batch_scheduler: BatchScheduler::new(1, 32),
             continuous_scheduler: Mutex::new(
                 oktin_scheduler::continuous::ContinuousScheduler::new(
                     oktin_scheduler::continuous::ContinuousSchedulerConfig {
-                        max_num_seqs: max_concurrent,
+                        max_num_seqs: 1,
                         max_num_batched_tokens: 2048,
                         max_queue_depth: 32,
                         total_kv_blocks: 256,
@@ -504,6 +500,8 @@ impl DaemonState {
                 ),
             ),
             next_seq_id: AtomicU64::new(1),
+            batching: std::sync::OnceLock::new(),
+            model_context: AtomicUsize::new(0),
             profiles: Mutex::new(profile_registry),
             arch_desc,
             zdr: ZdrPolicy::strict(),
@@ -668,6 +666,9 @@ impl DaemonState {
                     && last_auto_trim.elapsed() >= Duration::from_secs(5)
                 {
                     last_auto_trim = Instant::now();
+                    if let Some(batch) = state.batching.get() {
+                        drop(batch.request_trim());
+                    }
                     #[cfg(feature = "cuda")]
                     {
                         let mut freed = 0usize;
@@ -752,7 +753,10 @@ impl DaemonState {
             let meta = m.metadata();
             list.push(ModelDescriptor {
                 id: self.model_name.clone(),
-                context_len: meta.max_position_embeddings.unwrap_or(2048),
+                context_len: match self.model_context.load(Ordering::Acquire) {
+                    0 => meta.max_position_embeddings.unwrap_or(2048),
+                    n => n as u32,
+                },
                 quantization: meta
                     .quantization_method
                     .clone()
@@ -771,12 +775,14 @@ impl DaemonState {
         list
     }
 
-    fn register_request(&self, id: &str) -> Arc<AtomicBool> {
+    fn register_request(&self, id: &str, session_key: u64) -> Option<Arc<AtomicBool>> {
+        let mut map = self.active_requests.lock().ok()?;
+        let std::collections::hash_map::Entry::Vacant(slot) = map.entry(id.to_owned()) else {
+            return None;
+        };
         let flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut map) = self.active_requests.lock() {
-            map.insert(id.to_string(), Arc::clone(&flag));
-        }
-        flag
+        slot.insert((session_key, Arc::clone(&flag)));
+        Some(flag)
     }
 
     fn unregister_request(&self, id: &str) {
@@ -787,7 +793,7 @@ impl DaemonState {
 
     fn cancel_request(&self, target_id: &str) -> bool {
         if let Ok(map) = self.active_requests.lock()
-            && let Some(flag) = map.get(target_id)
+            && let Some((_, flag)) = map.get(target_id)
         {
             flag.store(true, Ordering::SeqCst);
             return true;
@@ -1173,6 +1179,9 @@ pub fn handle_connection(stream: IpcStream, state: Arc<DaemonState>) {
             }
             Err(_) => break,
         }
+    }
+    if let Ok(mut map) = state.pending_session_configs.lock() {
+        map.retain(|(session, _), _| *session != session_key);
     }
 }
 

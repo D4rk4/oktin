@@ -144,19 +144,6 @@ unsafe extern "C" {
     ) -> i32;
     pub(super) fn oktin_add_bf16_bias(d_dst: *mut f32, d_bias_bf16: *const c_void, n: i32) -> i32;
     pub(super) fn oktin_add_inplace_f32(d_a: *mut f32, d_b: *const f32, n: i32) -> i32;
-    pub(super) fn oktin_rope_apply(
-        d_vec: *mut f32,
-        num_heads: i32,
-        head_dim: i32,
-        pos: i32,
-        theta: f32,
-    ) -> i32;
-    pub(super) fn oktin_kv_append_bf16(
-        d_cache_bf16: *mut c_void,
-        d_src: *const f32,
-        pos: i32,
-        kv_dim: i32,
-    ) -> i32;
     pub(super) fn oktin_gqa_attention_kv_bf16(
         d_q: *const f32,
         d_k_cache_bf16: *const c_void,

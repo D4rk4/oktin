@@ -281,7 +281,7 @@ pub unsafe extern "C" fn oktin_engine_stats_json(
             let bytes = json.as_bytes();
             if !out_buf.is_null() && out_cap > 0 {
                 let copy_len = bytes.len().min(out_cap - 1);
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, copy_len);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy_len);
                 *out_buf.add(copy_len) = 0;
             }
             bytes.len()

@@ -32,6 +32,18 @@ pub(crate) fn dispatch_request(
             let _ = write_ndjson_line(writer, &format_models_list(&req.id, &models));
         }
         Method::SessionClear => {
+            if let Ok(mut map) = state.pending_session_configs.lock() {
+                map.retain(|(session, _), _| *session != session_key);
+            }
+            if state.batching.get().is_some()
+                && let Ok(active) = state.active_requests.lock()
+            {
+                for (session, flag) in active.values() {
+                    if *session == session_key {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+            }
             if let Ok(mut rp) = state.resident_prefix.lock() {
                 rp.invalidate_session(session_key);
             }
@@ -64,7 +76,11 @@ pub(crate) fn dispatch_request(
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
         }
         Method::Trim => {
-            let mut reclaimed_bytes = 0usize;
+            let mut reclaimed_bytes = state
+                .batching
+                .get()
+                .map(|b| *b.request_trim().wait())
+                .unwrap_or(0);
             if let Ok(mut rp) = state.resident_prefix.lock() {
                 rp.clear_all();
             }
@@ -157,17 +173,23 @@ pub(crate) fn dispatch_request(
             );
         }
         Method::SessionConfig => {
-            if let Some(tid) = req.target_id.as_deref().filter(|s| !s.is_empty())
-                && let Some(spec) = req.prompt.as_deref()
-            {
-                if let Ok(mut map) = state.pending_session_configs.lock() {
-                    if map.len() >= 256
-                        && let Some(evict_key) = map.keys().next().cloned()
-                    {
-                        map.remove(&evict_key);
-                    }
-                    map.insert(tid.to_string(), spec.to_string());
+            let tid = req.target_id.as_deref().unwrap_or("");
+            if !tid.is_empty() || state.batching.get().is_some() {
+                let key = (session_key, tid.to_string());
+                let mut map = state
+                    .pending_session_configs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !map.contains_key(&key) && map.len() >= 256 {
+                    drop(map);
+                    let _ = write_ndjson_line(
+                        writer,
+                        &format_error(&req.id, "busy", "too many pending request configurations"),
+                    );
+                    return;
                 }
+                map.insert(key, req.prompt.unwrap_or_default());
+                drop(map);
                 let _ = write_ndjson_line(writer, &format_pong(&req.id));
                 return;
             }
@@ -246,7 +268,17 @@ pub(crate) fn dispatch_request(
             };
             let prompt: &str = _shed_prompt_guard.0.as_deref().unwrap_or(raw_prompt);
 
-            let cancel_flag = state.register_request(&req.id);
+            let Some(cancel_flag) = state.register_request(&req.id, session_key) else {
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(
+                        &req.id,
+                        "duplicate_request",
+                        "request ID is already running",
+                    ),
+                );
+                return;
+            };
             let started = Instant::now();
             // Resolve alias/profile overrides without holding the mutex during inference.
             let profile_key = req.model.as_deref().unwrap_or(&state.model_name);
@@ -256,41 +288,30 @@ pub(crate) fn dispatch_request(
                 .ok()
                 .map(|mut reg| reg.resolve(profile_key).overrides)
                 .unwrap_or_default();
-            let per_req_spec = state
-                .pending_session_configs
-                .lock()
-                .ok()
-                .and_then(|mut m| m.remove(&req.id));
+            let per_req_spec = state.pending_session_configs.lock().ok().and_then(|mut m| {
+                m.remove(&(session_key, req.id.clone()))
+                    .or_else(|| m.remove(&(session_key, String::new())))
+            });
+            if state.batching.get().is_some() && prompt.contains("[image:data:image/") {
+                state.unregister_request(&req.id);
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(
+                        &req.id,
+                        "unsupported_modality",
+                        "paged batching accepts text only",
+                    ),
+                );
+                return;
+            }
             let mut default_cfg = oktin_core::cpu_engine::SamplingConfig::default();
             if let Some(n) = std::env::var("OKTIN_MAX_TOKENS")
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .filter(|&v| v > 0)
             {
-                default_cfg.max_tokens = n.clamp(1, 2048);
+                default_cfg.max_tokens = n;
             }
-            let profile_base_cfg = apply_profile_overrides(default_cfg, &profile_overrides);
-            let (effective_cfg, req_json_mode) = if let Some(spec) = per_req_spec {
-                parse_sampling_spec_with_base(&spec, profile_base_cfg)
-            } else {
-                (profile_base_cfg, None)
-            };
-            let effective_max_tokens = effective_cfg.max_tokens.clamp(1, 2048);
-            // Acquire a scheduler slot (blocks on Condvar until admitted; RAII release on exit/cancel/panic).
-            let _slot_guard = match state.batch_scheduler.acquire_slot(BatchTicket {
-                request_id: req.id.clone(),
-                tenant_id: "local".to_string(),
-                prompt_tokens: prompt.len().div_ceil(4),
-                max_new_tokens: effective_max_tokens,
-            }) {
-                Ok(g) => g,
-                Err(reason) => {
-                    state.unregister_request(&req.id);
-                    let _ = write_ndjson_line(writer, &format_error(&req.id, "busy", reason));
-                    return;
-                }
-            };
-
             let sys = req.system.as_deref().filter(|s| !s.is_empty()).or_else(|| {
                 profile_overrides
                     .system_hint
@@ -376,8 +397,89 @@ pub(crate) fn dispatch_request(
                 ZeroizeU32Guard(token_ids, state.zdr.mode != ZdrMode::Standard)
             };
             let token_ids: &[u32] = &_token_ids_guard;
+
+            // Only defaults shrink to the remaining context. Parse explicit
+            // request limits once, after that adjustment, and validate on submit.
+            let mut base_cfg = apply_profile_overrides(default_cfg, &profile_overrides);
+            if let Some(service) = state.batching.get() {
+                base_cfg.max_tokens = base_cfg
+                    .max_tokens
+                    .min(service.config.max_model_len.saturating_sub(token_ids.len()));
+            }
+            let (effective_cfg, req_json_mode) = parse_sampling_spec_with_base(
+                per_req_spec.as_deref().unwrap_or_default(),
+                base_cfg,
+            );
+            let role_end = state.arch_desc.chat_role_end;
+            let eos_id = state
+                .tokenizer
+                .as_ref()
+                .and_then(|t| {
+                    (!role_end.is_empty())
+                        .then(|| t.encode_special(role_end))
+                        .flatten()
+                        .or_else(|| t.encode_special("<|im_end|>"))
+                        .or_else(|| t.eos_token_id())
+                })
+                .or_else(|| {
+                    state
+                        .model
+                        .as_ref()
+                        .and_then(|loader| loader.metadata().eos_token_id)
+                });
+
+            if let Some(service) = state.batching.get() {
+                if let Some(vocab) = state
+                    .model
+                    .as_ref()
+                    .map(|m| m.metadata().vocab_size)
+                    .filter(|n| *n > 0)
+                    && token_ids.iter().any(|id| *id as usize >= vocab as usize)
+                {
+                    state.unregister_request(&req.id);
+                    let _ = write_ndjson_line(
+                        writer,
+                        &format_error(&req.id, "invalid_token", "token exceeds model vocabulary"),
+                    );
+                    return;
+                }
+                let json = req_json_mode
+                    .unwrap_or(false)
+                    .then(oktin_core::grammar::JsonConstraint::object);
+                match service.submit(token_ids, effective_cfg, eos_id, cancel_flag) {
+                    Ok(stream) => stream.emit(
+                        state,
+                        writer,
+                        &req.id,
+                        StreamEmitter::new(json),
+                        token_ids.len(),
+                        started,
+                    ),
+                    Err((code, reason)) => {
+                        let _ = write_ndjson_line(writer, &format_error(&req.id, code, &reason));
+                    }
+                }
+                state.unregister_request(&req.id);
+                return;
+            }
+
+            let effective_max_tokens = effective_cfg.max_tokens.clamp(1, 2048);
             let mut continuous_guard =
                 state.admit_continuous_seq(token_ids.len(), effective_max_tokens);
+            // Acquire a scheduler slot (blocks on Condvar until admitted; RAII release on exit/cancel/panic).
+            let _slot_guard = match state.batch_scheduler.acquire_slot(BatchTicket {
+                request_id: req.id.clone(),
+                tenant_id: "local".to_string(),
+                prompt_tokens: token_ids.len(),
+                max_new_tokens: effective_max_tokens,
+            }) {
+                Ok(g) => g,
+                Err(reason) => {
+                    state.unregister_request(&req.id);
+                    let _ = write_ndjson_line(writer, &format_error(&req.id, "busy", reason));
+                    return;
+                }
+            };
 
             if let Some(loader) = &state.model {
                 // On macOS, pthread QoS is per-thread; apply active governor QoS on this
@@ -399,19 +501,6 @@ pub(crate) fn dispatch_request(
                 let json_constraint =
                     use_json_mode.then(oktin_core::grammar::JsonConstraint::object);
                 let mut emitter = StreamEmitter::new(json_constraint);
-                let role_end = state.arch_desc.chat_role_end;
-                let eos_id = state
-                    .tokenizer
-                    .as_ref()
-                    .and_then(|t| {
-                        (!role_end.is_empty())
-                            .then(|| t.encode_special(role_end))
-                            .flatten()
-                            .or_else(|| t.encode_special("<|im_end|>"))
-                            .or_else(|| t.eos_token_id())
-                    })
-                    .or_else(|| loader.metadata().eos_token_id);
-
                 #[cfg(feature = "cuda")]
                 {
                     let avail_ram_mb = oktin_hw::available_ram_mb();
@@ -1155,18 +1244,29 @@ pub(crate) fn dispatch_request(
                 kv_cache_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
                 scratch_mb = ce.scratch_bytes() as f64 / (1024.0 * 1024.0);
             }
-            let _ = write_ndjson_line(
-                writer,
-                &oktin_ipc::format_memory_stats(
-                    &req.id,
-                    load_ms,
-                    weights_mb,
-                    kv_cache_mb,
-                    scratch_mb,
-                    peak_rss_mb,
-                    vram_mb,
-                ),
+            if let Some(service) = state.batching.get() {
+                let [weights, kv, scratch, vram] = service.memory();
+                weights_mb = weights as f64 / 1048576.;
+                kv_cache_mb = kv as f64 / 1048576.;
+                scratch_mb = scratch as f64 / 1048576.;
+                vram_mb = (vram / 1048576) as u64;
+            }
+            let mut line = oktin_ipc::format_memory_stats(
+                &req.id,
+                load_ms,
+                weights_mb,
+                kv_cache_mb,
+                scratch_mb,
+                peak_rss_mb,
+                vram_mb,
             );
+            if let Some(service) = state.batching.get() {
+                line.pop();
+                line.push(',');
+                line.push_str(&service.metrics());
+                line.push('}');
+            }
+            let _ = write_ndjson_line(writer, &line);
         }
         Method::Embed => {
             if let Ok(mut rp) = state.resident_prefix.lock() {
@@ -1865,7 +1965,7 @@ fn apply_profile_overrides(
     overrides: &profiles::ProfileOverrides,
 ) -> oktin_core::cpu_engine::SamplingConfig {
     if let Some(m) = overrides.max_tokens {
-        cfg.max_tokens = m.clamp(1, 2048);
+        cfg.max_tokens = m;
     }
     if let Some(t) = overrides.temperature {
         cfg.temperature = t.clamp(0.0, 2.0);
@@ -1920,9 +2020,7 @@ fn parse_sampling_spec_with_base(
                     }
                 }
                 "max_tokens" | "num_predict" => {
-                    if let Ok(m) = v.trim().parse::<usize>() {
-                        cfg.max_tokens = m.clamp(1, 2048);
-                    }
+                    cfg.max_tokens = v.trim().parse().unwrap_or(0);
                 }
                 "json_mode" => {
                     req_json_mode = Some(matches!(v.trim(), "1" | "true"));

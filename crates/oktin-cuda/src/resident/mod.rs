@@ -48,6 +48,8 @@ impl VisualGraphKey {
     }
 }
 #[cfg(feature = "cuda")]
+mod paged;
+#[cfg(feature = "cuda")]
 mod prefill;
 #[cfg(feature = "cuda")]
 mod speculative;
@@ -71,6 +73,21 @@ use crate::CudaError;
 use ffi::*;
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
+
+/// Drain in-flight work on errors before host or device buffers are recycled.
+#[cfg(feature = "cuda")]
+struct StreamGuard(*mut c_void);
+#[cfg(feature = "cuda")]
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the owner keeps the stream alive until all pending DMA completes.
+            unsafe {
+                let _ = oktin_cuda_stream_sync(self.0);
+            }
+        }
+    }
+}
 
 /// Maximum Split-K partitions per query/KV head for FlashDecoding.
 pub const SPLITK_MAX: usize = 64;
@@ -183,6 +200,8 @@ pub struct ResidentCudaEngine {
     pub v_scales: Vec<DeviceBuf>,
     pub kv_quant: oktin_protocol::KvMode,
     pub seq_pool: MultiSeqKvPool,
+    paged_config: Option<(usize, usize)>,
+    paged_scratch: Option<paged::PagedScratch>,
     pub pipeline_bridge: Option<InterGpuBridge>,
     // Scratch buffers
     d_hidden: DeviceBuf,
@@ -255,6 +274,9 @@ impl Drop for ResidentCudaEngine {
             if !self.decode_stream.is_null() {
                 // Ensure no async D2H/H2D DMA into pinned buffers or graphs is in flight before freeing.
                 let _ = oktin_cuda_stream_sync(self.decode_stream);
+            }
+            if self.paged_config.is_some() || self.paged_scratch.is_some() {
+                let _ = self.wipe_paged_staging();
             }
             self.visual_graphs.clear();
             if !self.cuda_graph.is_null() || !self.cuda_graph_exec.is_null() {
@@ -529,6 +551,8 @@ impl ResidentCudaEngine {
             v_scales,
             kv_quant,
             seq_pool: MultiSeqKvPool::new(max_slots, slot_bytes),
+            paged_config: None,
+            paged_scratch: None,
             pipeline_bridge: None,
             cached_tokens: Vec::new(),
             host_logits_scratch: Vec::new(),

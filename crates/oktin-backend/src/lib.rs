@@ -4,7 +4,9 @@
 //! [`ComputeBackend`] so the scheduler and engine remain 100% backend-agnostic.
 
 pub mod math;
+mod paged;
 pub mod parity;
+pub use paged::{PagedBackend, PagedBatch};
 
 use oktin_protocol::EngineError;
 

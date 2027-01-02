@@ -55,7 +55,13 @@ pub fn print_command_help(cmd: &str) -> bool {
                --ctx <n>              Context window length (default: 2048 for q4/CPU, 1024 for CUDA bf16)\n\
                --kv-quant <mode>      KV cache mode: bf16 | q8 | k8v4 | turbo\n\
                --gpu-layers <n>       Number of transformer layers offloaded to GPU (hybrid)\n\
-               --parallel <n>         Max parallel batch slots (1-16, default: 1)\n\
+               --parallel <n>         Alias of --max-num-seqs\n\
+               --max-num-seqs <n>     Continuous batching, limit live sequences (default: 1)\n\
+               --max-model-len <n>    Paged context per request, prompt + output (alias: --ctx)\n\
+               --max-num-batched-tokens <n>  Mixed step budget, at least max-num-seqs (default: 256 or more)\n\
+               --kv-cache-tokens <n>  Shared pool in tokens (default: one rounded context per sequence)\n\
+               --block-size <n>       Tokens per physical KV block (default: 16)\n\
+               --max-queue-depth <n>  Waiting requests (default: 32)\n\
                --mode <governor>      Governor mode: auto | shared | dedicated\n\
                --speculative <mode>   off | ngram | draft (overrides OKTIN_SPECULATIVE)\n\
                --draft-model <path>   Required for explicit draft mode (CUDA only)\n\
