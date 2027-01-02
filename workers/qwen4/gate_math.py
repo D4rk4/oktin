@@ -61,21 +61,22 @@ class QuantizedHC:
 
 
 @lru_cache(maxsize=4)
-def _chunk_metadata(n, device):
+def _chunk_metadata(n, device, count=1):
     from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import prepare_metadata_cutedsl
 
-    lengths = torch.arange(2, dtype=torch.int32, device=device) * n
-    indices, offsets = prepare_metadata_cutedsl(lengths, n)
+    lengths = torch.arange(count + 1, dtype=torch.int32, device=device) * n
+    indices, offsets = prepare_metadata_cutedsl(lengths, n * count)
     return lengths, indices, offsets
 
 
 def cute_chunk(q, k, v, g, beta, *, initial_state, output_final_state):
-    """Run one prefill sequence. All layers share device-local length metadata."""
+    """Run equal-length prefill sequences packed along the time axis."""
     from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import chunk_gated_delta_rule_cutedsl
 
-    if len(q) != 1 or not output_final_state:
-        raise ValueError("Qwen4 prefill needs a single sequence and the final GDN state")
-    lengths, indices, offsets = _chunk_metadata(q.size(1), q.device)
+    count = len(initial_state)
+    if len(q) != 1 or not output_final_state or not count or q.size(1) % count:
+        raise ValueError("Qwen4 prefill needs packed equal-length sequences and final GDN states")
+    lengths, indices, offsets = _chunk_metadata(q.size(1) // count, q.device, count)
     return chunk_gated_delta_rule_cutedsl(q, k, v, g, beta, initial_state, lengths, indices, offsets)
 
 

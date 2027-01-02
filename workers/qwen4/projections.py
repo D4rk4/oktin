@@ -6,6 +6,20 @@ from numerics import enabled
 from weights import project
 
 
+def prompt_linear(x, weight, lengths, minimum=1):
+    """Keep the serial BF16 reduction geometry for each live prompt."""
+    width = max(lengths)
+    parts = []
+    for row, n in zip(x.split(width), lengths, strict=True):
+        live = row[:n]
+        if n < minimum:
+            live = F.pad(live, (0, 0, 0, minimum - n))
+        parts.append(F.linear(live, weight)[:n])
+        if n < width:
+            parts.append(x.new_zeros((width - n, len(weight))))
+    return torch.cat(parts)
+
+
 def fixed_panel(x, weight):
     """Same 128-row GEMM and FP32 accumulator for each HC prefill panel."""
     n = len(x)

@@ -106,7 +106,7 @@ class HostMetadataTests(unittest.TestCase):
         generic = types.ModuleType("paged_gqa")
         generic.PagedGQA = object
         projections = types.ModuleType("projections")
-        projections.output_projection = lambda *args: None
+        projections.prompt_linear = projections.output_projection = lambda *args: None
         weights = types.ModuleType("weights")
         weights.project = lambda *args: None
         modules = {"torch": fake_torch, "attention": attention, "continuous.paged_gqa": generic,

@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from numerics import enabled
-from projections import BlockFP8, CheckedFP8, output_projection
+from projections import BlockFP8, CheckedFP8, output_projection, prompt_linear
 from weights import attention_tiles, project
 
 
@@ -176,7 +176,7 @@ class Delta:
         self.state.zero_()
         self.conv.history.zero_()
 
-    def _inputs(self, x):
+    def _inputs(self, x, *, prompt_lengths=None):
         if not self.split_gdn:
             return project(self.api, x, self.inp, self.tiles).split(self.parts, -1)
         # Checkpoint order in this buffer is A,B. Preserve it when separating
@@ -190,8 +190,12 @@ class Delta:
             qkvz = self.fp8_in(x)
         else:
             qkvz = project(self.api, x, self.inp[:width], self.tiles)
-        rows = F.pad(x, (0, 0, 0, 8 - len(x))) if len(x) < 8 else x
-        ab = F.linear(rows, self.inp[width:])[:len(x)]
+        if prompt_lengths is not None:
+            # At 384 rows Thor selects another reduction for the 64 A/B gates.
+            ab = prompt_linear(x, self.inp[width:], prompt_lengths, 8)
+        else:
+            rows = F.pad(x, (0, 0, 0, 8 - len(x))) if len(x) < 8 else x
+            ab = F.linear(rows, self.inp[width:])[:len(x)]
         return qkvz.split(self.parts[:2], -1) + ab.split(self.parts[2:], -1)
 
     def _beta(self, b):
@@ -477,7 +481,7 @@ class Attention:
             x = F.pad(x, (0, 0, 0, 0, 0, 8 - n))
         return norm(x, gain, self.c.rms_norm_eps)[:n]
 
-    def _rotate(self, x, gain, angles, *, index=False, key=False):
+    def _rotate(self, x, gain, angles, *, index=False, key=False, bulk=True):
         if (x.is_cuda and getattr(self.api, "verify_io", False) and self.d == 256 and 1 <= len(x) <= 8
                 and x.size(2) == (128 if index else 256) and x.stride(-1) == 1
                 and x.dtype == torch.bfloat16 and gain.dtype == torch.float32
@@ -488,7 +492,7 @@ class Attention:
             return rotate(x, gain, angles, self.c.rms_norm_eps, key=key)
         if index:
             return index_rotary(self._head_norm(x, gain), angles, key=key)
-        if (getattr(self.api, "qk_prep", False) and 512 <= len(x) <= 4096
+        if (bulk and getattr(self.api, "qk_prep", False) and 512 <= len(x) <= 4096
                 and x.size(2) == 256 and x.stride(-1) == 1 and x.dtype == torch.bfloat16
                 and gain.numel() == 256 and gain.is_contiguous()
                 and all(angle.shape == (len(x), 1, 32) and angle.is_contiguous()

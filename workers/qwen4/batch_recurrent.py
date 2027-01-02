@@ -29,14 +29,39 @@ class BatchDelta:
         self.state[slot].zero_()
         self.history[slot].zero_()
 
-    def __call__(self, x, slot_ids, lengths=None):
+    def _chunk(self, qkv, a, b, slots, width, slot_slice=None):
+        from gate_math import cute_chunk
+
+        d = self.attn
+        prepare, chunk = d.fla
+        q, k, v, g, beta = prepare(qkv, a.contiguous(), b.contiguous(), d.a_log,
+                                   d.dt_bias, d.hk, d.dk, d.dv)
+        state = self.state[slot_slice] if slot_slice is not None else self.state.index_select(0, slots)
+        if chunk is cute_chunk:
+            args = [t.unsqueeze(0) for t in (q, k, v, g, beta)]
+        else:
+            args = [t.unflatten(0, (len(slots), width)) for t in (q, k, v, g, beta)]
+        out, end = chunk(*args, initial_state=state, output_final_state=True)
+        if slot_slice is None:
+            self.state.index_copy_(0, slots, end)
+        else:
+            state.copy_(end)
+        return out.flatten(0, 1)
+
+    def __call__(self, x, slot_ids, lengths=None, *, layout=None):
         batch, time = segmented.shape(x, slot_ids, lengths)
         d = self.attn
-        raw, z, a, b = d._inputs(x)
+        if layout is not None and batch > 1 and getattr(d.api, "thor", False) and len(x) > 8:
+            raw, z, a, b = d._inputs(x, prompt_lengths=layout.lengths)
+        else:
+            raw, z, a, b = d._inputs(x)
         verify_conv = (getattr(d.conv, "verify_io", False) and time <= 8
                        and raw.dtype == d.conv.w.dtype and raw.is_cuda)
         qkv = segmented.conv(raw, self.history, d.conv.w, d.conv.step, slot_ids, lengths,
                     batch, time, verify_conv)
+        if layout is not None and time == 128 and d.fla is not None:
+            out = self._chunk(qkv, a, b, slot_ids, time, layout.slot_slice)
+            return d._output(out, z)
         verify_gates = (getattr(getattr(d, "api", None), "verify_io", False)
                         and d.fp32_gates and getattr(d, "split_gdn", False)
                         and a.is_cuda and d.hv == 32 and time <= 8

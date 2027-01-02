@@ -10,6 +10,45 @@ from weights import project
 import torch
 
 
+def prompt_groups(lengths):
+    """Keep full GDN chunks together and preserve the <=8-row verification kernels."""
+    for offset in range(0, max(lengths), 128):
+        full, tails, tiny = [], [], []
+        for i, length in enumerate(lengths):
+            remaining = length - offset
+            if remaining >= 128:
+                full.append(i)
+            elif remaining > 8:
+                tails.append(i)
+            elif remaining > 0:
+                tiny.append(i)
+        for group in (full, tails):
+            if group:
+                yield offset, group
+        if tiny:
+            count = 8 // max(lengths[i] - offset for i in tiny)
+            for start in range(0, len(tiny), count):
+                yield offset, tiny[start : start + count]
+
+
+def _mix(mixer, x, lengths):
+    # Thor's skinny FP8 HC kernel chooses its split-K plan by row count.
+    if lengths is None or min(lengths) > 32 or len(x) <= 8 or len(lengths) == 1:
+        return mixer(x)
+    width = max(lengths)
+    parts = [mixer(row[:n]) for row, n in zip(x.split(width), lengths, strict=True)]
+
+    def join(rows):
+        return torch.cat(
+            [
+                torch.nn.functional.pad(t, (0, 0) * (t.ndim - 1) + (0, width - n))
+                for t, n in zip(rows, lengths, strict=True)
+            ]
+        )
+
+    return tuple(join(group) for group in zip(*parts))
+
+
 class BatchModel(BatchRunner):
     def __init__(self, model, capacity, graph):
         m = self.model = model
@@ -47,28 +86,28 @@ class BatchModel(BatchRunner):
 
     def prefill_logits(self, prompts, slots):
         lengths = tuple(map(len, prompts))
-        # Thor's dense serial path changes GDN algorithms at a full chunk.
-        # Keep short prompts together even when another request needs chunking.
-        if self.model.api.thor and any(n >= 128 for n in lengths):
-            self.pool.check(slots, lengths, new=True)
-            result = [None] * len(slots)
-            for long, fn in ((False, self._grouped_logits), (True, self._serial_logits)):
-                indices = [i for i, n in enumerate(lengths) if (n >= 128) == long]
-                if indices:
-                    scores = fn([prompts[i] for i in indices], [slots[i] for i in indices])
-                    for i, score in zip(indices, scores, strict=True):
-                        result[i] = score
-            return torch.stack(result)
-        return self._grouped_logits(prompts, slots)
-
-    def _grouped_logits(self, prompts, slots):
-        # The single model owner already has these lengths on the CPU. Keep
-        # them through the callback to avoid a device sync for every layer.
-        self._prompt_lengths = tuple(map(len, prompts))
-        try:
-            return super().prefill_logits(prompts, slots)
-        finally:
-            self._prompt_lengths = None
+        self.pool.check(slots, lengths, new=True)
+        self._extend(slots, lengths)
+        last = [None] * len(slots)
+        for offset, group in prompt_groups(lengths):
+            rows = [prompts[i][offset : offset + 128] for i in group]
+            live = tuple(map(len, rows))
+            width = max(live)
+            ids = self._long([row + [0] * (width - len(row)) for row in rows]).flatten()
+            pos = self.model.positions.ids[offset : offset + width].repeat(len(rows))
+            slot_ids = [slots[i] for i in group]
+            active = self._long(slot_ids)
+            layout = PromptLayout(live, pos, active, self.tables, self.pool.block, offset, slot_ids)
+            x = self._layers(ids, pos, active, self.tables, self._long(live), layout)
+            for j, i in enumerate(group):
+                if lengths[i] <= offset + width:
+                    last[i] = x[j * width + live[j] - 1]
+        # Thor uses a different head and final mixer above eight rows.
+        scores = []
+        for panel in torch.stack(last).split(8):
+            mixed, _ = self.model.mixer(panel)
+            scores.append(project(self.model.api, mixed, self.model.head))
+        return scores[0] if len(scores) == 1 else torch.cat(scores)
 
     def _release(self, slot, pages):
         for layer in (*self.ple.values(), *self.delta.values()):
@@ -80,34 +119,33 @@ class BatchModel(BatchRunner):
         return None
 
     def _forward(self, ids, positions, slots, tables, lengths):
+        mapping = self._mapping(positions, slots, tables)
+        x = self._layers(ids, positions, slots, tables, lengths, mapping)
+        mixed, _ = self.model.mixer(x)
+        return project(self.model.api, mixed, self.model.head)
+
+    def _layers(self, ids, positions, slots, tables, lengths, mapping):
         m = self.model
         angles = m.positions.angles(positions)
-        if lengths is not None:
-            mapping = PromptLayout(self._prompt_lengths, positions, slots, tables, self.pool.block)
-        else:
-            mapping = self._mapping(positions, slots, tables)
+        live = mapping.lengths if lengths is not None else None
         x = m.embed.index_select(0, ids)[:, None].expand(-1, m.c.hc_count, -1)
         for i, layer in enumerate(m.layers):
             if i in self.ple:
                 x = self.ple[i](x, ids, slots, lengths)
-            mix, scale = layer.a(x)
+            mix, scale = _mix(layer.a, x, live)
             if i in self.delta:
-                block = self.delta[i](mix, slots, lengths)
+                block = self.delta[i](mix, slots, lengths, layout=mapping if live is not None else None)
             else:
                 block = self.attn[i](mix, angles, positions, slots, tables, lengths, mapping)
             x = layer.a.combine(x, block, scale)
-            mix, scale = layer.b(x)
+            mix, scale = _mix(layer.b, x, live)
             if getattr(layer.mlp, "defer_shared", False):
                 x = layer.mlp(mix, hc=(x, scale))
-            elif lengths is not None and getattr(layer.mlp, "split_router", False):
+            elif live is not None and len(live) > 1 and getattr(layer.mlp, "split_router", False):
                 x = layer.b.combine(x, layer.mlp(mix, prompt_lengths=mapping.lengths), scale)
             else:
                 x = layer.b.combine(x, layer.mlp(mix), scale)
-        if lengths is not None:
-            rows = torch.arange(len(slots), device=x.device) * (len(ids) // len(slots)) + lengths - 1
-            x = x.index_select(0, rows)
-        mixed, _ = m.mixer(x)
-        return project(m.api, mixed, m.head)
+        return x
 
 
 class SerialPrefillBatch(BatchModel):

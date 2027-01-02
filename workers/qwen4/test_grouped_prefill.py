@@ -73,27 +73,66 @@ class GroupedPrefillTests(unittest.TestCase):
 
     def test_chunk_boundary_preserves_slot_order(self):
         from batch_model import BatchModel
-        from continuous.batch_slots import Slots
 
-        batch = object.__new__(BatchModel)
-        batch.model = SimpleNamespace(api=SimpleNamespace(thor=True))
-        batch.pool = Slots(4, 2048, 16)
+        model = SimpleNamespace(
+            api=SimpleNamespace(thor=True),
+            layers=[],
+            embed=torch.zeros(1),
+            positions=SimpleNamespace(ids=torch.arange(2048)),
+            c=SimpleNamespace(context=2048, indexer_budget=2048),
+            mixer=lambda x: (x, None),
+            head=None,
+        )
+        batch = BatchModel(model, 4, False)
         seen = []
 
-        def run(mode, prompts, slots):
-            seen.append((mode, slots))
-            return torch.tensor([[len(p), slot] for p, slot in zip(prompts, slots)])
+        def run(ids, pos, slots, tables, lengths, layout):
+            seen.append((slots.tolist(), lengths.tolist(), int(pos[0])))
+            return torch.stack((ids, pos + 1), dim=-1)
 
-        batch._serial_logits = lambda *a: run("chunk", *a)
-        batch._grouped_logits = lambda *a: run("group", *a)
-        lengths = [128, 37, 131, 127]
+        batch._layers = run
+        lengths = [128, 37, 259, 256]
         slots = [3, 0, 2, 1]
-        scores = batch.prefill_logits([[1] * n for n in lengths], slots)
-        self.assertEqual(seen, [("group", [0, 1]), ("chunk", [3, 2])])
-        self.assertEqual(scores.tolist(), [[n, s] for n, s in zip(lengths, slots)])
+        with (
+            patch("batch_model.prefill", side_effect=AssertionError("serial prefill")),
+            patch("batch_model.project", side_effect=lambda api, x, head: x),
+        ):
+            scores = batch.prefill_logits([[s] * n for s, n in zip(slots, lengths)], slots)
+        self.assertEqual(
+            seen, [([3, 2, 1], [128] * 3, 0), ([0], [37], 0), ([2, 1], [128] * 2, 128), ([2], [3], 256)]
+        )
+        self.assertEqual(scores.tolist(), [[s, n] for s, n in zip(slots, lengths)])
+        self.assertEqual(batch.pool.cached, [37, 256, 259, 128])
+        for slot in slots:
+            batch.release(slot)
         with self.assertRaises(ValueError):
             batch.prefill_logits([[1] * 128, [1]], [1, 1])
-        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(seen), 4)
+
+    def test_absolute_causal_mask_and_history_after_reordering(self):
+        from batch_attention import PromptLayout
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        slots = torch.tensor([2, 0], device=device)
+        tables = torch.randperm(30, device=device).int().view(3, 10)
+        banks = [torch.full((30, 16, 2, 64), float("nan"), device=device) for _ in range(2)]
+        old = [torch.randn(2, 128, 2, 64, device=device) for _ in banks]
+        for bank, rows in zip(banks, old):
+            bank[tables[slots, :8].long()] = rows.view(2, 8, 16, 2, 64)
+        pos = torch.arange(128, 145, device=device).repeat(2)
+        layout = PromptLayout((17, 1), pos, slots, tables, 16, 128)
+        q = torch.randn(34, 4, 64, device=device)
+        kv = [torch.randn(34, 2, 64, device=device) for _ in banks]
+        out = layout.attention(q, *kv, torch.zeros_like(q), *banks)
+        for i, n in enumerate((17, 1)):
+            section = slice(i * 17, i * 17 + n)
+            history = [torch.cat((prev[i], cur[section])).transpose(0, 1)[None] for prev, cur in zip(old, kv)]
+            causal = torch.arange(128 + n, device=device)[None, :] <= pos[section, None]
+            ref = F.scaled_dot_product_attention(
+                q[section].transpose(0, 1)[None], *history, attn_mask=causal, enable_gqa=True
+            )
+            torch.testing.assert_close(out[section], ref[0].transpose(0, 1) * 0.5, atol=1e-5, rtol=1e-4)
+        self.assertEqual(banks[0].isfinite().sum().item(), (256 + 18) * 128)
 
     def test_grouped_sdpa_and_private_page_writes(self):
         from batch_attention import PromptLayout
@@ -129,3 +168,43 @@ class GroupedPrefillTests(unittest.TestCase):
             result = ref[0].transpose(0, 1) * gate[live].sigmoid()
             torch.testing.assert_close(got[live], result, rtol=0.01, atol=0.008)
         self.assertEqual(keys.isfinite().sum().item(), sum(lengths) * 2 * 256)
+
+    def test_packed_gdn_reads_and_updates_only_active_slots(self):
+        from batch_recurrent import BatchDelta
+        import gate_math
+
+        layer = object.__new__(BatchDelta)
+        layer.state = torch.arange(5 * 2 * 4 * 4).view(5, 2, 4, 4).float()
+        slots = torch.tensor([4, 1, 3])
+        width = 128
+        data = torch.arange(3 * width * 2 * 4).view(-1, 2, 4).float()
+        before = layer.state.clone()
+
+        def chunk(q, k, v, g, beta, *, initial_state, output_final_state):
+            self.assertTrue(output_final_state)
+            self.assertTrue(torch.equal(initial_state, before[slots]))
+            self.assertEqual(q.shape, (1, 384, 2, 4))
+            return v, initial_state + 2
+
+        def prepare(qkv, a, b, *args):
+            return qkv, qkv, qkv, a, b
+
+        layer.attn = SimpleNamespace(fla=(prepare, chunk), a_log=None, dt_bias=None, hk=2, dk=4, dv=4)
+        with patch.object(gate_math, "cute_chunk", chunk):
+            out = layer._chunk(data, data[..., 0], data[..., 1], slots, width)
+        self.assertTrue(torch.equal(out, data))
+        before[slots] += 2
+        self.assertTrue(torch.equal(layer.state, before))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cute_metadata_separates_equal_total_token_counts(self):
+        try:
+            import vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl  # noqa: F401
+        except ImportError:
+            self.skipTest("requires CuTe chunk metadata")
+        from gate_math import _chunk_metadata
+
+        for n, count in ((128, 4), (256, 2), (512, 1), (128, 4)):
+            lengths, _, offsets = _chunk_metadata(n, torch.device("cuda"), count)
+            self.assertEqual(lengths.tolist(), [n * i for i in range(count + 1)])
+            self.assertEqual(offsets.tolist(), [n // 64 * i for i in range(count + 1)])

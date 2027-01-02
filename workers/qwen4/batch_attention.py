@@ -3,33 +3,48 @@
 import torch
 
 from continuous.paged_gqa import PagedGQA
-from projections import output_projection
+from projections import output_projection, prompt_linear
 
 
 class PromptLayout:
     """One causal mask and one live KV destination list per right-padded prefill."""
 
-    def __init__(self, lengths, positions, slots, tables, block):
+    def __init__(self, lengths, positions, slots, tables, block, offset=0, slot_ids=None):
         self.lengths = lengths
+        self.slot_slice = None
+        if slot_ids and slot_ids == list(range(slot_ids[0], slot_ids[0] + len(slot_ids))):
+            self.slot_slice = slice(slot_ids[0], slot_ids[0] + len(slot_ids))
         self.width = width = max(lengths)
         step = positions[:width]
-        self.mask = step[None, :] <= step[:, None]
-        self.rows = torch.cat([step[:n] + i * width for i, n in enumerate(lengths)])
-        pos = positions.index_select(0, self.rows)
-        slot = slots.index_select(0, self.rows // width)
+        context = torch.arange(offset + width, device=positions.device) if offset else step
+        self.mask = context[None, :] <= step[:, None]
+        self.history = tables.index_select(0, slots)[:, : offset // block].flatten() if offset else None
+        if min(lengths) == width:
+            self.rows = None
+            pos = positions
+            slot = slots[:, None].expand(-1, width).reshape(-1)
+        else:
+            self.rows = torch.cat([step[:n] - offset + i * width for i, n in enumerate(lengths)])
+            pos = positions.index_select(0, self.rows)
+            slot = slots.index_select(0, self.rows // width)
         self.physical = tables[slot, pos // block].long() * block + pos % block
 
     def attention(self, q, k, v, gate, keys, values):
         for bank, source in ((keys, k), (values, v)):
-            bank.flatten(0, 1).index_copy_(0, self.physical, source.index_select(0, self.rows))
+            live = source if self.rows is None else source.index_select(0, self.rows)
+            bank.flatten(0, 1).index_copy_(0, self.physical, live)
 
-        def heads(x):
-            return x.view(len(self.lengths), self.width, *x.shape[1:]).transpose(1, 2)
+        def heads(x, bank=None):
+            rows = x.unflatten(0, (len(self.lengths), self.width))
+            if bank is not None and self.history is not None:
+                prefix = bank.index_select(0, self.history).view(len(rows), -1, *x.shape[1:])
+                rows = torch.cat((prefix, rows), dim=1)
+            return rows.transpose(1, 2)
 
         # Match the serial BF16 SDPA reduction. Right padding is always in the
         # future of a live query and is never committed to a physical KV page.
         out = torch.nn.functional.scaled_dot_product_attention(
-            heads(q), heads(k), heads(v), attn_mask=self.mask, enable_gqa=True
+            heads(q), heads(k, keys), heads(v, values), attn_mask=self.mask, enable_gqa=True
         )
         return out.transpose(1, 2).reshape_as(q) * gate.sigmoid()
 
@@ -99,8 +114,11 @@ class BatchAttention:
         a, n = self.attn, len(x)
         qg, k, v = a._inputs(x, indexed=False)
         q, gate = qg.view(n, a.h, 2 * a.d).chunk(2, -1)
-        q = a._rotate(q, a.gains[0], angles)
-        k = a._rotate(k.view(n, a.k, a.d), a.gains[1], angles)
+        # Multiple 128-token chunks must not trigger the single-sequence
+        # bulk kernel simply because their combined row count reaches 512.
+        prompt = isinstance(mapping, PromptLayout)
+        q = a._rotate(q, a.gains[0], angles, bulk=not prompt)
+        k = a._rotate(k.view(n, a.k, a.d), a.gains[1], angles, bulk=not prompt)
         v = v.view(n, 2, 256)
         if isinstance(mapping, PromptLayout):
             mixed = mapping.attention(q, k, v, gate, self.keys, self.values)
@@ -108,4 +126,6 @@ class BatchAttention:
             mixed = self.paged(q, k, v, positions, slots, tables, lengths, gate=gate)
         else:
             mixed = self._sdpa(q, k, v, gate, mapping)
+        if prompt and a.api.thor and a.fp8_out is None and n > 8 and min(mapping.lengths) <= 16:
+            return prompt_linear(mixed.flatten(1), a.proj, mapping.lengths)
         return output_projection(a.api, mixed.flatten(1), a.proj, a.fp8_out)

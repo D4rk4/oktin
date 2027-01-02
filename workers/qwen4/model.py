@@ -6,7 +6,7 @@ import torch.nn.functional as F
 
 from attention import Attention, Conv, Delta, Positions, append_history, stream_norm
 from numerics import enabled
-from projections import BlockFP8, fixed_panel
+from projections import BlockFP8, fixed_panel, prompt_linear
 from weights import Experts, Weights, project
 
 
@@ -239,20 +239,6 @@ class DenseMLP(_GatedMLP):
 
     def __call__(self, x):
         return F.linear(self._activation(F.linear(x, self.up)), self.down)
-
-
-def prompt_linear(x, weight, lengths, minimum=1):
-    """Keep the serial BF16 reduction geometry for each live prompt."""
-    width = max(lengths)
-    parts = []
-    for row, n in zip(x.split(width), lengths, strict=True):
-        live = row[:n]
-        if n < minimum:
-            live = F.pad(live, (0, 0, 0, minimum - n))
-        parts.append(F.linear(live, weight)[:n])
-        if n < width:
-            parts.append(x.new_zeros((width - n, len(weight))))
-    return torch.cat(parts)
 
 
 class MoE(_GatedMLP):
