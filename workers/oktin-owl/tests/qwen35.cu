@@ -156,6 +156,32 @@ static void test_graph_positions() {
     puts("PASS graph replay with changing positions, grid and cache length");
 }
 
+// Compare all 16 query heads, including the last causal row and distinct
+// nonzero keys per KV head. Both paths use the same dot and softmax tree.
+static void test_grouped_attention() {
+    constexpr int n=33;
+    Array<float> q(2*n*H), ref(n*H), out(n*H);
+    Array<BF> kc(4096*KV),vc(4096*KV);
+    for (int i=0;i<2*n*H;++i) q[i]=float((i*73)%257-128)/98.f;
+    for (int i=0;i<4096*KV;++i) {
+        kc[i]=BF(float((i*31)%257-128)/112.f);
+        vc[i]=BF(float((i*29)%263-131)/173.f);
+    }
+    for (int limit : {257,2048,2049,4096}) {
+        Span s{limit-n,n,0,0,0};
+        attend<<<dim3(n,16),256,limit*sizeof(float)>>>(q.p,kc.p,vc.p,ref.p,s,nullptr);
+        if (limit<=2048)
+            attend_grouped<4><<<dim3(n,4),256,4*limit*sizeof(float)>>>(
+                q.p,kc.p,vc.p,out.p,s,nullptr,limit);
+        else
+            attend_grouped<2><<<dim3(n,8),256,2*limit*sizeof(float)>>>(
+                q.p,kc.p,vc.p,out.p,s,nullptr,limit);
+        check(cudaDeviceSynchronize());
+        for(int i=0;i<n*H;++i) close_to(out[i],ref[i],0.);
+    }
+    puts("PASS grouped D256 attention exact across both group sizes");
+}
+
 static void test_argmax() {
     constexpr int n = 248320;
     Array<float> scores(n);
@@ -188,6 +214,7 @@ static void test_argmax() {
 }
 
 int main() {
+    test_grouped_attention();
     test_graph_positions();
     test_argmax();
     test_gdn();

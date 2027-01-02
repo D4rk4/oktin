@@ -250,6 +250,61 @@ __global__ void attend(const float *q, const BF *kc, const BF *vc, float *out, S
     out[row + d] = (y / denom) * sigmoid(query[D + d]);
 }
 
+// Adjacent query heads share a KV head. One CTA reads each key and value
+// once for the group, preserving the original per-head FP32 reduction order.
+// The 32 KiB score budget allows four rows up to 2048 or two up to 4096.
+template<int Group>
+__global__ void attend_grouped(const float *q, const BF *kc, const BF *vc,
+                               float *out, Span s, const Span *live, int stride) {
+    if (live) s=*live;
+    extern __shared__ float scores[];
+    const int t=blockIdx.x, head=blockIdx.y*Group, d=threadIdx.x;
+    const int n=s.pos+t+1, lane=d%32;
+    const int row=(t*16+head)*D, col=(head/4)*D;
+    const float *query=q+2*row;
+    float mx[Group];
+#pragma unroll
+    for(int h=0;h<Group;++h) mx[h]=-INFINITY;
+    for(int j=d/32;j<n;j+=8) {
+        float dot[Group]={};
+#pragma unroll
+        for(int i=lane;i<D;i+=32) {
+            const float key=float(kc[j*KV+col+i]);
+#pragma unroll
+            for(int h=0;h<Group;++h)
+                dot[h]+=query[2*h*D+i]*key;
+        }
+#pragma unroll
+        for(int h=0;h<Group;++h) {
+            float value=sum(dot[h])*(1.f/16.f);
+            if(!lane) scores[h*stride+j]=value;
+            mx[h]=fmaxf(mx[h],value);
+        }
+    }
+    float denom[Group]={};
+#pragma unroll
+    for(int h=0;h<Group;++h) {
+        mx[h]=reduce_block<true>(mx[h]);
+        for(int j=d;j<n;j+=256) {
+            float value=expf(scores[h*stride+j]-mx[h]);
+            scores[h*stride+j]=value;
+            denom[h]+=value;
+        }
+        denom[h]=reduce_block(denom[h]);
+    }
+    float y[Group]={};
+#pragma unroll 4
+    for(int j=0;j<n;++j) {
+        const float value=float(vc[j*KV+col+d]);
+#pragma unroll
+        for(int h=0;h<Group;++h)
+            y[h]+=scores[h*stride+j]*value;
+    }
+#pragma unroll
+    for(int h=0;h<Group;++h)
+        out[row+h*D+d]=(y[h]/denom[h])*sigmoid(query[(2*h+1)*D+d]);
+}
+
 // Match the CPU greedy scan exactly, including ties and rejection of any NaN
 // or infinity. Integer ordering also preserves subnormal values with fast math.
 using Winner = unsigned long long;
@@ -330,7 +385,14 @@ extern "C" int owl35_attention(float *q, const float *k, const float *v, const B
     const int limit = live ? capacity : s.pos + s.count;
     if (limit < s.pos + s.count) return int(cudaErrorInvalidValue);
     qk<<<dim3(s.count,20),256,0,stream>>>(q,k,v,qn,kn,kc,vc,s,live);
-    attend<<<dim3(s.count,16),256,limit*sizeof(float),stream>>>(q,kc,vc,out,s,live);
+    if (s.count>=16 && limit<=2048)
+        attend_grouped<4><<<dim3(s.count,4),256,4*limit*sizeof(float),stream>>>(
+            q,kc,vc,out,s,live,limit);
+    else if (s.count>=16 && limit<=4096)
+        attend_grouped<2><<<dim3(s.count,8),256,2*limit*sizeof(float),stream>>>(
+            q,kc,vc,out,s,live,limit);
+    else
+        attend<<<dim3(s.count,16),256,limit*sizeof(float),stream>>>(q,kc,vc,out,s,live);
     return int(cudaGetLastError());
 }
 } // namespace q35
