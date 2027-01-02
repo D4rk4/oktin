@@ -141,6 +141,22 @@ def data(text, **kwargs):
 
 
 class BatchServerTest(unittest.TestCase):
+    def test_admission_passes_each_generation_budget_to_the_worker(self):
+        h = Harness(capacity=2, start=False)
+        self.addCleanup(h.close)
+        seen = []
+
+        def prefill_requests(prompts, slots, limits):
+            seen.extend(zip(slots, limits))
+            return h.model.prefill(prompts, slots)
+
+        h.model.prefill_requests = prefill_requests
+        clients = [h.prequeue(data("a", max_tokens=n), str(n)) for n in (1, 23)]
+        h.start()
+        for client in clients:
+            receive(client)
+        self.assertEqual(seen, [(0, 1), (1, 23)])
+
     def test_sixteen_sessions_enter_one_prefill(self):
         h = Harness(capacity=16, queue_size=32, start=False)
         self.addCleanup(h.close)

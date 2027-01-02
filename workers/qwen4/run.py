@@ -144,10 +144,10 @@ class Engine:
                 return
         logits, _ = prefill(self.model, prompt, chunk, self.indexed, cache=self.cache, tenant=self.tenant)
         for i in range(max_tokens):
-            if i:
-                logits = self.decode(token, len(prompt) + i - 1)
             token = sample(logits, temperature, top_p, top_k, rng)
             yield token
+            if i + 1 < max_tokens:
+                logits = self.decode(token, len(prompt) + i)
 
 
 def batch_capacity(c):
@@ -156,8 +156,9 @@ def batch_capacity(c):
     if os.environ["OKTIN_Q4_BATCH"] not in ("1", "grouped"):
         raise ValueError("OKTIN_Q4_BATCH must be 0, 1 or grouped")
     capacity = int(os.getenv("OKTIN_MAX_CONCURRENT", "4"))
-    if not 1 <= capacity <= 16 or not 2 <= c.context <= min(2048, c.indexer_budget):
-        raise ValueError("batch mode requires 1–16 slots and a dense context up to 2048")
+    maximum = 262144 if os.environ["OKTIN_Q4_BATCH"] == "grouped" else min(2048, c.indexer_budget)
+    if not 1 <= capacity <= 16 or not 2 <= c.context <= maximum:
+        raise ValueError(f"batch mode requires 1–16 slots and context up to {maximum}")
     if c.model_type not in ("qwen4_moe", "qwen4_moe_text"):
         raise ValueError("batch mode requires Qwen4 MoE")
     if (os.getenv("OKTIN_SPECULATIVE", "off") != "off"
@@ -195,12 +196,24 @@ def main():
             from batch_model import BatchModel, SerialPrefillBatch
             from batch_server import serve as serve_batch
             adapter = BatchModel if os.environ["OKTIN_Q4_BATCH"] == "grouped" else SerialPrefillBatch
-            batch = adapter(model, capacity, graph)
+            dense_context = min(c.context, 2048, c.indexer_budget)
+            if c.context > dense_context:
+                from batch_indexed import LongBatch
+                dense = BatchModel(model, capacity, graph, dense_context=dense_context)
+                batch = LongBatch(dense, int(os.getenv("OKTIN_PREFILL_CHUNK", "128")))
+            else:
+                batch = adapter(model, capacity, graph)
             batch.warmup()
             if path := os.environ.get("OKTIN_BATCH_VALIDATE"):
                 from batch_validate import validate
                 validate(batch, codec, Path(path))
-            print(f"ready {name} context={c.context} batch={capacity} pages={batch.pool.num_pages}", flush=True)
+            if path := os.environ.get("OKTIN_BATCH_QUALITY"):
+                from bench_batch_quality import evaluate
+                evaluate(batch, codec, Path(path))
+            if path := os.environ.get("OKTIN_BATCH_CODE_OUTPUT"):
+                from bench_batch_quality import code_outputs
+                code_outputs(batch, codec, Path(path))
+            print(f"ready {name} context={c.context} batch={capacity} dense_pages={batch.pool.num_pages}", flush=True)
             return serve_batch(batch, codec, name, aliases, c.context, capacity)
         engine = Engine(model, graph, draft)
         engine.warmup()

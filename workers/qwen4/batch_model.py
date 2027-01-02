@@ -50,12 +50,13 @@ def _mix(mixer, x, lengths):
 
 
 class BatchModel(BatchRunner):
-    def __init__(self, model, capacity, graph):
+    def __init__(self, model, capacity, graph, *, dense_context=None):
         m = self.model = model
-        if m.c.context > min(2048, m.c.indexer_budget):
+        context = m.c.context if dense_context is None else dense_context
+        if context > min(2048, m.c.indexer_budget):
             raise ValueError("paged Qwen4 requires the dense attention window (at most 2048)")
         super().__init__(
-            capacity, m.c.context, 16, self._forward, self._release, device=m.embed.device, graphs=graph
+            capacity, context, 16, self._forward, self._release, device=m.embed.device, graphs=graph
         )
         rows = capacity + self.pool.padding
         self.ple, self.delta, self.attn = {}, {}, {}
@@ -124,7 +125,7 @@ class BatchModel(BatchRunner):
         mixed, _ = self.model.mixer(x)
         return project(self.model.api, mixed, self.model.head)
 
-    def _layers(self, ids, positions, slots, tables, lengths, mapping):
+    def _layers(self, ids, positions, slots, tables, lengths, mapping, *, indexed=None):
         m = self.model
         angles = m.positions.angles(positions)
         live = mapping.lengths if lengths is not None else None
@@ -135,6 +136,20 @@ class BatchModel(BatchRunner):
             mix, scale = _mix(layer.a, x, live)
             if i in self.delta:
                 block = self.delta[i](mix, slots, lengths, layout=mapping if live is not None else None)
+            elif indexed is not None:
+                # The dense, recurrent and expert projections share the token batch.
+                # Each QSA query must select from its own compressed history.
+                workers, limits = indexed
+                blocks = []
+                for j, (worker, limit) in enumerate(zip(workers, limits, strict=True)):
+                    row = slice(j, j + 1)
+                    rope = tuple(a[row] for a in angles)
+                    if worker is None:
+                        y = self.attn[i](mix[row], rope, positions[row], slots[row], self.tables)
+                    else:
+                        y = worker.layers[i].attn(mix[row], positions[row], rope, limit, True)
+                    blocks.append(y)
+                block = torch.cat(blocks)
             else:
                 block = self.attn[i](mix, angles, positions, slots, tables, lengths, mapping)
             x = layer.a.combine(x, block, scale)

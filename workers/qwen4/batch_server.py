@@ -327,7 +327,11 @@ def _step(model, active, tasks, prefill, trace):
     values = [len(task.prompt) if prefill else len(task.prompt) + len(task.ids) - 1 for task in tasks]
     try:
         if prefill:
-            tokens = model.prefill([task.prompt for task in tasks], slots)
+            prompts = [task.prompt for task in tasks]
+            if hasattr(model, "prefill_requests"):
+                tokens = model.prefill_requests(prompts, slots, [task.limit for task in tasks])
+            else:
+                tokens = model.prefill(prompts, slots)
         else:
             tokens = model.decode([task.last for task in tasks], values, slots)
         tokens = _check_output(tokens, len(tasks))
