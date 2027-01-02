@@ -3420,20 +3420,6 @@ impl Rope {
             }
         }
     }
-
-    #[allow(dead_code)]
-    fn apply(&self, heads: &mut [f32], pos: usize) {
-        let half = self.rotary_dim / 2;
-        if half <= 128 {
-            let mut sc = [(0.0f32, 1.0f32); 128];
-            self.compute_sc(pos, &mut sc[..half]);
-            self.apply_precomputed(heads, &sc[..half]);
-            return;
-        }
-        let mut sc = vec![(0.0f32, 1.0f32); half];
-        self.compute_sc(pos, &mut sc);
-        self.apply_precomputed(heads, &sc);
-    }
 }
 
 pub(crate) fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
