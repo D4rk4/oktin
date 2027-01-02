@@ -2,12 +2,14 @@
 //! exactly matched text fragment after the last image embedding.
 mod cache;
 mod graph;
+mod verify;
 use super::Tower;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oktin_owl::{FrameCache, VisionSpec, prompt, qwen35};
 use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
 use tokenizers::Tokenizer;
+use verify::{OutputMode, Verifier};
 
 use oktin_cuda::resident::{DeviceBuf as Buf, DeviceWeight, GpuQ4Quantizer};
 use oktin_loader::{AdviceHint, ModelFormatLoader, SafeTensorsLoader, TensorDtype};
@@ -146,6 +148,7 @@ struct Batch {
     projection: usize,
     stream: Raw,
     short_q4: bool,
+    verify: bool,
 }
 impl Linear {
     fn run(&self, x: &Buf, out: &Buf, batch: Batch) -> Result<()> {
@@ -154,7 +157,11 @@ impl Linear {
             projection,
             stream,
             short_q4,
+            verify,
         } = batch;
+        if verify {
+            return self.verify_rows(x, out, active, stream);
+        }
         let rows = if projection > active && matches!(self.weight, DeviceWeight::Q4 { .. }) {
             active.max(64)
         } else {
@@ -486,7 +493,14 @@ impl Hybrid {
             ))?;
         }
         graphs.borrow_mut().run(key, Some((t, p)), |stream| {
-            self.enqueue(s, ptr::null_mut(), 1, true, stream, key.capacity)
+            self.enqueue(
+                s,
+                ptr::null_mut(),
+                1,
+                OutputMode::Last,
+                stream,
+                key.capacity,
+            )
         })?;
         unsafe {
             check(oktin_cuda_memcpy_d2h(
@@ -533,6 +547,11 @@ impl Hybrid {
         }
         let key =
             qwen35::GraphKey::for_chunk(s.pos as usize, n, projection, !image.is_null(), emit);
+        let mode = if emit {
+            OutputMode::Last
+        } else {
+            OutputMode::None
+        };
         if let (Some(graphs), Some(key)) = (&self.graphs, key) {
             unsafe {
                 check(oktin_cuda_memcpy_h2d(
@@ -542,10 +561,10 @@ impl Hybrid {
                 ))?;
             }
             graphs.borrow_mut().run(key, None, |stream| {
-                self.enqueue(s, image, projection, emit, stream, key.capacity)
+                self.enqueue(s, image, projection, mode, stream, key.capacity)
             })?;
         } else {
-            self.enqueue(s, image, projection, emit, ptr::null_mut(), 0)?;
+            self.enqueue(s, image, projection, mode, ptr::null_mut(), 0)?;
         }
         self.span.pos += s.count;
         Ok(())
@@ -556,7 +575,7 @@ impl Hybrid {
         s: Span,
         image: F,
         projection: usize,
-        emit: bool,
+        mode: OutputMode<'_>,
         stream: Raw,
         capacity: usize,
     ) -> Result<()> {
@@ -566,6 +585,7 @@ impl Hybrid {
             projection,
             stream,
             short_q4: self.short_q4,
+            verify: matches!(mode, OutputMode::All(_)),
         };
         let t = &self.scratch;
         let x = t.x.as_f32_ptr();
@@ -679,8 +699,20 @@ impl Hybrid {
                 layer.down.run(&t.norm, &t.residual, batch)?;
                 skip = residual;
             }
-            if !emit {
-                return Ok(());
+            match mode {
+                OutputMode::None => return Ok(()),
+                OutputMode::All(verifier) => {
+                    check(owl35_norm(
+                        x,
+                        residual,
+                        self.norm.as_ptr(),
+                        norm,
+                        s.count,
+                        stream,
+                    ))?;
+                    return verifier.score(&self.head, &t.norm, n, stream);
+                }
+                OutputMode::Last => {}
             }
             let last = (n - 1) * H;
             check(owl35_norm(
@@ -751,6 +783,9 @@ pub struct Worker {
     pub model_id: String,
     tok: Tokenizer,
     tower: Tower,
+    // Drop speculative graphs before the model buffers they reference.
+    verifier: Option<Verifier>,
+    drafter: Option<oktin_owl::speculate::Drafter>,
     decoder: Hybrid,
     cache: cache::PrefixCache,
 }
@@ -772,12 +807,19 @@ impl Worker {
         let loader = SafeTensorsLoader::open_qwen3_5_vl(path)?;
         let tower = Tower::load(&loader, spec)?;
         let decoder = Hybrid::load(&loader, &tok)?;
+        let drafter = if std::env::var("OKTIN_VL_POINT_SPEC").as_deref() == Ok("1") {
+            oktin_owl::speculate::Drafter::from_tokenizer(&tok)
+        } else {
+            None
+        };
         let model_id = std::env::var("OKTIN_MODEL_ID").unwrap_or_else(|_| "qwen3.5-9b".into());
         eprintln!("Loaded {model_id} with native Qwen3.5-9B hybrid decoder");
         Ok(Self {
             model_id,
             tok,
             tower,
+            verifier: None,
+            drafter,
             decoder,
             cache: cache::PrefixCache::default(),
         })
@@ -864,6 +906,12 @@ impl Worker {
         let mut answer = Vec::new();
         let mut pending = std::collections::VecDeque::new();
         let mut point_launches = 0usize;
+        let draft = if oktin_owl::speculate::enabled(self.drafter.is_some(), point, req) {
+            self.drafter
+        } else {
+            None
+        };
+        let mut stats_spec = verify::Stats::default();
         let mut finish = "stop";
         let text = loop {
             if qwen35::END.contains(&next) {
@@ -879,11 +927,30 @@ impl Worker {
                 finish = "length";
                 break qwen35::check(grammar, self.tok.decode(&answer, true)?)?;
             }
-            if point && self.decoder.point_loop.is_some() {
+            if point && (self.decoder.point_loop.is_some() || draft.is_some()) {
                 if pending.is_empty() {
-                    let generated = self.decoder.decode_point(next, limit - answer.len())?;
-                    point_launches += 1;
-                    pending.extend(generated.ids[..generated.count as usize].iter().copied());
+                    let remaining = limit - answer.len();
+                    let proposal = draft
+                        .as_ref()
+                        .map_or(&[][..], |d| d.propose(&answer, remaining));
+                    if !proposal.is_empty() {
+                        if self.verifier.is_none() {
+                            self.verifier = Some(Verifier::new(&self.decoder)?);
+                        }
+                        let verifier = self.verifier.as_mut().ok_or("missing point verifier")?;
+                        let verified =
+                            verifier.run(&mut self.decoder, next, proposal, &mut stats_spec)?;
+                        pending.extend(verified);
+                    } else if self.decoder.point_loop.is_some() {
+                        let stride = draft
+                            .as_ref()
+                            .map_or(remaining, |d| d.stride(&answer, remaining));
+                        let generated = self.decoder.decode_point(next, stride)?;
+                        point_launches += 1;
+                        pending.extend(generated.ids[..generated.count as usize].iter().copied());
+                    } else {
+                        pending.push_back(self.decoder.decode(next)?);
+                    }
                 }
                 next = pending.pop_front().ok_or("missing point token")?;
             } else {
@@ -891,7 +958,13 @@ impl Worker {
             }
         };
         let (captures, replays) = self.decoder.stats();
-        Ok(json!({
+        if draft.is_some() && std::env::var("OKTIN_VL_SPEC_STATS").as_deref() == Ok("1") {
+            eprintln!(
+                "spec blocks={} proposed={} accepted={} rollbacks={}",
+                stats_spec.blocks, stats_spec.proposed, stats_spec.accepted, stats_spec.rollbacks
+            );
+        }
+        let mut reply = json!({
             "id":"chatcmpl-owl","object":"chat.completion","model":self.model_id,
             "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":finish}],
             "usage":{"prompt_tokens":count,"completion_tokens":answer.len(),"total_tokens":count+answer.len()},
@@ -899,6 +972,13 @@ impl Worker {
                        "decoder_captures":captures-stats.0,"decoder_replays":replays-stats.1,
                        "short_q4":self.decoder.short_q4,"point_launches":point_launches,"fused_head":self.decoder.fused_head,
                        "vision_ms":vision_ms,"graph_replay":replay,"vision_cached":cache_n>0,"cache_n":cache_n}
-        }))
+        });
+        if draft.is_some() {
+            reply["timings"]["speculative"] = json!({
+                "blocks":stats_spec.blocks,"proposed":stats_spec.proposed,
+                "accepted":stats_spec.accepted,"rollbacks":stats_spec.rollbacks
+            });
+        }
+        Ok(reply)
     }
 }

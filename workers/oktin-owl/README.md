@@ -33,6 +33,16 @@ Set `OKTIN_VL_FRAME_CACHE=0` or send `cache_prompt=false` to opt out. Text-only 
 
 Greedy selection runs on the GPU. The fused BF16 output projection retains the best score and ID per block and reduces them over the full vocabulary. Tied logits select the smallest ID. Any non-finite logit fails the request.
 
+### Optional verified speculative decoding for point responses
+
+Set `OKTIN_VL_POINT_SPEC=1` on a hybrid worker to enable a small format-based drafter. It is off by default. A request can opt out with `"speculative": false`. Ordinary chat, the original dense worker and the shared engine keep their existing paths. Selection depends on the worker setting, the point response contract and compatible tokenizer pieces. No checkpoint name or fixed token IDs are used to choose proposals.
+
+The drafter suggests the separator between coordinates based on already emitted tokens. The model still predicts all digits. A single causal pass scores the current token and up to two proposed tokens against the entire vocabulary. Each draft ID must match the target's greedy choice in order. A fully accepted block also returns the next target prediction. The Q4 verification kernel matches the decode GEMV packing and accumulation order, and the BF16 head shares its weight reads across rows.
+
+The verifier checkpoints only recurrent state and convolution history on the first attempt and refreshes that checkpoint before every block. This takes 50.25 MiB on the supported 9B layout. On a mismatch, the old position hides speculative KV rows. The worker restores recurrent state and history, replays the accepted inputs with scalar decode and returns the model's correction. Speculative graphs are separate from prompt graphs.
+
+The `timings.speculative` object reports `blocks`, `proposed`, `accepted` and `rollbacks`. For local benchmarks `OKTIN_VL_SPEC_STATS=1` also prints these counters to stderr. They include no generated text. Incompatible tokenization or a prefix with no applicable proposal uses regular generation.
+
 ### Hybrid kernels on SM86
 
 - Each GDN block prepares causal convolution, SiLU and Q/K normalization once per head and token. It reuses the input normalization scratch after the projections. The convolution preserves the SM86 rounding order. Convolution history and decay gates share a launch.
@@ -108,6 +118,12 @@ With the Qwen3.5 worker running and caching enabled, exercise eviction, suffix p
 python3 tests/hybrid_cache.py --port 8080 --check-graphs --check-point-loop a.png b.png c.png d.png e.png
 ```
 
+Add `--check-speculative` to test an opted-in worker against the same request with speculation disabled. The live CUDA test below needs the checkpoint in `OKTIN_MODEL_DIR` and enough free VRAM to load it. It deliberately rejects proposals at both possible positions and checks subsequent IDs and all live state bytes against single-token decoding.
+
+```sh
+cargo test --locked --release --features cuda --bin oktin-owl live_verification_parity -- --ignored
+```
+
 The CUDA test for short Q4 projections compares against the original kernel in the worker's release archive. Use the archive from the same SM86 build. Run the full projection sizes for timing and the small irregular shapes under Compute Sanitizer.
 
 ```sh
@@ -127,6 +143,17 @@ python3 tests/venus.py /path/to/UI-Venus/models/grounding/test_cases --port 8081
 ```
 
 The client compares returned pixel coordinates with each annotated bounding box. The three examples are a smoke test and do not estimate benchmark accuracy.
+
+### RTX A4000 verified speculation replay
+
+The same 68 local point requests over 10 synthetic screenshots were replayed with `OKTIN_VL_POINT_SPEC=1`. Request hashes and both raw and refined point coordinates matched a69a4bf on every row. The checkpoint was UI-Venus-2-9B. Both builds had 58 prefix hits.
+
+| Version | Mean | Median | p95 | 10 first frames | 58 revisits | VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| a69a4bf | 726.89 ms | 500.81 ms | 2323.83 ms | 2113.88 ms | 487.76 ms | 9710 MiB |
+| Verified point speculation | 694.72 ms | 467.96 ms | 2262.64 ms | 2055.57 ms | 460.09 ms | 9776 MiB |
+
+The target accepted 129 of 131 proposed tokens in 68 verification blocks. The two rejections caused rollbacks on zero-based requests 15 and 63. These counters refer only to proposed separator tokens. Each coordinate digit still came from the target model. Latency improved on 66 requests. This is a single serial loopback replay with startup and cooldown excluded. VRAM is the largest worker sample at about 200 ms intervals.
 
 ### RTX A4000 staged SM86 replay
 

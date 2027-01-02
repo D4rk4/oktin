@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 
-def exercise(port, images, check_graphs=False, check_point_loop=False):
+def exercise(port, images, check_graphs=False, check_point_loop=False, check_speculative=False):
     endpoint = f"http://127.0.0.1:{port}/v1"
     with urlopen(endpoint + "/models", timeout=5) as response:
         model = json.load(response)["data"][0]["id"]
@@ -33,6 +33,7 @@ def exercise(port, images, check_graphs=False, check_point_loop=False):
         with urlopen(request, timeout=60) as response:
             result = json.load(response)
         timing = result["timings"]
+        assert "speculative" not in timing, "ordinary chat must keep its original decode path"
         if check_graphs:
             assert timing["short_q4"]
             captures += timing["decoder_captures"]
@@ -62,7 +63,7 @@ def exercise(port, images, check_graphs=False, check_point_loop=False):
     if check_graphs:
         assert replays > 0
         print(f"PASS decoder graphs, {captures} captures and {replays} replays")
-    if check_point_loop:
+    if check_point_loop or check_speculative:
         # A point reply has a varying number of digit tokens. The model
         # selects every one of them using the complete vocabulary.
         image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data[0]}}
@@ -75,10 +76,22 @@ def exercise(port, images, check_graphs=False, check_point_loop=False):
         with urlopen(request, timeout=60) as response:
             result = json.load(response)
         timing = result["timings"]
-        assert timing["fused_head"] and timing["point_launches"] > 0
-        assert timing["point_launches"] < result["usage"]["completion_tokens"]
         assert "point_2d" in json.loads(result["choices"][0]["message"]["content"])
-        print("PASS fused point loop", timing["point_launches"], result["usage"]["completion_tokens"])
+        if check_point_loop:
+            assert timing["fused_head"] and timing["point_launches"] > 0
+            assert timing["point_launches"] < result["usage"]["completion_tokens"]
+            print("PASS fused point loop", timing["point_launches"], result["usage"]["completion_tokens"])
+        if check_speculative:
+            stats = timing["speculative"]
+            assert 0 <= stats["accepted"] <= stats["proposed"]
+            body["speculative"] = False
+            request = Request(endpoint + "/chat/completions", json.dumps(body).encode(),
+                              {"Content-Type": "application/json"})
+            with urlopen(request, timeout=60) as response:
+                plain = json.load(response)
+            assert "speculative" not in plain["timings"]
+            assert plain["choices"] == result["choices"] and plain["usage"] == result["usage"]
+            print("PASS speculative and plain point parity", stats)
     print("PASS four-slot LRU, suffix parity, opt-out, prefix, session, user and text reset")
 
 
@@ -88,5 +101,6 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--check-graphs", action="store_true")
     parser.add_argument("--check-point-loop", action="store_true")
+    parser.add_argument("--check-speculative", action="store_true")
     args = parser.parse_args()
-    exercise(args.port, args.images, args.check_graphs, args.check_point_loop)
+    exercise(args.port, args.images, args.check_graphs, args.check_point_loop, args.check_speculative)
