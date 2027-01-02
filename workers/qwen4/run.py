@@ -1,5 +1,6 @@
 """Launch the Qwen4-MoE NVFP4 text engine on one CUDA device."""
 import os
+import sys
 from pathlib import Path
 
 import torch
@@ -149,6 +150,23 @@ class Engine:
             yield token
 
 
+def batch_capacity(c):
+    if os.getenv("OKTIN_Q4_BATCH", "0") == "0":
+        return 0
+    if os.environ["OKTIN_Q4_BATCH"] not in ("1", "grouped"):
+        raise ValueError("OKTIN_Q4_BATCH must be 0, 1 or grouped")
+    capacity = int(os.getenv("OKTIN_MAX_CONCURRENT", "4"))
+    if not 1 <= capacity <= 16 or not 2 <= c.context <= min(2048, c.indexer_budget):
+        raise ValueError("batch mode requires 1–16 slots and a dense context up to 2048")
+    if c.model_type not in ("qwen4_moe", "qwen4_moe_text"):
+        raise ValueError("batch mode requires Qwen4 MoE")
+    if (os.getenv("OKTIN_SPECULATIVE", "off") != "off"
+            or os.getenv("OKTIN_ALLOW_PREFIX_CACHE") == "1"
+            or os.getenv("OKTIN_Q4_MAPPED_PLE") == "1"):
+        raise ValueError("batch mode excludes speculative decoding, prefix caching and mapped PLE")
+    return capacity
+
+
 def main():
     root = Path(os.environ["OKTIN_MODEL_DIR"])
     name = os.environ["OKTIN_MODEL_ID"]
@@ -156,6 +174,7 @@ def main():
     if not name or len(set([name, *aliases])) != len(aliases) + 1:
         raise ValueError("model names must be distinct and nonempty")
     c = config(root, int(os.getenv("OKTIN_CONTEXT", "32768")))
+    capacity = batch_capacity(c)
     cls = TemplateCodec if c.model_type in ("qwen4_exp", "qwen4_exp_text") else Codec
     codec = cls(root, os.environ["Q4_ENCODER_SHA256"], c.vocab_size)
     configure_reductions(torch.backends.cuda, os.getenv("OKTIN_Q4_STRICT_GEMM", "0"))
@@ -170,6 +189,19 @@ def main():
         graph = os.getenv("OKTIN_GRAPHS", "1") != "0" and not mapped
         experts = next((layer.mlp.experts.mode for layer in model.layers if hasattr(layer.mlp, "experts")), "dense")
         print(f"experts={experts} mapped_ple={mapped} graphs={graph}", flush=True)
+        if capacity:
+            # In a checkout continuous/ is a sibling of qwen4/. The image bundles it locally.
+            sys.path.append(str(Path(__file__).resolve().parents[1]))
+            from batch_model import BatchModel, SerialPrefillBatch
+            from batch_server import serve as serve_batch
+            adapter = BatchModel if os.environ["OKTIN_Q4_BATCH"] == "grouped" else SerialPrefillBatch
+            batch = adapter(model, capacity, graph)
+            batch.warmup()
+            if path := os.environ.get("OKTIN_BATCH_VALIDATE"):
+                from batch_validate import validate
+                validate(batch, codec, Path(path))
+            print(f"ready {name} context={c.context} batch={capacity} pages={batch.pool.num_pages}", flush=True)
+            return serve_batch(batch, codec, name, aliases, c.context, capacity)
         engine = Engine(model, graph, draft)
         engine.warmup()
         print(f"ready {name} context={c.context} speculative={mode} allocated={torch.cuda.memory_allocated() / 2**30:.2f} GiB",

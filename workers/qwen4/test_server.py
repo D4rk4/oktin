@@ -385,10 +385,10 @@ class ServerTest(unittest.TestCase):
                         server._request(server.Reply(peer))
 
     def test_incremental_decode_does_not_buffer_the_response(self):
-        text = iter(server._decoded(b"hello", Tokenizer()))
-        self.assertEqual(next(text), "h")
-        self.assertEqual(list(server._decoded(b"\xfe" * 8, Tokenizer())), ["�" * 8])
-        self.assertEqual(list(server._decoded("🙂".encode()[:3], Tokenizer())), [])
+        text = iter(server._fragments(b"hello", Tokenizer(), False))
+        self.assertEqual(next(text), ("content", "h"))
+        self.assertEqual(list(server._fragments(b"\xfe" * 8, Tokenizer(), False)), [("content", "�" * 8)])
+        self.assertEqual(list(server._fragments("🙂".encode()[:3], Tokenizer(), False)), [])
         self.assertEqual(list(server._fragments(b"1 <", Tokenizer(), False)),
                          [("content", "1"), ("content", " "), ("content", "<")])
 

@@ -1,6 +1,7 @@
 """Private, one-request-per-connection Oktin IPC for the Qwen4 text worker."""
 
 from itertools import islice
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -152,39 +153,58 @@ def _sampling(data, remaining):
     return limit, temperature, top_p, top_k, seed
 
 
-def _decoded(ids, tokenizer):
-    # A token may end partway through a UTF-8 code point.
-    pending = []
-    for token in ids:
-        pending.append(token)
-        piece = tokenizer.decode(pending)
-        if piece.endswith("\ufffd") and len(pending) < 8:
-            continue
-        pending.clear()
-        yield piece
+class FragmentStream:
+    """Incremental Unicode and marker parsing shared by serial and batched streams."""
+
+    def __init__(self, tokenizer, thinking):
+        self.tokenizer = tokenizer
+        self.field = "reasoning_content" if thinking else "content"
+        self.pending = []
+        self.tail = ""
+        self.finished = False
+
+    def push(self, token):
+        if self.finished:
+            return []
+        # A token may end partway through a UTF-8 code point.
+        self.pending.append(token)
+        piece = self.tokenizer.decode(self.pending)
+        if piece.endswith("\ufffd") and len(self.pending) < 8:
+            return []
+        self.pending.clear()
+        self.tail += piece
+        chunks = []
+        while self.tail:
+            if self.tail.startswith("<tool_call>"):
+                self.finished = True
+                break
+            if self.tail.startswith("<think>"):
+                self.field, self.tail = "reasoning_content", self.tail[7:]
+            elif self.tail.startswith("</think>"):
+                self.field, self.tail = "content", self.tail[8:]
+            elif any(tag.startswith(self.tail) for tag in MARKERS):
+                break
+            else:
+                rest, marker, next_text = self.tail[1:].partition("<")
+                chunks.append((self.field, self.tail[0] + rest))
+                self.tail = marker + next_text
+        return chunks
+
+    def finish(self):
+        if not self.finished and self.tail == "<":
+            self.tail = ""
+            return [(self.field, "<")]
+        return []
 
 
 def _fragments(ids, tokenizer, thinking):
     """Emit complete Unicode spans. Leave tool arguments for the template parser."""
-    field = "reasoning_content" if thinking else "content"
-    tail = ""
-    for piece in _decoded(ids, tokenizer):
-        tail += piece
-        while tail:
-            if tail.startswith("<tool_call>"):
-                return
-            if tail.startswith("<think>"):
-                field, tail = "reasoning_content", tail[7:]
-            elif tail.startswith("</think>"):
-                field, tail = "content", tail[8:]
-            elif any(tag.startswith(tail) for tag in MARKERS):
-                break
-            else:
-                rest, marker, next_text = tail[1:].partition("<")
-                yield field, tail[0] + rest
-                tail = marker + next_text
-    if tail == "<":
-        yield field, tail
+    fragments = FragmentStream(tokenizer, thinking)
+    for token in ids:
+        yield from fragments.push(token)
+        if fragments.finished:
+            return
+    yield from fragments.finish()
 
 
 def _message(tokenizer, ids, thinking):
@@ -387,19 +407,26 @@ def _run(listener, jobs, engine, tokenizer, model, aliases, max_context):
         _handle(reply, _execute, method, params, engine, tokenizer, models, max_context)
 
 
-def serve(engine, tokenizer, model, aliases, max_context):
-    """Run all tokenizer and model operations on this thread, including CUDA launches."""
+@contextmanager
+def _listener():
+    """Bind the private worker socket and remove it when the owner exits."""
     path = Path(os.environ["OKTIN_WORKER_SOCKET"])
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = path.parent.lstat()
     if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
         raise PermissionError("OKTIN_WORKER_SOCKET requires a private directory")
-    jobs = queue.Queue(maxsize=8)
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
         try:
             path.chmod(0o600)
             listener.listen(16)
-            _run(listener, jobs, engine, tokenizer, model, aliases, max_context)
+            yield listener
         finally:
             path.unlink(missing_ok=True)
+
+
+def serve(engine, tokenizer, model, aliases, max_context):
+    """Run all tokenizer and model operations on this thread, including CUDA launches."""
+    jobs = queue.Queue(maxsize=8)
+    with _listener() as listener:
+        _run(listener, jobs, engine, tokenizer, model, aliases, max_context)
