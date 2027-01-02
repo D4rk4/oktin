@@ -2,6 +2,10 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=vision.cu");
+    println!("cargo:rerun-if-changed=qwen35.cuh");
+    println!("cargo:rerun-if-changed=point_decode.cuh");
+    println!("cargo:rerun-if-changed=verify.cuh");
+    println!("cargo:rerun-if-changed=short_q4.cuh");
     println!("cargo:rerun-if-changed=flash.cuh");
     println!("cargo:rerun-if-changed=tiled.cuh");
     println!("cargo:rerun-if-changed=resize.cuh");

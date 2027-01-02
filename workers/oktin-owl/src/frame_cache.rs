@@ -1,5 +1,5 @@
-// Fixed BF16 snapshots live in the tail of the runner's existing KV allocation.
-// Long requests evict the entire directory before using the full context.
+// Both decoders use the same LRU keys. Only Qwen3-VL uses fixed BF16 slots
+// at the tail of the live KV allocation.
 const SLOTS: usize = 4;
 const STRIDE: usize = 2304;
 struct Entry {
@@ -15,11 +15,16 @@ pub struct FrameCache {
     scope: (String, String),
 }
 impl FrameCache {
-    pub fn select_scope(&mut self, user: &str, session: &str) {
+    pub const SLOT_COUNT: usize = SLOTS;
+
+    /// Return true when the owner must also discard external snapshots.
+    pub fn select_scope(&mut self, user: &str, session: &str) -> bool {
         if self.scope.0 != user || self.scope.1 != session {
             self.clear();
             self.scope = (user.into(), session.into());
+            return true;
         }
+        false
     }
     pub fn clear(&mut self) {
         self.entries.clear()
