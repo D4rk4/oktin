@@ -25,13 +25,20 @@ The worker uses greedy decoding with thinking disabled. For [owl-point](../owl-p
 
 ### Qwen3.5 prefix reuse and token selection
 
-The worker keeps four recently used prefixes in memory. A hit requires identical image bytes and identical token IDs before the image embeddings. The snapshot ends at the last image embedding. The worker restores the grid, sequence position, attention KV, all 24 recurrent matrices and the three convolution history rows per GDN layer. It always processes the trailing text and generates a new answer. Even consecutive hits need a restore because generation advances the live recurrent state.
+The worker keeps four recently used prefixes in memory. A hit requires identical image bytes, the same image boundary and an exact match of every saved token ID. For point requests ending within eight rows of a 512-token chunk boundary, the worker can include the first few tokens after the image to complete that chunk. It always leaves at least one live text token. The worker restores the grid, sequence position, attention KV, all 24 recurrent matrices and the three convolution history rows per GDN layer. It processes the remaining text and generates a new answer. Even consecutive hits need a restore because generation advances the live recurrent state.
 
 Each device slot grows on demand, using 50.25 MiB for GDN plus 32 KiB per prefix token for KV. Prefixes over 2560 tokens bypass the cache. Four full slots take 521 MiB in addition to the live context. A low free-memory check can clear the cache before slot growth. The CPU keeps the original image bytes and prefix IDs for exact matching.
 
-Set `OKTIN_VL_FRAME_CACHE=0` or send `cache_prompt=false` to opt out. Text-only requests, opt-outs, inference errors and changes in tenant, user or session clear the snapshots. Anonymous callers within a tenant share a scope. Set `user` and `session_id` consistently or disable reuse if screenshots must not be retained. On a hit, `timings.cache_n` includes the leading text and image, `vision_cached` is true, `vision_ms` is zero and `graph_replay` is null.
+Set `OKTIN_VL_FRAME_CACHE=0` or send `cache_prompt=false` to opt out. Text-only requests, opt-outs, inference errors and changes in tenant, user or session clear the snapshots. Anonymous callers within a tenant share a scope. Set `user` and `session_id` consistently or disable reuse if screenshots must not be retained. On a hit, `timings.cache_n` counts all restored tokens including any text after the image, `vision_cached` is true, `vision_ms` is zero and `graph_replay` is null.
 
-Greedy selection runs on the GPU. A two-stage reduction returns one 32-bit token ID. Tied logits select the smallest ID. Any non-finite logit fails the request.
+Greedy selection runs on the GPU. The fused BF16 output projection retains the best score and ID per block and reduces them over the full vocabulary. Tied logits select the smallest ID. Any non-finite logit fails the request.
+
+### Hybrid kernels on SM86
+
+- Each GDN block prepares causal convolution, SiLU and Q/K normalization once per head and token. It reuses the input normalization scratch after the projections. The convolution preserves the SM86 rounding order. Convolution history and decay gates share a launch.
+- With CUDA 12.4 or newer and decoder graphs enabled, a conditional WHILE graph can generate up to 32 point tokens per launch. Every step evaluates the full vocabulary. A conservative continuation table returns control to the Rust parser at a possible terminator, unusual piece or the output limit. The regular chat path keeps single-token generation.
+- Set `OKTIN_VL_POINT_LOOP=0` to disable the device loop or `OKTIN_VL_FUSED_HEAD=0` to use the original BF16 GEMV and separate argmax. The counters `timings.point_launches` and `timings.fused_head` report device loop launches and the projection setting.
+- D256 attention shares KV reads across four query heads for capacities up to 2048 and two up to 4096. Smaller batches (under 16 rows) and larger contexts use the one-head kernel.
 
 ### Qwen3.5 decoder graphs and short Q4 projections
 
@@ -98,7 +105,7 @@ The Qwen3.5 CUDA test checks greedy selection, compares the recurrent update wit
 With the Qwen3.5 worker running and caching enabled, exercise eviction, suffix parity and scope changes with five distinct local screenshots.
 
 ```sh
-python3 tests/hybrid_cache.py --port 8080 --check-graphs a.png b.png c.png d.png e.png
+python3 tests/hybrid_cache.py --port 8080 --check-graphs --check-point-loop a.png b.png c.png d.png e.png
 ```
 
 The CUDA test for short Q4 projections compares against the original kernel in the worker's release archive. Use the archive from the same SM86 build. Run the full projection sizes for timing and the small irregular shapes under Compute Sanitizer.
@@ -109,6 +116,8 @@ lib=$(find target/release -name liboktin_kernels.a | head -1)
 nvcc -O3 --use_fast_math -std=c++17 -arch=sm_86 tests/short_q4.cu "$lib" -o /tmp/oktin-short-q4
 /tmp/oktin-short-q4
 compute-sanitizer --tool memcheck /tmp/oktin-short-q4 quick
+nvcc -O3 --use_fast_math -std=c++17 -arch=sm_86 tests/point_decode.cu "$lib" -o /tmp/oktin-point-decode
+compute-sanitizer --tool memcheck /tmp/oktin-point-decode
 ```
 
 For an end-to-end smoke test, run the Venus worker and owl-point, then pass the local [UI-Venus-2 grounding fixtures](https://github.com/inclusionAI/UI-Venus/tree/UI-Venus-2/models/grounding/test_cases) to the following command. Python is only needed for this optional client.
@@ -119,7 +128,21 @@ python3 tests/venus.py /path/to/UI-Venus/models/grounding/test_cases --port 8081
 
 The client compares returned pixel coordinates with each annotated bounding box. The three examples are a smoke test and do not estimate benchmark accuracy.
 
-### RTX A4000 decoder graph and short Q4 replay
+### RTX A4000 staged SM86 replay
+
+The following cumulative builds used the same 68 local requests, image order and scoring as 9fb3db4. Every retained stage reproduced both the raw model points and the final coordinates exactly. All had 58 prefix hits and zero HTTP errors. The timings are from one serial replay per build, excluding startup and cooldown. VRAM is the largest worker sample during each replay.
+
+| Version | Mean | Median | p95 | 10 new frames | 58 hits | MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9fb3db4 | 752.37 | 530.76 | 2370.78 | 2147.59 | 511.82 | 9710 |
+| A · extended prefix | 725.33 | 495.78 | 2349.93 | 2133.57 | 482.53 | 9710 |
+| B · fused GDN | 732.34 | 503.25 | 2365.55 | 2144.08 | 488.93 | 9710 |
+| C · head and point loop | 734.29 | 504.20 | 2358.80 | 2144.62 | 491.13 | 9710 |
+| D · grouped attention | 726.89 | 500.81 | 2323.83 | 2113.88 | 487.76 | 9710 |
+
+All time columns are in milliseconds. A and D differed by only 1.56 ms on average. B and C showed no end-to-end speedup over A on this workload. An earlier GDN experiment retained all 68 bounding-box hits but changed three coordinates. Preserving the original FP32 contraction order resolved those differences. These numbers measure one local workload with repeated screens.
+
+### RTX A4000 decoder graph and short Q4 replay on 9fb3db4
 
 The same 68 local requests and ten images were replayed against the optimized worker. Both versions used the four-slot prefix cache. Request hashes and both raw and refined coordinates matched 11d3739 for every request. Both scored 68/68 before and after refinement. The update reduced latency for 66 of 68 requests.
 
