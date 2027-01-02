@@ -116,6 +116,17 @@ It uses about 1.9 GiB extra for swizzled scales. If no suitable heuristic
 is available, the portable MMA path handles the panel. Weight-only mode
 takes precedence. This optimization was measured on Thor.
 
+Two independent process settings reproduce the arithmetic boundaries of
+the GB10 comparison profile. Both are off by default. Set them before
+starting the daemon and use a fresh cache when comparing profiles.
+
+- `OKTIN_Q4_FUSED_SHARED=1` rounds the shared SiLU result to BF16, then
+  accumulates the shared gate and residual update in FP32 through the
+  last fused multiply-add.
+- `OKTIN_Q4_BF16_HEAD=1` rounds the vocabulary projection to BF16 after
+  FP32 accumulation. This bypasses FP32 vocabulary screening because a
+  rounded tie may include a candidate outside the FP32 shortlist.
+
 For greedy 35B decode, an INT8 estimate and bounds on the quantization error
 discard vocabulary tiles that cannot contain the winner. The remaining
 tiles use the original BF16 weights with FP32 scores. Only the winning
@@ -164,3 +175,40 @@ matrix, evaluate the four programs from `answers.jsonl` in isolated,
 network-free sandboxes using the original 100 cases per task (seed 74113).
 Do not execute the generated code on the host. A short-prompt or
 reasoning-enabled run is a different benchmark.
+
+## Offline comparison with a teacher
+
+`cargo run --release --locked -p oktin-daemon --example qwen4_compare -- REF RUN 35`
+compares two directories of captured rows. Use `38` for Flash Next.
+This is an offline diagnostic. The server does not write activations.
+Use separate capture builds with synthetic inputs and disable graph replay.
+Verify the prompt token sequence and positions before comparing any rows.
+
+Each directory contains `000.bin` through `063.bin`. Row 0 is the prompt's
+last position. For row i > 0, feed the teacher's token i − 1 to both models
+even when their predictions differ. REF also contains `answer.ids`, a JSON
+array of the 64 teacher predictions. The comparator checks these against
+the full reference logits.
+
+Each file contains contiguous little-endian BF16 arrays in this order.
+Use L = 40, H = 2048, V = 4096, E = 256 for 35B and L = 48, H = 2560,
+V = 6144, E = 512 for Flash Next. G = 3L/4 skips the full-attention layers.
+
+| Boundary | Shape |
+|---|---|
+| Attention residual | L × 4H |
+| Attention input | L × H |
+| QKV followed by Z | G × (4H + V) |
+| GDN output projection input and output | G × V, G × H |
+| Attention output | L × H |
+| MLP residual and input | L × 4H, L × H |
+| Router and MLP output | L × E, L × H |
+| Final residual, head input, logits | 4H, H, 248320 |
+
+RUN may append 248320 little-endian FP32 scores per row. The comparator
+writes layer metrics, per-position predictions and summaries in RUN.
+Report ties at the expert cutoff separately. The canonical tie order cannot
+identify the original backend's selection among tied experts.
+For isolated replay, interpret only the operations whose inputs were
+explicitly replaced with the reference tensors. Injecting one row does
+not reproduce an entire recurrent state or KV history.

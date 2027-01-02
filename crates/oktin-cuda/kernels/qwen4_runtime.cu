@@ -228,14 +228,23 @@ __global__ void route(Work *a) {
             p[k] /= mass;
     }
 }
-__global__ void swiglu(Work *a, int n) {
+__global__ void swiglu(Work *a, int n, bool round_silu) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     float x = f(a->tmp[i]);
-    a->tmp[i] = bf(x * sig(x) * f(a->tmp[n * hidden_ff + i]));
+    float gate = x * sig(x);
+    a->tmp[i] = bf((round_silu ? f(bf(gate)) : gate) * f(a->tmp[n * hidden_ff + i]));
 }
 __global__ void widen(Work *a) {
     int i = blockIdx.x * 256 + threadIdx.x;
     a->input[i] = f(a->mix[i]);
+}
+// The CUTLASS reference materializes SiLU in BF16 but keeps the shared
+// gate and the HC residual update in FP32 through the final FMA.
+__global__ void shared_residual(Work *a) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    int col = i / S * H + i % H;
+    float merged = fmaf(f(a->y[col]), sig(f(a->gate[i / S])), f(bf(a->routed[col])));
+    a->x[i] = bf(fmaf(a->scale[i / H], merged, f(a->x[i])));
 }
 __global__ void shared_add(Work *a) {
     int i = blockIdx.x * 256 + threadIdx.x;
@@ -318,14 +327,41 @@ extern "C" int oq_moe(Work *a, cublasHandle_t h, const void *const *w, int n) {
     }
     TRY(mm(h, a->mix, W(2), a->tmp, n, H, hidden_ff));
     TRY(mm(h, a->mix, W(3), a->tmp + n * hidden_ff, n, H, hidden_ff));
-    swiglu<<<n * hidden_ff / 128, 128, 0, g_stream>>>(a, n);
+    static const bool fused = [] {
+        const char *mode = getenv("OKTIN_Q4_FUSED_SHARED");
+        return mode && mode[0] == '1' && mode[1] == 0;
+    }();
+    swiglu<<<n * hidden_ff / 128, 128, 0, g_stream>>>(a, n, fused);
     TRY(mm(h, a->tmp, W(4), a->y, n, hidden_ff, H));
-    shared_add<<<n * H / 256, 256, 0, g_stream>>>(a);
-    add<<<n * S / 256, 256, 0, g_stream>>>(a);
+    if (fused) {
+        shared_residual<<<n * S / 256, 256, 0, g_stream>>>(a);
+    } else {
+        shared_add<<<n * H / 256, 256, 0, g_stream>>>(a);
+        add<<<n * S / 256, 256, 0, g_stream>>>(a);
+    }
     return cudaGetLastError();
 }
+namespace {
+bool bf16_vocabulary() {
+    static const bool enabled = [] {
+        const char *mode = getenv("OKTIN_Q4_BF16_HEAD");
+        return mode && mode[0] == '1' && mode[1] == 0;
+    }();
+    return enabled;
+}
+// Match the checkpoint's BF16 output projection before sampling. The
+// reduction is still FP32, including all split-K partials.
+__global__ void round_head(float *scores, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        scores[i] = __bfloat162float(__float2bfloat16_rn(scores[i]));
+}
+} // namespace
 extern "C" int oq_logits(Work *a, const B *head, int n) {
-    return oktin_qwen4_logits(a->mix, head, a->logits, n, V, H, g_stream);
+    TRY(oktin_qwen4_logits(a->mix, head, a->logits, n, V, H, g_stream));
+    if (bf16_vocabulary())
+        round_head<<<(n * V + 255) / 256, 256, 0, g_stream>>>(a->logits, n * V);
+    return cudaGetLastError();
 }
 extern "C" int oq_download(Work *a, int n, float *dst) {
     return cudaMemcpyAsync(dst, a->logits, size_t(n) * V * sizeof(float), cudaMemcpyDeviceToHost,
@@ -723,6 +759,9 @@ extern "C" int oq_pack_head(Screen *w, const B *head) {
     return cudaStreamSynchronize(nullptr);
 }
 extern "C" int oq_greedy_head(Work *a, const Screen *w, const B *head, int n) {
+    // A BF16 tie may include a tile excluded by FP32 screening.
+    if (bf16_vocabulary())
+        return oq_logits(a, head, n);
     auto *q = reinterpret_cast<Query *>(&a->scratch);
     quant_rows<<<n, 256, 0, g_stream>>>(a->mix, q->x, q->scale, q->norm, q->error);
     TRY(oktin_qwen4_draft_scores(q->x, q->scale, w->w, w->scale, q->scores, n, V, g_stream));
