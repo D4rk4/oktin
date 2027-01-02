@@ -94,7 +94,11 @@ extern "C" int owl35_loop_begin(cudaStream_t stream,cudaGraph_t *graph,
     node.conditional.type=cudaGraphCondTypeWhile;
     node.conditional.size=1;
     cudaGraphNode_t loop;
+#if CUDART_VERSION >= 13000
+    rc=cudaGraphAddNode(&loop,*graph,nullptr,nullptr,0,&node);
+#else
     rc=cudaGraphAddNode(&loop,*graph,nullptr,0,&node);
+#endif
     if (rc!=cudaSuccess) return int(rc);
     return int(cudaStreamBeginCaptureToGraph(stream,node.conditional.phGraph_out[0],
                nullptr,nullptr,0,cudaStreamCaptureModeThreadLocal));
