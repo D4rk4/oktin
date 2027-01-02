@@ -6,6 +6,17 @@ use oktin_owl::qwen35::GraphKey;
 const LIMIT: usize = 12;
 
 unsafe extern "C" {
+    fn owl35_loop_begin(stream: Raw, graph: *mut Raw, handle: *mut u64) -> i32;
+    fn owl35_loop_step(
+        stream: Raw,
+        handle: u64,
+        input: Raw,
+        token: Raw,
+        position: Raw,
+        more: Raw,
+        output: Raw,
+    ) -> i32;
+    fn owl35_loop_end(stream: Raw, graph: Raw, exec: *mut Raw) -> i32;
     fn oktin_cuda_stream_create_detached(stream: *mut Raw) -> i32;
     fn oktin_cuda_stream_destroy(stream: Raw) -> i32;
     fn oktin_cuda_get_active_stream() -> Raw;
@@ -19,6 +30,7 @@ unsafe extern "C" {
 
 struct Entry {
     key: GraphKey,
+    looped: bool,
     graph: Raw,
     exec: Raw,
 }
@@ -41,6 +53,7 @@ impl Drop for Entry {
 
 struct Recording {
     stream: Raw,
+    parent: Raw,
     previous: Raw,
     active: bool,
 }
@@ -50,7 +63,11 @@ impl Drop for Recording {
         // Always restore the per-thread stream, even on a failed kernel launch.
         unsafe {
             if self.active {
-                oktin_cuda_graph_abort_capture(self.stream);
+                if self.parent.is_null() {
+                    oktin_cuda_graph_abort_capture(self.stream);
+                } else {
+                    owl35_loop_end(self.stream, self.parent, ptr::null_mut());
+                }
             }
             oktin_cuda_set_active_stream(self.previous);
         }
@@ -66,8 +83,18 @@ pub(super) struct Graphs {
 }
 
 impl Graphs {
-    pub fn run(&mut self, key: GraphKey, enqueue: impl FnOnce(Raw) -> Result<()>) -> Result<()> {
-        if let Some(i) = self.entries.iter().position(|g| g.key == key) {
+    pub fn run(
+        &mut self,
+        key: GraphKey,
+        repeat: Option<(&super::Scratch, &super::PointLoop)>,
+        enqueue: impl FnOnce(Raw) -> Result<()>,
+    ) -> Result<()> {
+        let looped = repeat.is_some();
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|g| g.key == key && g.looped == looped)
+        {
             let entry = self.entries.remove(i);
             entry.launch()?;
             self.entries.push(entry);
@@ -76,6 +103,7 @@ impl Graphs {
         }
         let mut entry = Entry {
             key,
+            looped,
             graph: ptr::null_mut(),
             exec: ptr::null_mut(),
         };
@@ -86,20 +114,41 @@ impl Graphs {
                 check(oktin_cuda_stream_create_detached(&mut self.stream))?;
             }
             let previous = oktin_cuda_get_active_stream();
-            check(oktin_cuda_graph_begin_capture(self.stream))?;
+            let mut handle = 0u64;
+            if looped {
+                check(owl35_loop_begin(self.stream, &mut entry.graph, &mut handle))?;
+            } else {
+                check(oktin_cuda_graph_begin_capture(self.stream))?;
+            }
             let mut recording = Recording {
                 stream: self.stream,
+                parent: entry.graph,
                 previous,
                 active: true,
             };
             oktin_cuda_set_active_stream(self.stream);
             enqueue(self.stream)?;
+            if let Some((t, p)) = repeat {
+                check(owl35_loop_step(
+                    self.stream,
+                    handle,
+                    t.ids.as_ptr(),
+                    t.token.as_ptr(),
+                    t.position.as_ptr(),
+                    p.more.as_ptr(),
+                    p.output.as_ptr(),
+                ))?;
+            }
             recording.active = false;
-            check(oktin_cuda_graph_end_and_instantiate(
-                self.stream,
-                &mut entry.graph,
-                &mut entry.exec,
-            ))?;
+            if looped {
+                check(owl35_loop_end(self.stream, entry.graph, &mut entry.exec))?;
+            } else {
+                check(oktin_cuda_graph_end_and_instantiate(
+                    self.stream,
+                    &mut entry.graph,
+                    &mut entry.exec,
+                ))?;
+            }
         }
         entry.launch()?;
         if self.entries.len() >= LIMIT {

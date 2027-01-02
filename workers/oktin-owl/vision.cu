@@ -424,4 +424,5 @@ extern "C" int owl_render(VisionSession *s, const unsigned char *pixels, int w, 
     return rc ? rc : int(err);
 }
 #include "qwen35.cuh"
+#include "point_decode.cuh"
 #include "short_q4.cuh"

@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 
-def exercise(port, images, check_graphs=False):
+def exercise(port, images, check_graphs=False, check_point_loop=False):
     endpoint = f"http://127.0.0.1:{port}/v1"
     with urlopen(endpoint + "/models", timeout=5) as response:
         model = json.load(response)["data"][0]["id"]
@@ -62,6 +62,23 @@ def exercise(port, images, check_graphs=False):
     if check_graphs:
         assert replays > 0
         print(f"PASS decoder graphs, {captures} captures and {replays} replays")
+    if check_point_loop:
+        # A point reply has a varying number of digit tokens. The model
+        # selects every one of them using the complete vocabulary.
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data[0]}}
+        instruction = {"type": "text", "text": 'Locate: the first visible label. Output only JSON '
+                       '{"point_2d":[x,y]} with coordinates normalized to 0-1000.'}
+        body = {"model": model, "messages": [{"role": "user", "content": [image, instruction]}],
+                "temperature": 0, "max_tokens": 36, "grammar": "point_2d"}
+        request = Request(endpoint + "/chat/completions", json.dumps(body).encode(),
+                          {"Content-Type": "application/json"})
+        with urlopen(request, timeout=60) as response:
+            result = json.load(response)
+        timing = result["timings"]
+        assert timing["fused_head"] and timing["point_launches"] > 0
+        assert timing["point_launches"] < result["usage"]["completion_tokens"]
+        assert "point_2d" in json.loads(result["choices"][0]["message"]["content"])
+        print("PASS fused point loop", timing["point_launches"], result["usage"]["completion_tokens"])
     print("PASS four-slot LRU, suffix parity, opt-out, prefix, session, user and text reset")
 
 
@@ -70,5 +87,6 @@ if __name__ == "__main__":
     parser.add_argument("images", type=Path, nargs=5)
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--check-graphs", action="store_true")
+    parser.add_argument("--check-point-loop", action="store_true")
     args = parser.parse_args()
-    exercise(args.port, args.images, args.check_graphs)
+    exercise(args.port, args.images, args.check_graphs, args.check_point_loop)

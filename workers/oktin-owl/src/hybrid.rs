@@ -34,6 +34,8 @@ struct Span {
 type Raw = *mut c_void;
 type F = *mut f32;
 unsafe extern "C" {
+    fn owl35_loop_supported() -> i32;
+    fn owl35_head(weight: Raw, x: F, work: Raw, token: Raw, stream: Raw) -> i32;
     fn owl35_embed(table: Raw, ids: Raw, image: F, x: F, s: Span, stream: Raw) -> i32;
     fn owl35_norm(x: F, residual: F, weight: Raw, out: F, n: i32, stream: Raw) -> i32;
     fn owl35_short_q4(
@@ -336,9 +338,44 @@ impl Scratch {
         })
     }
 }
+#[repr(C)]
+#[derive(Default)]
+struct Generated {
+    limit: u32,
+    count: u32,
+    ids: [u32; 32],
+}
+
+struct PointLoop {
+    more: Buf,
+    output: Buf,
+}
+
+impl PointLoop {
+    fn new(tok: &Tokenizer) -> Result<Self> {
+        let mut more = vec![0u8; VOCAB];
+        // A conservative allow-list for continuing on device. It never
+        // restricts argmax. All other tokens return to the existing parser.
+        for (piece, id) in tok.get_vocab(false) {
+            if (id as usize) < VOCAB
+                && !piece.is_empty()
+                && piece.chars().all(|c| "0123456789[, -ĠĊĉ".contains(c))
+            {
+                more[id as usize] = 1;
+            }
+        }
+        Ok(Self {
+            more: Buf::upload_bytes(&more)?,
+            output: Buf::alloc(size_of::<Generated>())?,
+        })
+    }
+}
+
 pub struct Hybrid {
     // Drop graphs before the weights, live state and scratch that they reference.
     graphs: Option<RefCell<graph::Graphs>>,
+    point_loop: Option<PointLoop>,
+    fused_head: bool,
     short_q4: bool,
     embedding: Buf,
     layers: Vec<Layer>,
@@ -349,7 +386,7 @@ pub struct Hybrid {
 }
 
 impl Hybrid {
-    pub fn load(loader: &SafeTensorsLoader) -> Result<Self> {
+    pub fn load(loader: &SafeTensorsLoader, tok: &Tokenizer) -> Result<Self> {
         if !oktin_cuda::mini_blas::q4_w4a16_is_available() {
             return Err("Qwen3.5 requires CUDA W4A16 kernels (Ampere or newer)".into());
         }
@@ -364,9 +401,20 @@ impl Hybrid {
             .map(|i| Layer::load(&mut w, i))
             .collect::<Result<Vec<_>>>()?;
         drop(w);
+        let graphs =
+            (std::env::var("OKTIN_VL_DECODER_GRAPHS").as_deref() != Ok("0")).then(RefCell::default);
+        let point_loop = if graphs.is_some()
+            && std::env::var("OKTIN_VL_POINT_LOOP").as_deref() != Ok("0")
+            && unsafe { owl35_loop_supported() } != 0
+        {
+            Some(PointLoop::new(tok)?)
+        } else {
+            None
+        };
         Ok(Self {
-            graphs: (std::env::var("OKTIN_VL_DECODER_GRAPHS").as_deref() != Ok("0"))
-                .then(RefCell::default),
+            graphs,
+            point_loop,
+            fused_head: std::env::var("OKTIN_VL_FUSED_HEAD").as_deref() != Ok("0"),
             short_q4: std::env::var("OKTIN_VL_SHORT_Q4").as_deref() != Ok("0"),
             embedding,
             layers,
@@ -398,6 +446,64 @@ impl Hybrid {
     pub fn decode(&mut self, token: u32) -> Result<u32> {
         self.forward(&[token], ptr::null_mut(), 1, true)?;
         self.next()
+    }
+
+    fn decode_point(&mut self, token: u32, remaining: usize) -> Result<Generated> {
+        let p = self.point_loop.as_ref().ok_or("point loop disabled")?;
+        let graphs = self.graphs.as_ref().ok_or("graphs disabled")?;
+        let t = &self.scratch;
+        let mut generated = Generated::default();
+        let steps = remaining.min(generated.ids.len());
+        let pos = self.span.pos as usize;
+        if steps == 0 || pos == 0 || pos + steps > CONTEXT || token as usize >= VOCAB {
+            return Err("invalid point loop".into());
+        }
+        // Reserve attention capacity through the last possible iteration.
+        let key = qwen35::GraphKey::for_chunk(pos + steps - 1, 1, 1, false, true)
+            .ok_or("invalid graph position")?;
+        let s = Span {
+            count: 1,
+            ..self.span
+        };
+        generated.limit = steps as u32;
+        // SAFETY: all allocations are stable across replays. The WHILE body
+        // updates the next id and position, and writes at most 32 entries.
+        unsafe {
+            check(oktin_cuda_memcpy_h2d(
+                t.ids.as_ptr(),
+                ptr::from_ref(&token).cast(),
+                size_of::<u32>(),
+            ))?;
+            check(oktin_cuda_memcpy_h2d(
+                t.position.as_ptr(),
+                ptr::from_ref(&s).cast(),
+                size_of::<Span>(),
+            ))?;
+            check(oktin_cuda_memcpy_h2d(
+                p.output.as_ptr(),
+                ptr::from_ref(&generated).cast(),
+                size_of::<Generated>(),
+            ))?;
+        }
+        graphs.borrow_mut().run(key, Some((t, p)), |stream| {
+            self.enqueue(s, ptr::null_mut(), 1, true, stream, key.capacity)
+        })?;
+        unsafe {
+            check(oktin_cuda_memcpy_d2h(
+                ptr::from_mut(&mut generated).cast(),
+                p.output.as_ptr(),
+                size_of::<Generated>(),
+            ))?;
+        }
+        if !(1..=steps).contains(&(generated.count as usize))
+            || generated.ids[..generated.count as usize]
+                .iter()
+                .any(|&v| v as usize >= VOCAB)
+        {
+            return Err("invalid point loop output".into());
+        }
+        self.span.pos += generated.count as i32;
+        Ok(generated)
     }
 
     fn forward(&mut self, ids: &[u32], image: F, projection: usize, emit: bool) -> Result<()> {
@@ -435,7 +541,7 @@ impl Hybrid {
                     size_of::<Span>(),
                 ))?;
             }
-            graphs.borrow_mut().run(key, |stream| {
+            graphs.borrow_mut().run(key, None, |stream| {
                 self.enqueue(s, image, projection, emit, stream, key.capacity)
             })?;
         } else {
@@ -585,6 +691,17 @@ impl Hybrid {
                 1,
                 stream,
             ))?;
+            if self.fused_head
+                && let DeviceWeight::Bf16(weight) = &self.head.weight
+            {
+                return check(owl35_head(
+                    weight.as_ptr(),
+                    norm,
+                    t.winners.as_ptr(),
+                    t.token.as_ptr(),
+                    stream,
+                ));
+            }
             self.head.run(
                 &t.norm,
                 &t.logits,
@@ -654,7 +771,7 @@ impl Worker {
         }
         let loader = SafeTensorsLoader::open_qwen3_5_vl(path)?;
         let tower = Tower::load(&loader, spec)?;
-        let decoder = Hybrid::load(&loader)?;
+        let decoder = Hybrid::load(&loader, &tok)?;
         let model_id = std::env::var("OKTIN_MODEL_ID").unwrap_or_else(|_| "qwen3.5-9b".into());
         eprintln!("Loaded {model_id} with native Qwen3.5-9B hybrid decoder");
         Ok(Self {
@@ -745,6 +862,8 @@ impl Worker {
         let prefill_ms = start.elapsed().as_secs_f64() * 1000. - vision_ms;
         let decode = Instant::now();
         let mut answer = Vec::new();
+        let mut pending = std::collections::VecDeque::new();
+        let mut point_launches = 0usize;
         let mut finish = "stop";
         let text = loop {
             if qwen35::END.contains(&next) {
@@ -760,7 +879,16 @@ impl Worker {
                 finish = "length";
                 break qwen35::check(grammar, self.tok.decode(&answer, true)?)?;
             }
-            next = self.decoder.decode(next)?;
+            if point && self.decoder.point_loop.is_some() {
+                if pending.is_empty() {
+                    let generated = self.decoder.decode_point(next, limit - answer.len())?;
+                    point_launches += 1;
+                    pending.extend(generated.ids[..generated.count as usize].iter().copied());
+                }
+                next = pending.pop_front().ok_or("missing point token")?;
+            } else {
+                next = self.decoder.decode(next)?;
+            }
         };
         let (captures, replays) = self.decoder.stats();
         Ok(json!({
@@ -769,7 +897,7 @@ impl Worker {
             "usage":{"prompt_tokens":count,"completion_tokens":answer.len(),"total_tokens":count+answer.len()},
             "timings":{"predicted_ms":decode.elapsed().as_secs_f64()*1000.,"prefill_ms":prefill_ms,
                        "decoder_captures":captures-stats.0,"decoder_replays":replays-stats.1,
-                       "short_q4":self.decoder.short_q4,
+                       "short_q4":self.decoder.short_q4,"point_launches":point_launches,"fused_head":self.decoder.fused_head,
                        "vision_ms":vision_ms,"graph_replay":replay,"vision_cached":cache_n>0,"cache_n":cache_n}
         }))
     }
