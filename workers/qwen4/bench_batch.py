@@ -45,12 +45,13 @@ def endpoint(url):
     return url + ("/chat/completions" if url.endswith("/v1") else "/v1/chat/completions")
 
 
-def prompt_for(seed, phase, round_index, level, index):
+def prompt_for(seed, phase, round_index, level, index, repeats=0):
     # Put the unique nonce first to prevent reuse of a shared long prompt prefix.
     seed_hash = hashlib.sha256(seed.encode()).hexdigest()[:16]
     nonce = f"{seed_hash}-{phase}-{round_index}-{level}-{index}"
+    padding = "A quiet forest. " * repeats
     prompt = (
-        f"Request {nonce}. Write 1000 numbered descriptive lines about a fictional "
+        f"Request {nonce}. {padding}Write 1000 numbered descriptive lines about a fictional "
         "landscape, each with a distinct visual detail. Start at line 1; "
         "continue without reasoning, introduction, or commentary."
     )
@@ -79,7 +80,7 @@ def sse_events(response):
 
 
 def request_one(args, phase, round_index, level, index, barrier):
-    nonce, prompt = prompt_for(args.seed, phase, round_index, level, index)
+    nonce, prompt = prompt_for(args.seed, phase, round_index, level, index, args.prompt_repeats)
     payload = {
         "model": args.model,
         "messages": [{"role": "user", "content": prompt}],
@@ -245,7 +246,11 @@ def main(argv=None):
     parser.add_argument("--warmup", type=int, default=1, help="number of single-request warmup waves")
     parser.add_argument("--timeout", type=positive, default=300, help="socket timeout in seconds")
     parser.add_argument("--sample-chars", type=int, default=240, help="saved output characters per request")
+    parser.add_argument("--prompt-repeats", type=int, default=0,
+                        help="repeat a filler sentence after each unique request ID to exercise long prefill")
     args = parser.parse_args(argv)
+    if args.prompt_repeats < 0:
+        parser.error("--prompt-repeats must be nonnegative")
     if args.warmup < 0 or args.sample_chars < 0:
         parser.error("--warmup and --sample-chars must be nonnegative")
     started = datetime.now(timezone.utc).isoformat()

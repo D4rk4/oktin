@@ -219,6 +219,16 @@ class StreamHarnessTests(unittest.TestCase):
         self.assertEqual(first_hashes, second_hashes)
         self.assertEqual(len(first_hashes), len(set(first_hashes)))
 
+    def test_long_prompt_keeps_unique_request_first(self):
+        proc, report = self.run_bench("good", "--levels", "1", "--rounds", "1",
+                                      "--warmup", "0", "--prompt-repeats", "48")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with self.server.lock:
+            prompt = self.server.requests[-1][1]["messages"][0]["content"]
+        self.assertTrue(prompt.startswith("Request "))
+        self.assertEqual(prompt.count("A quiet forest. "), 48)
+        self.assertEqual(report["config"]["prompt_repeats"], 48)
+
     def test_requests_overlap_in_a_wave(self):
         proc, report = self.run_bench("gated", "--rounds", "1", "--levels", "2", "--warmup", "0")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -283,6 +293,7 @@ class StreamHarnessTests(unittest.TestCase):
             ("--levels", "257"),
             ("--levels", "bad"),
             ("--warmup", "-1"),
+            ("--prompt-repeats", "-1"),
             ("--sample-chars", "-1"),
         ]:
             with self.subTest(args=args):
