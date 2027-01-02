@@ -2,7 +2,7 @@
 
 from attention import Delta
 from continuous.batch_runner import BatchRunner
-from batch_attention import BatchAttention
+from batch_attention import BatchAttention, PromptLayout
 from batch_recurrent import BatchDelta, BatchLexical
 from prefill import prefill
 from speculative import dense_limit
@@ -28,6 +28,48 @@ class BatchModel(BatchRunner):
             else:
                 self.attn[i] = BatchAttention(layer.attn, self.pool.num_pages, self.pool.block)
 
+    def _serial_logits(self, prompts, slots):
+        lengths = [len(row) for row in prompts]
+        self.pool.check(slots, lengths, new=True)
+        self._extend(slots, lengths)
+        scores = []
+        for prompt, slot in zip(prompts, slots, strict=True):
+            logits, _ = prefill(self.model, prompt, 128, False)
+            scores.append(logits)
+            for layer in (*self.ple.values(), *self.delta.values()):
+                layer.save(slot)
+            pos = self.model.positions.ids[: len(prompt)]
+            pages = self.tables[slot].index_select(0, pos // self.pool.block).long()
+            physical = pages * self.pool.block + pos % self.pool.block
+            for layer in self.attn.values():
+                layer.save(physical)
+        return torch.stack(scores)
+
+    def prefill_logits(self, prompts, slots):
+        lengths = tuple(map(len, prompts))
+        # Thor's dense serial path changes GDN algorithms at a full chunk.
+        # Keep short prompts together even when another request needs chunking.
+        if self.model.api.thor and any(n >= 128 for n in lengths):
+            self.pool.check(slots, lengths, new=True)
+            result = [None] * len(slots)
+            for long, fn in ((False, self._grouped_logits), (True, self._serial_logits)):
+                indices = [i for i, n in enumerate(lengths) if (n >= 128) == long]
+                if indices:
+                    scores = fn([prompts[i] for i in indices], [slots[i] for i in indices])
+                    for i, score in zip(indices, scores, strict=True):
+                        result[i] = score
+            return torch.stack(result)
+        return self._grouped_logits(prompts, slots)
+
+    def _grouped_logits(self, prompts, slots):
+        # The single model owner already has these lengths on the CPU. Keep
+        # them through the callback to avoid a device sync for every layer.
+        self._prompt_lengths = tuple(map(len, prompts))
+        try:
+            return super().prefill_logits(prompts, slots)
+        finally:
+            self._prompt_lengths = None
+
     def _release(self, slot, pages):
         for layer in (*self.ple.values(), *self.delta.values()):
             layer.clear(slot)
@@ -40,7 +82,10 @@ class BatchModel(BatchRunner):
     def _forward(self, ids, positions, slots, tables, lengths):
         m = self.model
         angles = m.positions.angles(positions)
-        mapping = self._mapping(positions, slots, tables)
+        if lengths is not None:
+            mapping = PromptLayout(self._prompt_lengths, positions, slots, tables, self.pool.block)
+        else:
+            mapping = self._mapping(positions, slots, tables)
         x = m.embed.index_select(0, ids)[:, None].expand(-1, m.c.hc_count, -1)
         for i, layer in enumerate(m.layers):
             if i in self.ple:
@@ -54,6 +99,8 @@ class BatchModel(BatchRunner):
             mix, scale = layer.b(x)
             if getattr(layer.mlp, "defer_shared", False):
                 x = layer.mlp(mix, hc=(x, scale))
+            elif lengths is not None and getattr(layer.mlp, "split_router", False):
+                x = layer.b.combine(x, layer.mlp(mix, prompt_lengths=mapping.lengths), scale)
             else:
                 x = layer.b.combine(x, layer.mlp(mix), scale)
         if lengths is not None:
@@ -71,21 +118,7 @@ class SerialPrefillBatch(BatchModel):
         self.span = min(512, self.pool.context)
 
     def prefill_logits(self, prompts, slots):
-        lengths = [len(row) for row in prompts]
-        self.pool.check(slots, lengths, new=True)
-        self._extend(slots, lengths)
-        scores = []
-        for prompt, slot in zip(prompts, slots, strict=True):
-            logits, _ = prefill(self.model, prompt, 128, False)
-            scores.append(logits)
-            for layer in (*self.ple.values(), *self.delta.values()):
-                layer.save(slot)
-            pos = self.model.positions.ids[: len(prompt)]
-            pages = self.tables[slot].index_select(0, pos // self.pool.block).long()
-            physical = pages * self.pool.block + pos % self.pool.block
-            for layer in self.attn.values():
-                layer.save(physical)
-        return torch.stack(scores)
+        return self._serial_logits(prompts, slots)
 
     def _mapping(self, positions, slots, tables):
         block = self.pool.block

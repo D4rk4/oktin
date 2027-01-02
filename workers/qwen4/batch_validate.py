@@ -43,6 +43,7 @@ def compare(ref, got):
     return dict(
         count=decisions.numel(),
         equal=int(decisions.sum()),
+        first_logits_equal=int((ref[0] == got[0]).all(dim=-1).sum()),
         top1_by_step=decisions.sum(dim=1).tolist(),
         min_cosine=float(similarity.min()),
         mean_cosine=float(similarity.mean()),
@@ -80,5 +81,7 @@ def validate(batch, codec, path):
     path.write_text(json.dumps(records, indent=2))
     if any(r["reordered"]["equal"] != r["reordered"]["count"] for r in records):
         raise ValueError("row reordering altered greedy output")
+    if any(r["serial"]["top1_by_step"][0] != r["width"] for r in records):
+        raise ValueError("first greedy token differs from serial prefill")
     if len(batch.pool.free) != n * batch.pool.stride:
         raise ValueError("page leak")

@@ -241,6 +241,20 @@ class DenseMLP(_GatedMLP):
         return F.linear(self._activation(F.linear(x, self.up)), self.down)
 
 
+def prompt_linear(x, weight, lengths, minimum=1):
+    """Keep the serial BF16 reduction geometry for each live prompt."""
+    width = max(lengths)
+    parts = []
+    for row, n in zip(x.split(width), lengths, strict=True):
+        live = row[:n]
+        if n < minimum:
+            live = F.pad(live, (0, 0, 0, minimum - n))
+        parts.append(F.linear(live, weight)[:n])
+        if n < width:
+            parts.append(x.new_zeros((width - n, len(weight))))
+    return torch.cat(parts)
+
+
 class MoE(_GatedMLP):
     def __init__(self, weights, prefix, c, api, experts=None):
         self.experts = Experts(weights, prefix, c, api) if experts is None else experts
@@ -282,7 +296,7 @@ class MoE(_GatedMLP):
             return combine(residual.contiguous(), routed, scale, shared, gate)
         return torch.addcmul(routed.float(), shared.float(), gate.float().sigmoid()).to(x.dtype)
 
-    def __call__(self, x, *, hc=None):
+    def __call__(self, x, *, hc=None, prompt_lengths=None):
         if self.cutlass:
             return self._cutlass_forward(x, hc)
         n = len(x)
@@ -300,8 +314,12 @@ class MoE(_GatedMLP):
         elif self.split_router:
             # On Thor the extra output column changes the BF16 reduction
             # for the entire router, including the eighth expert's logit.
-            logits = F.linear(rows, self.router[:-1])[:len(x)]
-            shared_gate = F.linear(rows, self.router[-1:])[:len(x)]
+            if prompt_lengths is not None and not self.align_tail:
+                logits = prompt_linear(x, self.router[:-1], prompt_lengths, 8)
+                shared_gate = prompt_linear(x, self.router[-1:], prompt_lengths, 8)
+            else:
+                logits = F.linear(rows, self.router[:-1])[:len(x)]
+                shared_gate = F.linear(rows, self.router[-1:])[:len(x)]
         else:
             both = F.linear(rows, self.router)[:len(x)]
             logits, shared_gate = both[:, :-1], both[:, -1:]
@@ -312,7 +330,9 @@ class MoE(_GatedMLP):
         if isinstance(self.up, BlockFP8):
             shared = self.down(self._activation(self.up(x)))
         else:
-            shared = F.linear(self._activation(F.linear(x, self.up)), self.down)
+            up = (prompt_linear(x, self.up, prompt_lengths)
+                  if prompt_lengths is not None and not self.align_tail else F.linear(x, self.up))
+            shared = F.linear(self._activation(up), self.down)
         if (self.prefill_io and (512 <= n <= 4096 or 1 <= n <= 8) and routed.size(1) % 512 == 0
                 and routed.is_contiguous() and shared.is_contiguous() and routed.dtype == torch.bfloat16):
             from prefill_io import add_shared

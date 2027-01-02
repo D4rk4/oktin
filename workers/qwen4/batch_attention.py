@@ -6,6 +6,34 @@ from continuous.paged_gqa import PagedGQA
 from projections import output_projection
 
 
+class PromptLayout:
+    """One causal mask and one live KV destination list per right-padded prefill."""
+
+    def __init__(self, lengths, positions, slots, tables, block):
+        self.lengths = lengths
+        self.width = width = max(lengths)
+        step = positions[:width]
+        self.mask = step[None, :] <= step[:, None]
+        self.rows = torch.cat([step[:n] + i * width for i, n in enumerate(lengths)])
+        pos = positions.index_select(0, self.rows)
+        slot = slots.index_select(0, self.rows // width)
+        self.physical = tables[slot, pos // block].long() * block + pos % block
+
+    def attention(self, q, k, v, gate, keys, values):
+        for bank, source in ((keys, k), (values, v)):
+            bank.flatten(0, 1).index_copy_(0, self.physical, source.index_select(0, self.rows))
+
+        def heads(x):
+            return x.view(len(self.lengths), self.width, *x.shape[1:]).transpose(1, 2)
+
+        # Match the serial BF16 SDPA reduction. Right padding is always in the
+        # future of a live query and is never committed to a physical KV page.
+        out = torch.nn.functional.scaled_dot_product_attention(
+            heads(q), heads(k), heads(v), attn_mask=self.mask, enable_gqa=True
+        )
+        return out.transpose(1, 2).reshape_as(q) * gate.sigmoid()
+
+
 class BatchAttention:
     """Independent per-slot paged KV state for Qwen4 dense causal attention."""
 
@@ -74,7 +102,9 @@ class BatchAttention:
         q = a._rotate(q, a.gains[0], angles)
         k = a._rotate(k.view(n, a.k, a.d), a.gains[1], angles)
         v = v.view(n, 2, 256)
-        if mapping is None:
+        if isinstance(mapping, PromptLayout):
+            mixed = mapping.attention(q, k, v, gate, self.keys, self.values)
+        elif mapping is None:
             mixed = self.paged(q, k, v, positions, slots, tables, lengths, gate=gate)
         else:
             mixed = self._sdpa(q, k, v, gate, mapping)
