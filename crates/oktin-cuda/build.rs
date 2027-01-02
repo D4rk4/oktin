@@ -190,24 +190,12 @@ fn find_cuda_lib_dir(nvcc: &Path) -> Option<PathBuf> {
 }
 
 fn main() {
-    let kernels = [
-        "oktin_kernels",
-        "mini_blas_gemm",
-        "qwen4_gdn",
-        "qwen4_activations",
-        "qwen4_gemv",
-        "qwen4_hc",
-        "qwen4_qsa",
-        "qwen4_index",
-        "nvfp4_moe",
-    ];
+    println!("cargo::rustc-check-cfg=cfg(oktin_blackwell)");
+    let mut kernels = vec!["oktin_kernels", "mini_blas_gemm", "nvfp4_moe"];
     println!("cargo:rerun-if-changed=kernels/fused_ffn.cuh");
     println!("cargo:rerun-if-changed=kernels/nvfp4_tcgen05.cuh");
     println!("cargo:rerun-if-changed=kernels/nvfp4_prefill.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen4_gdn_prefill.cuh");
-    for name in kernels {
-        println!("cargo:rerun-if-changed=kernels/{name}.cu");
-    }
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_EMBED_PTX");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -222,10 +210,23 @@ fn main() {
     );
 
     let supported = supported_nvcc_archs(&nvcc);
+    let family = env::var("OKTIN_CUDA_ARCH").is_ok_and(|s| s.eq_ignore_ascii_case("blackwell"));
     let raw_archs: Vec<String> = match env::var("OKTIN_CUDA_ARCH")
         .ok()
         .filter(|s| !s.trim().is_empty())
     {
+        Some(_) if family => {
+            let targets: Vec<_> = supported
+                .iter()
+                .filter(|arch| arch_compute_cap(arch).is_some_and(|sm| (100..130).contains(&sm)))
+                .cloned()
+                .collect();
+            assert!(
+                !targets.is_empty(),
+                "installed toolkit has no Blackwell target"
+            );
+            targets
+        }
         Some(val) if val.trim().eq_ignore_ascii_case("all") => [
             "sm_50", "sm_61", "sm_75", "sm_80", "sm_86", "sm_89", "sm_90",
         ]
@@ -284,7 +285,6 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let objects = kernels.map(|name| out_dir.join(format!("{name}.o")));
     let lib_path = if cfg!(target_os = "windows") {
         out_dir.join("oktin_kernels.lib")
     } else {
@@ -298,23 +298,43 @@ fn main() {
         .and_then(|a| arch_compute_cap(a))
         .is_some_and(|cc| cc >= 61);
 
+    let blackwell = arch_list
+        .iter()
+        .all(|arch| arch_compute_cap(arch).is_some_and(|sm| sm >= 100));
+    // Legacy release targets (including Pascal) only install nvcc and cudart.
+    if blackwell {
+        println!("cargo::rustc-cfg=oktin_blackwell");
+        println!("cargo::metadata=blackwell=1");
+        kernels.extend([
+            "qwen4_runtime",
+            "qwen4_gdn",
+            "qwen4_gemv",
+            "qwen4_qsa",
+            "qwen4_index",
+        ]);
+    }
+    let objects: Vec<_> = kernels
+        .iter()
+        .map(|name| out_dir.join(format!("{name}.o")))
+        .collect();
     let supports_compress_mode = nvcc_supports_compress_mode(&nvcc);
     for (name, dst) in kernels.into_iter().zip(&objects) {
         let src = format!("kernels/{name}.cu");
         let mut cmd = Command::new(&nvcc);
         cmd.args(["-O3", "-std=c++17", "-Xfatbin=-compress-all"]);
-        // The fused GDN activations replace PyTorch's FP32 exp and division.
-        if name != "qwen4_activations" {
-            cmd.arg("--use_fast_math");
-        }
+        println!("cargo:rerun-if-changed={src}");
+        cmd.arg("--use_fast_math");
         if supports_compress_mode {
             cmd.args(["--compress-mode", "size"]);
         }
-        if thor && name == "qwen4_gdn" {
+        if blackwell && name == "qwen4_gdn" {
             cmd.arg("-DOKTIN_THOR_GDN");
         }
-        if thor && name == "nvfp4_moe" {
-            cmd.args(["-DOKTIN_TCGEN05", "-DOKTIN_NVFP4_PREFILL_MMA"]);
+        if blackwell && name == "nvfp4_moe" {
+            cmd.arg("-DOKTIN_NVFP4_PREFILL_MMA");
+            if thor {
+                cmd.arg("-DOKTIN_TCGEN05");
+            }
         }
         if has_sm61_code {
             cmd.arg("-DOKTIN_HAS_SM61_CODE");
@@ -337,6 +357,9 @@ fn main() {
             if let Some(highest) = ptx_arch {
                 cmd.arg(arch_to_ptx_gencode(highest));
             }
+        }
+        if family {
+            cmd.arg(arch_to_ptx_gencode(&arch_list[0]));
         }
         if !cfg!(target_os = "windows") {
             cmd.args([
@@ -379,6 +402,9 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
     }
     println!("cargo:rustc-link-lib=dylib=cudart");
+    if blackwell {
+        println!("cargo:rustc-link-lib=dylib=cublas");
+    }
     if !cfg!(target_os = "windows") {
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }

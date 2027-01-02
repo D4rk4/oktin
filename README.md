@@ -118,7 +118,7 @@ The gateway handles HTTP, loopback and API-key policy, admission and metering. P
 
 Dedicated workers receive a standard IPC request with the original JSON in `prompt` and the gateway tenant in `system`. They can return bounded JSON deltas or, for a streaming chat request, complete `worker.sse` events. A final `worker.done` carries status and usage. GET `/v1/models/{id}` sends the full decoded ID to the worker. Regular daemon routes keep their default behavior when worker mode is off.
 
-The [Qwen4-MoE NVFP4 worker](workers/qwen4/README.md) runs text generation on one CUDA GPU. It uses the worker's own model names, supports streaming chat, and loads packed ModelOpt routed experts directly.
+[Qwen4-MoE NVFP4](docs/QWEN4.md) runs in `oktin serve` on a single Blackwell GPU. It supports streaming text, four concurrent 128K contexts and opt-in in-memory prefix reuse.
 
 ## Measured Benchmarks (`v0.1.4.5`, Q4)
 

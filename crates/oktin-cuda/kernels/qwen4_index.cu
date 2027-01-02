@@ -219,7 +219,7 @@ __device__ __forceinline__ void select_row(const unsigned *keys, int count,
 // as score(). Reuse staging storage for the selection histograms.
 __global__ void index_select(const uint4 *__restrict__ q, const uint4 *__restrict__ pool,
                              const int64_t *__restrict__ complete, uint2 *candidates,
-                             int64_t *__restrict__ out, int n, int m) {
+                             int64_t *__restrict__ out, int n, int m, unsigned *spill) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ uint4 arena[];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -228,7 +228,8 @@ __global__ void index_select(const uint4 *__restrict__ q, const uint4 *__restric
     const int padded = max(keep, (count + 31) & ~31);
     uint4 *keys = arena + warp * 32 * chunks;
     uint4 *query = arena + key_vectors;
-    unsigned *table = reinterpret_cast<unsigned *>(arena + stage_vectors);
+    unsigned *table = spill ? spill + (blockIdx.x * gridDim.y + blockIdx.y) * warps * stride
+                            : reinterpret_cast<unsigned *>(arena + stage_vectors);
     stage<warps * heads>(query, q, q0 * heads, n * heads);
     asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
     __syncthreads();
@@ -313,9 +314,9 @@ extern "C" int oktin_qwen4_index(const void *q, const void *pool, float *scores,
 // For m > 4096, scratch holds n * ceil(m/4096) * 512 (score, ID) pairs.
 // All pointers are disjoint and must stay live through stream completion.
 extern "C" int oktin_qwen4_index_topk(const void *q, const void *pool, const int64_t *complete,
-                                      void *scratch, int64_t *out, int n, int m, cudaStream_t stream) {
+                                      void *scratch, int64_t *out, int n, int m, cudaStream_t stream, unsigned *spill) {
     using namespace oktin_qsa_index;
-    if (!q || !pool || !complete || !out || n < 32 || n > 4096 ||
+    if (!q || !pool || !complete || !out || n < 1 || n > 4096 ||
         m < keep || m > max_groups || (m > segment && !scratch) ||
         ((uintptr_t(q) | uintptr_t(pool)) & 15) ||
         ((uintptr_t(complete) | uintptr_t(scratch) | uintptr_t(out)) & 7))
@@ -325,24 +326,34 @@ extern "C" int oktin_qwen4_index_topk(const void *q, const void *pool, const int
     cudaError_t rc = cudaFuncGetAttributes(&attr, index_select);
     if (rc != cudaSuccess) return rc;
     if (attr.ptxVersion < 80) return cudaErrorNotSupported;
-    if (attr.maxDynamicSharedSizeBytes < select_bytes) {
-        int device, limit;
-        if ((rc = cudaGetDevice(&device)) != cudaSuccess) return rc;
-        rc = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-        if (rc != cudaSuccess) return rc;
-        if (limit < select_bytes + int(attr.sharedSizeBytes)) return cudaErrorNotSupported;
-        rc = cudaFuncSetAttribute(index_select, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                  select_bytes);
+    int device, limit;
+    if ((rc = cudaGetDevice(&device)) != cudaSuccess) return rc;
+    rc = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (rc != cudaSuccess) return rc;
+    const bool small = limit < select_bytes + int(attr.sharedSizeBytes);
+    const int bytes = small ? stage_vectors * sizeof(uint4) : select_bytes;
+    if (small && !spill) return cudaErrorInvalidValue;
+    if (attr.maxDynamicSharedSizeBytes < bytes) {
+        rc = cudaFuncSetAttribute(index_select, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         if (rc != cudaSuccess) return rc;
     }
     const int parts = (m + segment - 1) / segment;
-    const dim3 grid((n + warps - 1) / warps, parts);
     auto *candidates = static_cast<uint2 *>(scratch);
-    index_select<<<grid, threads, select_bytes, stream>>>(
-        static_cast<const uint4 *>(q), static_cast<const uint4 *>(pool),
-        complete, candidates, out, n, m);
-    if ((rc = cudaGetLastError()) != cudaSuccess || parts == 1) return rc;
-    const int count = parts * keep;
-    merge<<<n, 32, count * sizeof(unsigned), stream>>>(candidates, out, count);
-    return cudaGetLastError();
+    // On smaller SMs stage the same scores in a bounded global slab.
+    // Selection and tie breaking do not depend on the storage location.
+    const int slab = small ? 128 : n;
+    for (int base = 0; base < n; base += slab) {
+        const int rows = min(n - base, slab);
+        const dim3 grid((rows + warps - 1) / warps, parts);
+        index_select<<<grid, threads, bytes, stream>>>(
+            static_cast<const uint4 *>(q) + base * heads * chunks, static_cast<const uint4 *>(pool),
+            complete + base, candidates, out + base * keep, rows, m, small ? spill : nullptr);
+        if ((rc = cudaGetLastError()) != cudaSuccess) return rc;
+        if (parts > 1) {
+            const int count = parts * keep;
+            merge<<<rows, 32, count * sizeof(unsigned), stream>>>(candidates, out + base * keep, count);
+            if ((rc = cudaGetLastError()) != cudaSuccess) return rc;
+        }
+    }
+    return cudaSuccess;
 }

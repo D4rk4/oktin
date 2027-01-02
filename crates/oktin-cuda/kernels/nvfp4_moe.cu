@@ -250,20 +250,28 @@ __global__ void prefill_gate(Batch p, const Prefill *plans) {
 }
 
 #if defined(OKTIN_TCGEN05) || defined(OKTIN_NVFP4_PREFILL_MMA)
-#if CUDART_VERSION < 13020
-#error "Blackwell BF16 conversion requires CUDA 13.2 or newer"
-#endif
 __device__ __forceinline__ unsigned pair4(unsigned x, unsigned scale) {
     unsigned v;
+#if defined(OKTIN_TCGEN05) && CUDART_VERSION >= 13020
     asm("{ .reg .b8 a; .reg .b32 b; mov.b16 {a,_},%1; "
         "cvt.rn.bf16x2.e2m1x2 b,a; mul.rn.bf16x2 %0,b,%2; }"
         : "=r"(v) : "h"(uint16_t(x)), "r"(scale));
+#else
+    // Generic SM targets cannot use architecture-specific E2M1 conversions.
+    // Look up the two BF16 magnitude bytes and inject both nibble signs.
+    unsigned sel = x & 0x77;
+    unsigned lo = __byte_perm(0xc0800000u, 0xc0804000u, sel);
+    unsigned hi = __byte_perm(0x3f3f3f00u, 0x40404040u, sel);
+    unsigned pair = __byte_perm(lo, hi, 0x5140) | ((x & 8) << 12) | ((x & 128) << 24);
+    asm("mul.rn.bf16x2 %0,%1,%2;" : "=r"(v) : "r"(pair), "r"(scale));
+#endif
     return v;
 }
 
 __device__ __forceinline__ unsigned scale_pair(uint8_t b) {
     unsigned s;
-    asm("cvt.rn.bf16x2.e4m3x2 %0,%1;" : "=r"(s) : "h"(uint16_t(257 * b)));
+    float value = e4m3(b);
+    asm("cvt.rn.bf16x2.f32 %0,%1,%1;" : "=r"(s) : "f"(value));
     return s;
 }
 

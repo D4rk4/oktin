@@ -1,5 +1,5 @@
-// Optional SM_110a prefill for row-major Qwen4 2048/512/top-8 experts.
-// Use -DOKTIN_NVFP4_PREFILL_MMA with CUDA 13.2+. Keep the row-major
+// Blackwell prefill for row-major Qwen4 2048/512/top-8 experts.
+// Use -DOKTIN_NVFP4_PREFILL_MMA with CUDA 13.0+. Keep the row-major
 // descriptor ABI. Reuse shared weights across 16 or 32 routes.
 template <int Routes>
 struct MmaPlan {

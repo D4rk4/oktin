@@ -1,4 +1,4 @@
-// SM_110a long prefill. Keep the decode XOR reduction order, with
+// Blackwell long prefill. Keep the decode XOR reduction order, with
 // four logical lanes packed into each thread. Replay remains unchanged.
 constexpr int pw = 8;
 constexpr int v_rows = pw * 4, hk = 16, hv = 32, dk = 128, dv = 128;

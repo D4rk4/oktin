@@ -271,10 +271,12 @@ __global__ void pv(const uint16_t *__restrict__ prob, const uint4 *__restrict__ 
 // A full sparse row fits on Thor. As in FlashAttention, no QK or P matrix
 // leaves the CTA. Using the complete row instead of online rescaling preserves
 // both the reference softmax reduction tree and BF16 rounding before PV.
-// Four QK warps keep two CTAs resident on Thor. All eight participate in
-// normalization and PV, where concurrent blocks help hide gather latency.
-constexpr int k_vectors = qk_warps * 16 * chunks;
-constexpr int qk_vectors = k_vectors + heads * chunks;
+// Keep the fused kernel below the 99 KiB opt-in limit on SM120/121.
+// The probability buffer aliases the staging area after QK completes.
+constexpr int fused_warps = 3;
+constexpr int k_vectors = fused_warps * 16 * chunks;
+constexpr int qk_vectors = 2052;
+static_assert(qk_vectors >= k_vectors + heads * chunks);
 constexpr int fused_bytes = qk_vectors * sizeof(uint4) + heads * width * sizeof(float);
 static_assert(softmax_warps == heads && softmax_warps == pv_warps);
 static_assert(qk_vectors * sizeof(uint4) >= heads * width * sizeof(__nv_bfloat16));
@@ -291,7 +293,7 @@ __global__ void fused(const uint4 *__restrict__ q, const uint4 *__restrict__ key
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     rows += (batch / 2) * width;
     valid += (batch / 2) * width;
-    uint4 *kbuf = arena + (warp % qk_warps) * 16 * chunks;
+    uint4 *kbuf = arena + (warp % fused_warps) * 16 * chunks;
     uint4 *qbuf = arena + k_vectors;
     float *scores = reinterpret_cast<float *>(arena + qk_vectors);
     stage(qbuf + slot<chunks>(warp, lane), q + (batch * heads + warp) * chunks + lane);
@@ -299,7 +301,7 @@ __global__ void fused(const uint4 *__restrict__ q, const uint4 *__restrict__ key
     __syncthreads();
 
     // Each warp streams its own K tiles, sharing Q with all other warps.
-    for (int base = warp * 16; warp < qk_warps && base < width; base += qk_warps * 16) {
+    for (int base = warp * 16; warp < fused_warps && base < width; base += fused_warps * 16) {
         const int i = base + lane;
         const bool present = lane < 16 && i < width && valid[i];
         const uint64_t selected = present ? uint64_t(rows[i]) : uint64_t(context);
@@ -371,7 +373,7 @@ extern "C" int oktin_qwen4_qsa_fused(const void *q, const void *keys, const void
                                      const int64_t *rows, const uint8_t *valid, void *out,
                                      int n, int context, cudaStream_t stream) {
     if (!q || !keys || !values || !rows || !valid || !out ||
-        n < 1 || (n > 8 && n < 32) || n > 4096 ||
+        n < 1 || n > 4096 ||
         context < 1 || context > 1048576 ||
         ((uintptr_t(q) | uintptr_t(keys) | uintptr_t(values)) & 15) ||
         (uintptr_t(rows) & 7) || (uintptr_t(out) & 1))

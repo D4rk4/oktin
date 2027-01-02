@@ -1,0 +1,78 @@
+# Qwen4 35B-A3B NVFP4 on Blackwell
+
+The CUDA build of `oktin serve` detects a local ModelOpt checkpoint with
+`model_type=qwen4_moe`. Rust loads the indexed SafeTensors shards, validates
+the layout, runs byte BPE from `tiktoken.model`, schedules requests and owns
+the GPU allocations. The model path runs inside the daemon. The only other
+process in the example is the Rust HTTP gateway.
+
+## Build and run
+
+Use a CUDA 13 toolkit with cuBLAS and a compatible driver. Set
+`OKTIN_CUDA_ARCH=blackwell` to compile the generic Blackwell targets listed by
+nvcc and include PTX. The two toolkits tested produced SM 100, 103, 110, 120
+and 121 code. Each host CPU architecture needs its own build. For a smaller
+local build select one target such as `sm_121`.
+
+```sh
+export OKTIN_CUDA_ARCH=blackwell
+cargo build --locked --release --features cuda -p oktin-daemon -p oktin-edge --bins --examples
+export MODEL=/path/to/RadixArk-Qwen4-35B-A3B-NVFP4
+export SOCK="$XDG_RUNTIME_DIR/oktin-qwen4.sock"
+target/release/oktin serve --device gpu --model "$MODEL" --socket "$SOCK" \
+  --max-model-len 131072 --max-num-seqs 4 --max-num-batched-tokens 4096 \
+  --zdr-mode standard --allow-prefix-cache --prefix-cache-single-tenant
+```
+
+In another shell with the same socket path, start Edge after the daemon reports
+readiness. The `--worker` switch selects the JSON IPC protocol on this socket.
+It does not launch a worker.
+
+```sh
+OKTIN_IPC_TIMEOUT_SECS=1800 target/release/oktin-edge --socket "$SOCK" \
+  --worker --no-auth-loopback --bind 127.0.0.1:18888
+```
+
+Use these flags only on a trusted single-user host. For shared service, use
+authenticated Edge tenants and omit `--prefix-cache-single-tenant`. Omit
+all three cache-policy flags for strict operation without cross-request reuse.
+Keep the socket in a private directory. Use `Qwen/Qwen4-35B-A3B` or
+`RadixArk/Qwen4-35B-A3B-NVFP4` for text chat. Streaming, tokenization and
+model discovery use the Edge endpoints. Tool calls, multimodal inputs, SSD
+spill and speculative decoding are outside this path.
+
+## Memory and scheduling
+
+Each slot holds 131072 tokens including the template and generated tokens.
+Four slots require about 11.6 GiB for BF16 attention KV and index data alone,
+in addition to weights, recurrent state, work buffers and CUDA allocations.
+Allow roughly 56 GiB of device memory for this configuration, plus host and
+driver headroom. Smaller Blackwell cards can run the kernels but may not fit
+the full checkpoint even with fewer slots.
+
+Equal-width rows share projections and routed experts across requests.
+Decode consumes one row per active sequence before the remaining budget is
+divided between prefill requests. The CPU selects the longest matching idle
+slot within a tenant, breaking ties by least recent use. Each slot retains
+its prompt boundary and a recent chunk boundary, with independent recurrent
+state and logits. Exact matches can sample immediately. An edited suffix
+resumes from a matching checkpoint and overwrites subsequent KV rows.
+Reuse is opportunistic, in memory, and limited to the stored prompt prefix.
+
+## Reproduce the checks
+
+On an idle server run the following commands from the repository root.
+The HTTP client needs curl. The long test also needs GNU date, Bash, awk,
+diff and jq. Use a fresh output directory and a cold cache for the long test.
+
+```sh
+target/release/examples/qwen4_bench 18888 trial1
+bash scripts/qwen4-long.sh http://127.0.0.1:18888 run-128k
+nvcc -std=c++17 --use_fast_math -arch=sm_121 crates/oktin-cuda/tests/blackwell.cu -o check-pair
+./check-pair
+```
+
+Select the target GPU for the standalone test. It checks all 256 packed
+E2M1 bytes with 127 nonnegative finite E4M3FN scales against an independent
+host calculation. This isolates conversion errors from differences in
+routing, activation precision and sampling.
