@@ -174,7 +174,17 @@ fn execute(
                 need |= remaining == 0 || (a.job.tenant.is_some() && remaining <= width);
             }
         }
-        let scores = model.step(&rows, &ids, need)?;
+        // Prompt boundaries retain full logits so a future cache hit may
+        // change its sampling policy. Only greedy decode can skip the copy.
+        let greedy = rows.iter().all(|&i| {
+            let a = slots[i].active.as_ref().unwrap();
+            a.next.is_some() && a.job.sampling.temperature == 0.
+        });
+        let (scores, picks) = if greedy {
+            (Vec::new(), model.greedy(&rows, &ids)?)
+        } else {
+            (model.step(&rows, &ids, need)?, Vec::new())
+        };
         for (r, &i) in rows.iter().enumerate() {
             let slot = &mut slots[i];
             let a = slot.active.as_mut().unwrap();
@@ -187,7 +197,13 @@ fn execute(
                 slot.cache.checkpoints[bank] =
                     Some((a.pos, scores[r * VOCAB..(r + 1) * VOCAB].to_vec()));
             }
-            if ready && emit(a, &scores[r * VOCAB..(r + 1) * VOCAB], tok)? {
+            let done = if greedy {
+                a.next = Some(picks[r]);
+                a.job.out.push(picks[r], tok, a.job.sampling.max_tokens)
+            } else {
+                ready && emit(a, &scores[r * VOCAB..(r + 1) * VOCAB], tok)?
+            };
+            if done {
                 if a.job.tenant.is_none() {
                     model.reset(i, true)?;
                 }
@@ -309,5 +325,42 @@ mod tests {
         assert_eq!(c.best(Some("a"), &[1]), None);
         assert_eq!(c.best(Some("a"), &[1, 4, 3]), None);
         assert_eq!(Cache { tenant: None, ..c }.best(None, &[1, 2, 3]), None);
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use oktin_backend::math::argmax_f32;
+
+    #[test]
+    #[ignore = "requires a Blackwell GPU and OKTIN_QWEN4_MODEL"]
+    fn greedy_decode_matches_full_vocabulary_after_restore() -> Result<(), String> {
+        let path = std::env::var("OKTIN_QWEN4_MODEL").map_err(|e| e.to_string())?;
+        let mut model = Model::load(&Weights(Checkpoint::open(Path::new(&path))?), 4096, 4)?;
+        // Different positions exercise both the dense graph and sparse fallback.
+        for (i, len) in [0, 1, 3, 2046].into_iter().enumerate() {
+            if len > 0 {
+                model.step(&[i], &vec![13 + i as u32; len], false)?;
+            }
+        }
+        for order in [&[0, 1, 2, 3][..], &[2, 1, 0], &[1, 0], &[0]] {
+            let ids = (0..order.len()).map(|i| 42 + i as u32).collect::<Vec<_>>();
+            for _ in 0..6 {
+                for &slot in order {
+                    model.checkpoint(slot, 0)?;
+                }
+                let logits = model.step(order, &ids, true)?;
+                for &slot in order {
+                    model.restore(slot, 0)?;
+                }
+                let picks = model.greedy(order, &ids)?;
+                for (p, scores) in picks.iter().zip(logits.as_chunks::<VOCAB>().0) {
+                    assert!(scores.iter().all(|v| v.is_finite()));
+                    assert_eq!(*p, argmax_f32(scores));
+                }
+            }
+        }
+        Ok(())
     }
 }

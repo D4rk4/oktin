@@ -213,22 +213,22 @@ template <int Parts>
 __device__ __forceinline__ void value_product(
         const uint16_t *prob, const uint4 *values, const int64_t *rows,
         const uint8_t *valid, __nv_bfloat16 *output, int kv, int context,
-        uint4 vbuf[4][16 * pv_stride * Parts]) {
+        uint4 vbuf[4][16 * pv_stride * Parts], int prefix = tiles - 1) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int group = lane / 4, p = lane % 4;
     const int row = (lane / 16) * 8 + lane % 8, col = 2 * warp + (lane / 8) % 2;
     prob += group * width;
-    value_tile<Parts>(vbuf[0], values, rows, valid, kv, context, 0);
-    value_tile<Parts>(vbuf[1], values, rows, valid, kv, context, 1);
+    value_tile<Parts>(vbuf[0], values, rows, valid, kv, context, prefix ? 0 : tiles - 1);
+    value_tile<Parts>(vbuf[1], values, rows, valid, kv, context, prefix == 1 ? tiles - 1 : 1);
 
     // V^T[128*Parts,16] @ P^T[16,8]. Eight warps cover disjoint dimensions.
     // The fourth slot keeps a tile live until every warp has passed the
     // *next* rendezvous, avoiding a second barrier after each ldmatrix.
     float4 c[Parts] = {};
 #pragma unroll 4
-    for (int t = 0; t < tiles; ++t) {
-        value_tile<Parts>(vbuf[(t + 2) % 4], values, rows, valid, kv, context, t + 2);
-        const int i = 16 * t + 2 * p;
+    for (int t = 0; t <= prefix; ++t) {
+        value_tile<Parts>(vbuf[(t + 2) % 4], values, rows, valid, kv, context, t + 2 == prefix ? tiles - 1 : t + 2);
+        const int i = 16 * (t == prefix ? tiles - 1 : t) + 2 * p;
         const uint2 b = make_uint2(pair(prob, i), pair(prob, i + 8));
         asm volatile("cp.async.wait_group 2;" ::: "memory");
         __syncthreads();
@@ -285,7 +285,7 @@ static_assert(heads * width * sizeof(float) >= 4 * 16 * chunks * sizeof(uint4));
 __global__ void fused(const uint4 *__restrict__ q, const uint4 *__restrict__ keys,
                       const uint4 *__restrict__ values, const int64_t *__restrict__ rows,
                       const uint8_t *__restrict__ valid, __nv_bfloat16 *__restrict__ output,
-                      int context) {
+                      int context, int verify) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ uint4 arena[];
     __shared__ float scratch[2][softmax_warps];
@@ -300,8 +300,20 @@ __global__ void fused(const uint4 *__restrict__ q, const uint4 *__restrict__ key
     asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
     __syncthreads();
 
+    // Dense rows have a contiguous prefix of complete groups and a
+    // separate 0..3 token tail. Keep the tail at its original softmax
+    // offsets so skipping zero tiles cannot change the reduction order.
+    int prefix = tiles - 1;
+    if (verify < 0) {
+        prefix = __syncthreads_count(threadIdx.x < tiles - 1 && valid[threadIdx.x * 16]);
+        for (int i = prefix * 16 + threadIdx.x; i < (tiles - 1) * 16; i += blockDim.x) {
+#pragma unroll
+            for (int h = 0; h < heads; ++h) scores[h * width + i] = -CUDART_INF_F;
+        }
+    }
     // Each warp streams its own K tiles, sharing Q with all other warps.
-    for (int base = warp * 16; warp < fused_warps && base < width; base += fused_warps * 16) {
+    for (int tile = warp; warp < fused_warps && tile <= prefix; tile += fused_warps) {
+        const int base = (tile == prefix ? tiles - 1 : tile) * 16;
         const int i = base + lane;
         const bool present = lane < 16 && i < width && valid[i];
         const uint64_t selected = present ? uint64_t(rows[i]) : uint64_t(context);
@@ -315,7 +327,7 @@ __global__ void fused(const uint4 *__restrict__ q, const uint4 *__restrict__ key
         }
         asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
         __syncwarp();
-        key_product(qbuf, kbuf, scores, mask, base, gridDim.x <= 16);
+        key_product(qbuf, kbuf, scores, mask, base, verify > 0);
         __syncwarp();
     }
     // Reuse the K/Q tiles for probabilities, then the score area for V.
@@ -327,7 +339,7 @@ __global__ void fused(const uint4 *__restrict__ q, const uint4 *__restrict__ key
     __syncthreads();
     auto *vbuf = reinterpret_cast<uint4 (*)[16 * chunks]>(arena + qk_vectors);
     value_product<2>(reinterpret_cast<const uint16_t *>(prob), values, rows, valid,
-                     output + batch * heads * 256, kv, context, vbuf);
+                     output + batch * heads * 256, kv, context, vbuf, prefix);
 #endif
 }
 }  // namespace oktin_qsa
@@ -368,10 +380,9 @@ extern "C" int oktin_qwen4_qsa(const void *q, const void *keys, const void *valu
     return cudaGetLastError();
 }
 
-// Same layout as oktin_qwen4_qsa, without either global scratch tensor.
-extern "C" int oktin_qwen4_qsa_fused(const void *q, const void *keys, const void *values,
-                                     const int64_t *rows, const uint8_t *valid, void *out,
-                                     int n, int context, cudaStream_t stream) {
+static int fused_launch(const void *q, const void *keys, const void *values,
+                        const int64_t *rows, const uint8_t *valid, void *out,
+                        int n, int context, cudaStream_t stream, int verify) {
     if (!q || !keys || !values || !rows || !valid || !out ||
         n < 1 || n > 4096 ||
         context < 1 || context > 1048576 ||
@@ -396,6 +407,20 @@ extern "C" int oktin_qwen4_qsa_fused(const void *q, const void *keys, const void
     fused<<<2 * n, softmax_threads, fused_bytes, stream>>>(
         static_cast<const uint4 *>(q), static_cast<const uint4 *>(keys),
         static_cast<const uint4 *>(values), rows, valid, static_cast<__nv_bfloat16 *>(out),
-        context);
+        context, verify);
     return cudaGetLastError();
+}
+
+// Same layout as oktin_qwen4_qsa, without either global scratch tensor.
+extern "C" int oktin_qwen4_qsa_fused(const void *q, const void *keys, const void *values,
+                                     const int64_t *rows, const uint8_t *valid, void *out,
+                                     int n, int context, cudaStream_t stream) {
+    return fused_launch(q, keys, values, rows, valid, out, n, context, stream, n <= 8);
+}
+
+// Dense grouped attention retains FP32 QK scores even for single-token decode.
+extern "C" int oktin_qwen4_qsa_fused_mode(const void *q, const void *keys, const void *values,
+                                          const int64_t *rows, const uint8_t *valid, void *out,
+                                          int n, int context, int verify, cudaStream_t stream) {
+    return fused_launch(q, keys, values, rows, valid, out, n, context, stream, verify);
 }

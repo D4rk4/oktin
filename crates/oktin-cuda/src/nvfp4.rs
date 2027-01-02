@@ -49,8 +49,8 @@ pub struct Matrix {
     weight: *const u8,
     scales: *const u8,
     scale2: f32,
-    // Explicitly initialize the C struct's tail padding for byte uploads.
-    padding: u32,
+    // Layer-wide ModelOpt activation range. Zero keeps weight-only decode.
+    pub(crate) input_scale: f32,
 }
 
 impl Matrix {
@@ -77,7 +77,7 @@ impl Matrix {
             weight,
             scales,
             scale2,
-            padding: 0,
+            input_scale: 0.,
         })
     }
 }
@@ -339,7 +339,10 @@ mod tests {
             up: matrix(2.0),
             down: matrix(0.25),
         };
-        assert_eq!([e.gate.padding, e.up.padding, e.down.padding], [0; 3]);
+        assert_eq!(
+            [e.gate.input_scale, e.up.input_scale, e.down.input_scale],
+            [0.; 3]
+        );
         assert_eq!(
             [e.gate.scale2, e.up.scale2, e.down.scale2],
             [0.5, 2.0, 0.25]

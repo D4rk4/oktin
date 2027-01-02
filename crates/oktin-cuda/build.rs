@@ -194,6 +194,7 @@ fn main() {
     let mut kernels = vec!["oktin_kernels", "mini_blas_gemm", "nvfp4_moe"];
     println!("cargo:rerun-if-changed=kernels/fused_ffn.cuh");
     println!("cargo:rerun-if-changed=kernels/nvfp4_tcgen05.cuh");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_activation.cuh");
     println!("cargo:rerun-if-changed=kernels/nvfp4_prefill.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen4_gdn_prefill.cuh");
     println!("cargo:rerun-if-env-changed=OKTIN_CUDA_ARCH");

@@ -11,7 +11,7 @@ constexpr int warps = 4;
 struct Matrix {
     const uint8_t *weight;  // [out, in / 2], low nibble first
     const uint8_t *scales;  // [out, in / 16], E4M3FN
-    float scale2;
+    float scale2, input_scale;
 };
 struct Expert {
     Matrix gate, up, down;
@@ -296,7 +296,7 @@ __global__ void sum_routes(Batch p, const float *down) {
 #endif
 
 #ifdef OKTIN_NVFP4_PREFILL_MMA
-#include "nvfp4_prefill.cuh"
+#include "nvfp4_activation.cuh"
 #endif
 
 #ifdef OKTIN_TCGEN05

@@ -120,7 +120,7 @@ __global__ void gemm(const uint4 *__restrict__ x, const uint4 *__restrict__ w,
         // tile uses the very same MMA layout and reduction order as the full head.
         if (!active[blockIdx.x]) {
             if (warp < tokens && lane < 16)
-                out[size_t(warp) * rows + blockIdx.x * 16 + lane] = Output(-CUDART_INF_F);
+                out[size_t(warp) * rows + blockIdx.x * 16 + lane] = Output(sizeof(Output) == 4 ? -3.402823466e38f : -CUDART_INF_F);
             return;
         }
     }

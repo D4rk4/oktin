@@ -76,3 +76,37 @@ Select the target GPU for the standalone test. It checks all 256 packed
 E2M1 bytes with 127 nonnegative finite E4M3FN scales against an independent
 host calculation. This isolates conversion errors from differences in
 routing, activation precision and sampling.
+
+## Precision and decode checks
+
+The routed experts use ModelOpt input calibration and a local E4M3 scale
+per 16 activations. Decode expands pairs of FP4 values to signed integer
+magnitudes for DP4A. Grouped prefill uses the same activation codes in
+BF16 MMA tiles of 16, 32 or 64 routes. Both use the checkpoint's packed
+weights. Set `OKTIN_Q4_WEIGHT_ONLY=1` before starting the daemon to compare
+against the previous weight-only expert path.
+
+For greedy decode, an INT8 estimate and bounds on the quantization error
+discard vocabulary tiles that cannot contain the winner. The remaining
+tiles use the original BF16 weights with FP32 scores. Only the winning
+token ID returns to the host. Prompt checkpoints and non-greedy requests
+always compute the full vocabulary.
+
+Single-token steps use CUDA graphs while every selected slot is in the
+dense window. The graph key includes slot order. Inputs and positions are
+updated on the execution stream before replay. Prefill and sparse decode
+use ordinary launches. Set `OKTIN_NO_CUDA_GRAPH=1` to disable replay.
+
+Run the following test on an idle GPU with the checkpoint available.
+It compares the greedy path with full-vocabulary selection after restoring
+the same state, using one to four slots at different positions and crossing
+the dense-to-sparse boundary.
+
+```sh
+OKTIN_QWEN4_MODEL="$MODEL" OKTIN_CUDA_ARCH=blackwell cargo test --release \
+  --locked --features cuda -p oktin-daemon --bin oktin \
+  greedy_decode_matches_full_vocabulary_after_restore -- --ignored
+```
+
+The standalone conversion check also covers every packed quartet of FP4
+values and 65 signed activation inputs including ties and saturation.
